@@ -1,7 +1,8 @@
 //! (Copied from the Task Manager's app/src/ai.rs; the file questions are at the end.)
 //! AI explanations: online only. The user's own DeepSeek sign-in first, then Mistral (Le Chat), then Google Gemini
-//! with the USER's own API key and relay as the last fallback (`aiweb`; Sajjad, 2026-11-19 and 2026-11-29).
-//! - OFF by default. The Settings switch AND a DeepSeek sign-in or a saved key are both needed; with neither no AI
+//! with the USER's own API key as the last fallback (`aiweb`; Sajjad, 2026-11-19 and 2026-11-29). Google is called
+//! directly: there is no relay of any kind (Sajjad, 2026-11-30).
+//! - OFF by default. The Settings switch AND a sign-in (DeepSeek or Mistral) or a saved key are both needed; with none no AI
 //!   button shows.
 //! - The key is stored encrypted for the current Windows user (DPAPI) in %LOCALAPPDATA%\WinTools\gemini.key,
 //!   never in ai.json or logs, never printed.
@@ -25,6 +26,11 @@ const MODELS: [&str; 3] = [MODEL, "gemini-3.1-flash-lite", "gemini-4-hydrogen"];
 const FALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
 pub const FREE_QUOTA: &str = "Free quota reached, try later.";
 pub const CANCELLED: &str = "AI review cancelled";
+/// The only lines the user ever sees about the AI (Sajjad 2026-11-30: no names of the AIs, no region, quota or
+/// relay words, no chained reasons); the reasons go to the AI log (`log`).
+pub const NO_ANSWER: &str = "AI search could not answer";
+pub const NEEDS_SIGN_IN: &str = "AI Search needs a sign-in: Settings > Search and AI";
+pub const SIGN_IN_AGAIN: &str = "Sign in again to use AI Search: Settings > Search and AI";
 const UNREACHABLE: &str = "cannot reach Google Gemini (check the internet, VPN or proxy)";
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 
@@ -73,12 +79,12 @@ pub fn switch_on() -> bool {
     crate::models::switch_on(crate::models::Section::Ai)
 }
 
-/// AI usable: switch on and a DeepSeek sign-in or a key saved. Gate every AI button, spinner and call on this.
+/// AI usable: switch on and a sign-in or a key saved. Gate every AI button, spinner and call on this.
 pub fn enabled() -> bool {
     features_ready(switch_on(), has_backend)
 }
 
-/// Someone to ask: a DeepSeek sign-in or a Gemini key (a Mistral sign-in alone is not ready yet).
+/// Someone to ask: a DeepSeek or Mistral sign-in, or a Gemini key.
 pub fn has_backend() -> bool {
     crate::aiweb::available()
 }
@@ -138,15 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn gemini_retries_busy_models_and_uses_the_relay_for_each_fallback() {
-        let relay = "https://relay.test";
+    fn gemini_retries_busy_models_and_keeps_the_base_for_each_fallback() {
+        let base = "https://gemini.test";
         let delay = Duration::from_secs(2);
-        let (out, calls, waits) = run_chain(relay, 0, &[
+        let (out, calls, waits) = run_chain(base, 0, &[
             (503, "", Some(delay)), (504, "", None), (429, "", None),
             (400, r#"{"error":{"message":"Unsupported thinkingConfig"}}"#, None), (200, ANSWER, None),
         ]);
         assert_eq!(out.unwrap(), ("answer".into(), 2));
-        let call = |i: usize, thinking| (format!("{relay}/v1beta/models/{}:generateContent", MODELS[i]), thinking);
+        let call = |i: usize, thinking| (format!("{base}/v1beta/models/{}:generateContent", MODELS[i]), thinking);
         assert_eq!(calls, [call(0, true), call(0, true), call(1, true), call(2, true), call(2, false)]);
         assert_eq!(waits, [delay]);
     }
@@ -168,7 +174,7 @@ mod tests {
         let now = Instant::now();
         let f = Fallback { base: GOOGLE.into(), model: 2, until: now + FALLBACK_TTL };
         assert_eq!(f.preferred(GOOGLE, now), Some(2));
-        assert_eq!(f.preferred("https://relay.test", now), None);
+        assert_eq!(f.preferred("https://other.test", now), None);
         assert_eq!(f.preferred(GOOGLE, now + FALLBACK_TTL), None);
         let (out, calls, _) = run_chain(GOOGLE, 2, &[(429, "", None), (200, ANSWER, None)]);
         assert_eq!(out.unwrap(), ("answer".into(), 0));
@@ -185,7 +191,7 @@ pub fn available() -> bool {
 
 pub fn set_enabled(on: bool) -> Result<(), String> {
     if on && !has_backend() {
-        return Err("sign in with DeepSeek or add your Gemini API key first (Settings > Search and AI)".into());
+        return Err(NEEDS_SIGN_IN.into());
     }
     crate::models::set_switch(crate::models::Section::Ai, on)
 }
@@ -225,56 +231,6 @@ fn saved_key() -> Option<String> {
     let blob = std::fs::read(key_path()).ok()?;
     let plain = dpapi(&blob, false).ok()?;
     String::from_utf8(plain).ok().filter(|k| !k.is_empty())
-}
-
-// ------------------------------------------------------------------------------------------------ relay
-/// A relay that keeps Google's paths, for places where Google is blocked: Settings (ai.json "relay_url",
-/// "relay_header"; the secret encrypted like the key in gemini-relay.key), else GEMINI_BASE_URL /
-/// GEMINI_RELAY_HEADER / GEMINI_RELAY_SECRET from the environment.
-pub struct Relay {
-    pub url: String,
-    pub header: String,
-    pub secret: Option<String>,
-}
-
-fn relay_secret_path() -> std::path::PathBuf {
-    config_dir().join("gemini-relay.key")
-}
-
-/// What Settings shows: (url, header, a secret is saved)
-pub fn relay_saved() -> (String, String, bool) {
-    let s = settings();
-    (s["relay_url"].as_str().unwrap_or("").to_string(), s["relay_header"].as_str().unwrap_or("").to_string(), relay_secret_path().is_file())
-}
-
-/// Save the relay (empty url = no relay). `secret`: None keeps the saved one, Some("") removes it.
-pub fn set_relay(url: &str, header: &str, secret: Option<&str>) -> Result<(), String> {
-    let url = url.trim().trim_end_matches('/');
-    if !url.is_empty() && !url.starts_with("https://") {
-        return Err("the relay address must start with https://".into());
-    }
-    let mut s = settings();
-    s["relay_url"] = json!(url);
-    s["relay_header"] = json!(header.trim());
-    std::fs::create_dir_all(config_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(config_dir().join("ai.json"), serde_json::to_string_pretty(&s).unwrap()).map_err(|e| e.to_string())?;
-    match secret.map(str::trim) {
-        Some("") => {
-            let _ = std::fs::remove_file(relay_secret_path());
-        }
-        Some(sec) => std::fs::write(relay_secret_path(), dpapi(sec.as_bytes(), true)?).map_err(|e| e.to_string())?,
-        None => {}
-    }
-    Ok(())
-}
-
-fn relay() -> Option<Relay> {
-    let (url, header, _) = relay_saved();
-    if !url.is_empty() {
-        let secret = std::fs::read(relay_secret_path()).ok().and_then(|b| dpapi(&b, false).ok()).and_then(|p| String::from_utf8(p).ok()).filter(|s| !s.is_empty());
-        return Some(Relay { url, header: if header.is_empty() { "x-relay-secret".into() } else { header }, secret });
-    }
-    env("GEMINI_BASE_URL").map(|url| Relay { url, header: env("GEMINI_RELAY_HEADER").unwrap_or_else(|| "x-relay-secret".into()), secret: env("GEMINI_RELAY_SECRET") })
 }
 
 /// A key from the environment (GEMINI_API_KEY, else GEMINI_API_KEY_1), used when none is saved in Settings.
@@ -525,17 +481,8 @@ fn gemini_request(key: &str, system: &str, prompt: &str, max_tokens: u32, cancel
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2, "maxOutputTokens": max_tokens,
             "thinkingConfig": {"thinkingLevel": "minimal"}}
     });
-    let mut headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
-    // where Google is blocked (Iran): the relay from Settings, else from the environment (never in the code)
-    let base = match relay() {
-        Some(r) => {
-            if let Some(secret) = &r.secret {
-                headers += &format!("{}: {secret}\r\n", r.header);
-            }
-            r.url.trim_end_matches('/').to_string()
-        }
-        None => GOOGLE.to_string(),
-    };
+    let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
+    let base = GOOGLE.to_string();
     let start = FALLBACK.lock().unwrap().as_ref().and_then(|f| f.preferred(&base, Instant::now())).unwrap_or(0);
     let (answer, model) = gemini_chain(&base, &headers, body, start, cancelled.is_some(),
         |url, headers, body, timeout| match cancelled {
@@ -606,8 +553,7 @@ fn gemini_chain(base: &str, headers: &str, mut body: Value, start: usize, stop_o
             }
             error = match code {
                 400 if lower.contains("api key") => "the API key is not valid".into(),
-                // An HTML 403 with no message usually means Google blocks this region.
-                403 if msg.is_empty() => "Google blocks Gemini from this region: add a relay in Settings > Search and AI".into(),
+                403 if msg.is_empty() => "Gemini refused the request (HTTP 403)".into(),
                 403 => format!("Gemini refused the request (HTTP 403: {msg})"),
                 429 => FREE_QUOTA.into(),
                 _ if msg.is_empty() => format!("Gemini error HTTP {code}"),
@@ -660,11 +606,54 @@ pub(crate) fn complete_request(system: &str, prompt: &str, max_tokens: u32, canc
                 let answer = crate::deepseek::complete(&token, text);
                 if stop() { Err(CANCELLED.into()) } else { answer }
             }
-            Some(Provider::Mistral) => Err("Mistral: not ready yet".into()),
+            Some(Provider::Mistral) => crate::mistral::complete(text, &stop),
             None => gemini_request(&load_key().ok_or("no API key saved")?, system, prompt, max_tokens, cancelled),
         }
     })
     .map(|(answer, _)| answer)
+}
+
+/// One question to one named AI (deepseek, mistral or gemini), outside the chain (`wfm ai-test`).
+pub fn ask_one(who: &str, system: &str, prompt: &str) -> Result<String, String> {
+    let one = if system.is_empty() { prompt.to_string() } else { format!("{system}
+
+{prompt}") };
+    match who {
+        "deepseek" => crate::deepseek::complete(&crate::aiweb::session(crate::aiweb::Provider::DeepSeek).ok_or("DeepSeek: not signed in")?, &one),
+        "mistral" => crate::mistral::complete(&one, &|| false),
+        "gemini" => gemini_request(&load_key().ok_or("no API key saved")?, system, prompt, 400, None),
+        _ => Err(format!("unknown AI {who}")),
+    }
+}
+
+/// The line shown for a failed AI call: the two sign-in lines and a cancel stay as they are, everything else
+/// becomes "<what> could not answer" (what = "AI search", "AI review", "AI") and its reason goes to the log.
+pub fn plain(e: &str, what: &str) -> String {
+    if e == NEEDS_SIGN_IN || e == SIGN_IN_AGAIN || e == CANCELLED {
+        return e.to_string();
+    }
+    if e != NO_ANSWER {
+        log(&format!("{what}: {e}"));
+    }
+    format!("{what} could not answer")
+}
+
+/// The AI log (ai.log in the data folder, the last ~256 KB): why a call failed, never a key, token or cookie.
+pub fn log(line: &str) {
+    use std::io::Write;
+    // the unit tests never write into the real data folder
+    if cfg!(test) {
+        return;
+    }
+    let p = config_dir().join("ai.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&p, config_dir().join("ai.log.old"));
+    }
+    let _ = std::fs::create_dir_all(config_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, line.replace(['\r', '\n'], " "));
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ file cache

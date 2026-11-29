@@ -439,7 +439,7 @@ pub struct Inline {
 }
 
 /// The text boxes that take clicks, drags and the text menu like an EDIT control (masked boxes are `None`).
-/// `Ren`: the rename dialog's pattern (0), start (1), find (2) and replace (3) boxes; `Relay`: address (0), header (1).
+/// `Ren`: the rename dialog's pattern (0), start (1), find (2) and replace (3) boxes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldId {
     None,
@@ -448,7 +448,6 @@ pub enum FieldId {
     Search,
     Palette,
     Ren(u8),
-    Relay(u8),
     /// the Details pane's value being edited
     Dp,
     /// the library editor: 0 name, 1 file types
@@ -622,9 +621,6 @@ pub struct App {
     pub key_focus: bool,
     /// Settings > AI Search: the sign-in window of this site is open (0 = DeepSeek, 1 = Mistral)
     pub ai_signing: Option<u8>,
-    /// Settings > AI relay: address, header name, secret (masked); which one has the caret (0 = none)
-    pub relay_fields: [Field; 3],
-    pub relay_focus: u8,
     /// the library editor (new or edit), the library waiting for "Remove?" and the Settings category shown
     pub lib_edit: Option<crate::libs::LibEdit>,
     pub lib_remove: Option<String>,
@@ -1898,7 +1894,7 @@ impl App {
                 if let Some(w) = self.whatis.as_mut()
                     && w.item.path == path
                 {
-                    w.answer = Some(res);
+                    w.answer = Some(res.map_err(|e| fmcore::ai::plain(&e, "AI")));
                 }
             }
             Msg::Names { seq, res } => {
@@ -1911,7 +1907,7 @@ impl App {
                             r.ai = Some(n);
                             r.ai_err = None;
                         }
-                        Err(e) => r.ai_err = Some(e),
+                        Err(e) => r.ai_err = Some(fmcore::ai::plain(&e, "AI")),
                     }
                     crate::input::rename_preview(self);
                 }
@@ -2958,8 +2954,6 @@ pub fn run(o: Opts) -> i32 {
             key_field: Field::default(),
             key_focus: false,
             ai_signing: None,
-            relay_fields: Default::default(),
-            relay_focus: 0,
             lib_edit: None,
             lib_remove: None,
             set_cat: 0,

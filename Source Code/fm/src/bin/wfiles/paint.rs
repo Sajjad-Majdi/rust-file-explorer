@@ -373,7 +373,7 @@ impl App {
             self.anim();
         }
         // caret blink only while a text field has focus
-        let field = self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
+        let field = self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
         if field && !self.caret_timer {
             self.caret_timer = true;
             self.timer(T_CARET, 530);
@@ -2544,7 +2544,7 @@ impl App {
         y - 12.0
     }
 
-    /// Search and AI: the Everything index, AI Search (switch, key, relay), the rules for This PC searches.
+    /// Search and AI: the Everything index, AI Search (switch, sign-ins, key), the rules for This PC searches.
     fn set_search(&mut self, lx: f32, mut y: f32, colw: f32, t: &Theme) -> f32 {
         let ev = match self.set.ev_running {
             None => "Checking...".to_string(),
@@ -2560,13 +2560,13 @@ impl App {
         self.gfx.ellipse(r.x + 50.0, r.y + 35.0, 4.0, dot_c, true, 1.0);
         self.gfx.text(&ev, Rect::new(r.x + 60.0, r.y + 27.0, r.w - 80.0, 16.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
         y = r.b() + 24.0;
-        // AI Search: switch + what it does and exactly what is sent; the key and relay rows show only once it is on
+        // AI Search: switch + what it does and exactly what is sent; the sign-in and key rows show only once it is on
         let ai_switch = crate::ai::switch_on();
         let has_key = crate::ai::has_key();
         let note_h = self.gfx.para_height(crate::ai::SENT_NOTE, colw - 46.0 - 72.0, Font::Ui, 12.0, 16.0, false);
         let ai_h = 30.0 + note_h + 12.0;
         y = self.set_section(lx, y, colw, "AI Search", t);
-        let r = Rect::new(lx, y, colw, ai_h + if ai_switch { 52.0 * 2.0 + 96.0 + 122.0 } else { 0.0 });
+        let r = Rect::new(lx, y, colw, ai_h + if ai_switch { 52.0 * 2.0 + 96.0 } else { 0.0 });
         self.set_card(r, t);
         let mut ry = r.y;
         self.gfx.glyph(0xF4A5, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
@@ -2575,7 +2575,7 @@ impl App {
         self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry + 4.0, 40.0, 28.0), ai_switch, Hit::Set(9), t);
         ry += ai_h;
         if ai_switch {
-            // the sign-ins, asked first (DeepSeek, then Mistral); the Gemini key and relay below are the last fallback
+            // the sign-ins, asked first (DeepSeek, then Mistral); the Gemini key below is the last fallback
             for (i, p) in [fmcore::aiweb::Provider::DeepSeek, fmcore::aiweb::Provider::Mistral].into_iter().enumerate() {
                 let signed = fmcore::aiweb::signed_in(p);
                 self.set_row(r.x, ry, r.w, 52.0, 0xE77B, p.name(), if signed { "Signed in" } else { "" }, false, t);
@@ -2619,38 +2619,6 @@ impl App {
             let status = self.set.msg.clone().unwrap_or_else(|| if crate::ai::key_from_env() { "Using the key from GEMINI_API_KEY (environment)".into() } else if has_key { "Key saved (encrypted for this Windows user)".into() } else { "No key saved".into() });
             let sc = if self.set.msg_ok { t.ok } else if self.set.msg.is_some() { t.warn } else { t.text3 };
             self.gfx.text(&status, Rect::new(r.x + 46.0, fy + 36.0, r.w - 62.0, 18.0), Font::Ui, 12.0, 400, Align::Left, sc);
-            ry += 96.0;
-            // relay (optional): where Google is blocked, the address of a relay that keeps Google's paths, the header
-            // that carries its secret, and the secret (masked)
-            self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
-            self.gfx.glyph(0xE774, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
-            self.gfx.text("Relay (optional)", Rect::new(r.x + 46.0, ry + 8.0, 160.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-            self.gfx.text("Where Google is blocked", Rect::new(r.x + 200.0, ry + 8.0, r.w - 216.0, 20.0), Font::Ui, 12.0, 400, Align::Right, t.text3);
-            let (_, _, has_secret) = crate::ai::relay_saved();
-            let fx = r.x + 46.0;
-            let fw = r.w - 46.0 - 16.0;
-            let rf = self.relay_fields.clone();
-            let rfocus = self.relay_focus;
-            let field = |a: &mut App, fr: Rect, i: usize, shown: &crate::fmt::Field, hint: &str| {
-                let focus = rfocus == i as u8 + 1;
-                a.field_box(fr, focus, t);
-                a.field_text(if i < 2 { FieldId::Relay(i as u8) } else { FieldId::None }, shown, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, focus, t, &[]);
-                if shown.text.is_empty() && !focus {
-                    a.gfx.text(hint, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
-                }
-                a.hit(fr, Hit::Set(90 + i as u8));
-            };
-            field(self, Rect::new(fx, ry + 34.0, fw, 32.0), 0, &rf[0], "https://your-relay.example.com");
-            let sw2 = self.gfx.measure("Save", Font::Ui, 13.0, 400) + 26.0;
-            let hw = 140.0f32.min(fw * 0.35);
-            field(self, Rect::new(fx, ry + 74.0, hw, 32.0), 1, &rf[1], "x-relay-secret");
-            let masked: String = if rf[2].text.is_empty() && rfocus != 3 && has_secret { "\u{2022}".repeat(16) } else { "\u{2022}".repeat(rf[2].text.chars().count()) };
-            let mut mf = crate::fmt::Field::new(&masked);
-            mf.caret = masked.chars().count();
-            mf.anchor = mf.caret;
-            let sx = fx + hw + 8.0;
-            field(self, Rect::new(sx, ry + 74.0, fw - hw - 8.0 - sw2 - 8.0, 32.0), 2, &mf, "Secret");
-            self.button(Rect::new(fx + fw - sw2, ry + 74.0, sw2, 32.0), "Save", 0, Btn::Std, Hit::Set(93), t);
         }
         y = r.b() + 24.0;
         y = self.set_section(lx, y, colw, "Searches of This PC", t);

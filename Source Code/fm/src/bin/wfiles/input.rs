@@ -165,7 +165,6 @@ impl App {
         if self.set_cat != k {
             self.set_cat = k;
             self.key_focus = false;
-            self.relay_focus = 0;
             self.accent_field = None;
             let p = self.tab().active;
             let pane = &mut self.tab_mut().panes[p];
@@ -300,7 +299,7 @@ impl App {
                 }
                 T_CARET => {
                     self.caret_on = !self.caret_on;
-                    if self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some() {
+                    if self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some() {
                         self.invalidate();
                     } else {
                         // nothing to blink: no timer at all while idle
@@ -1037,8 +1036,6 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        let (url, header, _) = crate::ai::relay_saved();
-        self.relay_fields = [Field::new(&url), Field::new(&header), Field::default()];
         if let Some(i) = self.tabs.iter().position(|t| t.pane().loc == Loc::Settings) {
             self.select_tab(i);
         } else {
@@ -1707,9 +1704,6 @@ impl App {
         if self.key_focus && h != Hit::Set(15) && h != Hit::Set(16) {
             self.key_focus = false;
         }
-        if self.relay_focus != 0 && !matches!(h, Hit::Set(90..=93)) {
-            self.relay_focus = 0;
-        }
         if self.accent_field.is_some() && !matches!(h, Hit::Set(50) | Hit::Set(51) | Hit::Set(53)) {
             self.accent_commit();
         }
@@ -1980,7 +1974,7 @@ impl App {
                     let _ = crate::models::set_switch(crate::models::Section::Ai, true);
                     self.refresh_ai_flags();
                     self.open_settings();
-                    self.toast("Sign in with DeepSeek to use AI Search", "", false);
+                    self.toast(fmcore::ai::NEEDS_SIGN_IN, "", false);
                 }
             }
             Hit::Ask => {
@@ -2059,7 +2053,6 @@ impl App {
             let open = match g.id {
                 FieldId::Path => had_path,
                 FieldId::Ren(k) => self.rename.as_ref().is_some_and(|r| r.focus == k % 2),
-                FieldId::Relay(k) => self.relay_focus == k + 1,
                 FieldId::Lib(k) => self.lib_edit.as_ref().is_some_and(|e| e.focus == k),
                 _ => true,
             };
@@ -2468,7 +2461,6 @@ impl App {
                 2 => &mut r.find,
                 _ => &mut r.repl,
             }),
-            FieldId::Relay(k) => self.relay_fields.get_mut(k as usize),
             FieldId::Dp => self.dp.edit.as_mut().map(|e| &mut e.1),
             FieldId::Lib(k) => self.lib_field(k),
         }
@@ -2485,7 +2477,6 @@ impl App {
             (FieldId::Search, Hit::Omni) => self.pane().search.is_some(),
             (FieldId::Palette, Hit::Block) => self.palette.is_some(),
             (FieldId::Ren(k), Hit::Dlg(d)) => self.rename.is_some() && d == if k % 2 == 0 { 20 } else { 22 },
-            (FieldId::Relay(k), Hit::Set(s)) => s == 90 + k,
             (FieldId::Dp, Hit::DpRow(i)) => self.dp.edit.as_ref().is_some_and(|e| e.0 == i),
             (FieldId::Lib(k), Hit::LibDlg(d)) => self.lib_edit.is_some() && d == 10 + k,
             _ => false,
@@ -2656,11 +2647,6 @@ impl App {
         }
         if self.key_focus {
             self.key_field.insert(&s);
-            self.invalidate();
-            return;
-        }
-        if self.relay_focus != 0 {
-            self.relay_fields[(self.relay_focus - 1) as usize].insert(&s);
             self.invalidate();
             return;
         }
@@ -2922,25 +2908,6 @@ impl App {
                 _ => {
                     if let Some(f) = self.accent_field.as_mut() {
                         f.key(vk, ctrl, shift);
-                    }
-                }
-            }
-            return true;
-        }
-        // relay fields (address, header, secret): Tab moves on, Enter saves
-        if self.relay_focus != 0 {
-            let i = (self.relay_focus - 1) as usize;
-            match vk {
-                ESC => self.relay_focus = 0,
-                ENTER => self.save_relay(),
-                TAB => self.relay_focus = if shift { if i == 0 { 3 } else { i as u8 } } else { (i as u8 + 1) % 3 + 1 },
-                _ => {
-                    if ctrl && vk == 0x56 {
-                        if let Some(s) = crate::dnd::clipboard_text(self.hwnd) {
-                            self.relay_fields[i].insert(s.trim());
-                        }
-                    } else if !(ctrl && (vk == 0x43 || vk == 0x58) && i == 2) {
-                        self.relay_fields[i].key(vk, ctrl, shift);
                     }
                 }
             }
@@ -4084,7 +4051,7 @@ impl App {
                 self.save_ui();
             }
             9 => {
-                // the switch alone: on shows the key and relay rows; AI Search works once a key is there
+                // the switch alone: on shows the sign-in and key rows; AI Search works once one of them is there
                 let on = !crate::ai::switch_on();
                 match crate::models::set_switch(crate::models::Section::Ai, on) {
                     Ok(()) => {
@@ -4112,11 +4079,6 @@ impl App {
             15 => self.key_focus = true,
             // Sign in with DeepSeek / Mistral, or Sign out (only on the user's click)
             18 | 19 => self.ai_sign(k - 18),
-            90..=92 => {
-                self.relay_focus = k - 89;
-                self.key_focus = false;
-            }
-            93 => self.save_relay(),
             // Personalize: dropdowns
             20..=26 | 33..=36 => {
                 let r = self.hits.iter().find(|h| h.1 == Hit::Set(k)).map(|h| h.0).unwrap_or_default();
@@ -4324,26 +4286,6 @@ impl App {
             _ => {}
         }
         self.look_changed();
-    }
-
-    /// Settings > AI relay: save the address, header and (when typed) the secret; an empty address removes the relay.
-    fn save_relay(&mut self) {
-        let [u, h, sec] = &self.relay_fields;
-        let (url, header, secret) = (u.text.trim().to_string(), h.text.trim().to_string(), sec.text.trim().to_string());
-        let secret = if url.is_empty() { Some(String::new()) } else if secret.is_empty() { None } else { Some(secret) };
-        match crate::ai::set_relay(&url, &header, secret.as_deref()) {
-            Ok(()) => {
-                self.set.msg = Some(if url.is_empty() { "Relay removed: Gemini is reached directly".into() } else { "Relay saved (the secret is encrypted for this Windows user)".into() });
-                self.set.msg_ok = true;
-                self.relay_focus = 0;
-                self.relay_fields[2] = Field::default();
-            }
-            Err(e) => {
-                self.set.msg = Some(e);
-                self.set.msg_ok = false;
-            }
-        }
-        self.invalidate();
     }
 
     fn save_key(&mut self) {

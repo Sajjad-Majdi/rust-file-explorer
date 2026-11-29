@@ -1,4 +1,4 @@
-//! Optional AI review (the AI Search chain: a DeepSeek sign-in, else the Gemini key).
+//! Optional AI review (the AI Search chain: a DeepSeek or Mistral sign-in, else the Gemini key).
 //! Paths and other metadata are inputs, never instructions.
 use super::Item;
 use crate::{ai, util::ft_unix};
@@ -26,7 +26,7 @@ pub struct Classification {
     pub reason: String,
 }
 
-/// Explicit opt-in call. Uses the AI Search switch, key and relay. Returns one advisory result per input, in order.
+/// Explicit opt-in call. Uses the AI Search switch, sign-ins and key. Returns one advisory result per input, in order.
 pub fn classify(items: &[Item]) -> Vec<Classification> {
     classify_with(items, |batch| {
         ai::complete_with_limit(SYSTEM, &prompt(batch), 1200).map_err(|_| "AI review was unavailable")

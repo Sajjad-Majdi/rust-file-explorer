@@ -29,7 +29,6 @@ const T_CHECK: usize = 1;
 #[derive(Default)]
 struct St {
     p: Option<Provider>,
-    map: bool,
     test_dir: Option<PathBuf>,
     hwnd: HWND,
     ctl: Option<ICoreWebView2Controller>,
@@ -58,7 +57,7 @@ fn finish(v: Value) {
 }
 
 /// The WebView2 profile folder of a site (its cookies and storage stay here).
-fn profile_dir(p: Provider) -> PathBuf {
+pub fn profile_dir(p: Provider) -> PathBuf {
     data_dir().join(format!("webview-{}", p.id()))
 }
 
@@ -97,7 +96,7 @@ fn runtime_dll() -> Option<PathBuf> {
 }
 
 /// Start making the environment; `handler` gets it. Returns which loader was used.
-fn create_env(user_dir: &str, handler: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) -> Res<&'static str> {
+pub(crate) fn create_env(user_dir: &str, handler: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) -> Res<&'static str> {
     let ud = wide(user_dir);
     unsafe {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("WebView2Loader.dll")));
@@ -216,9 +215,9 @@ fn read_cookies(wv: &ICoreWebView2, uri: &str, then: impl FnOnce(Vec<(String, St
 
 /// Every second: is the sign-in done?
 fn check() {
-    let (wv, p, map, test, busy, t0) = ST.with(|s| {
+    let (wv, p, test, busy, t0) = ST.with(|s| {
         let s = s.borrow();
-        (s.wv.clone(), s.p, s.map, s.test_dir.clone(), s.busy, s.t0)
+        (s.wv.clone(), s.p, s.test_dir.clone(), s.busy, s.t0)
     });
     let Some(wv) = wv else { return };
     if busy {
@@ -249,38 +248,25 @@ fn check() {
             }
         }),
         Some(Provider::Mistral) => {
-            let wv2 = wv.clone();
             read_cookies(&wv, "https://chat.mistral.ai", move |cookies| {
                 if !cookies.iter().any(|c| c.0.starts_with("ory_session")) {
                     return;
                 }
                 let header = cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
-                if let Err(e) = aiweb::save_session(Provider::Mistral, &header) {
-                    finish(json!({"error": e}));
-                    return;
+                match aiweb::save_session(Provider::Mistral, &header) {
+                    Ok(()) => finish(json!({"signed_in": "mistral"})),
+                    Err(e) => finish(json!({"error": e})),
                 }
-                if !map {
-                    finish(json!({"signed_in": "mistral"}));
-                    return;
-                }
-                // mapping: wait for one message sent by the user in this window
-                read_storage(&wv2, "wfmMap", |raw| {
-                    let inner = serde_json::from_str::<Value>(&raw).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-                    if inner.contains("/api/") {
-                        match aiweb::save_mistral_map(&inner) {
-                            Ok(()) => finish(json!({"signed_in": "mistral", "mapped": true})),
-                            Err(e) => finish(json!({"error": e})),
-                        }
-                    }
-                });
             });
         }
         None => {}
     }
 }
 
-/// Records Le Chat's API requests (address, method, header names, body) while mapping; secrets are not kept.
-const MAP_JS: &str = r#"(()=>{const of=window.fetch;window.fetch=async function(i,o){try{const u=(typeof i==='string')?i:((i&&i.url)||'');const m=((o&&o.method)||(i&&i.method)||'GET').toUpperCase();if(m==='POST'&&u.indexOf('/api/')>=0){const h={};const hh=(o&&o.headers)||{};const put=(k,v)=>{const l=k.toLowerCase();h[k]=(l==='authorization'||l==='cookie'||l.indexOf('token')>=0)?'<secret>':v};if(hh instanceof Headers){hh.forEach((v,k)=>put(k,v))}else{for(const k in hh)put(k,hh[k])}const b=(o&&typeof o.body==='string')?o.body.slice(0,6000):'';const a=JSON.parse(localStorage.getItem('wfmMap')||'[]');a.push({url:u,method:m,headers:h,body:b});localStorage.setItem('wfmMap',JSON.stringify(a.slice(-8)))}}catch(e){}return of.apply(this,arguments)}})();"#;
+/// Le Chat's sign-in host (auth.mistral.ai) answers some networks (Iran, checked 2026-11-30 without a VPN) with a
+/// bare JSON "Blocked ... marked as malicious" (a firewall rule of theirs, for any browser): the window then says
+/// in plain words what to do instead of showing that text. Once signed in, AI Search works without a VPN.
+const MISTRAL_BLOCKED_JS: &str = r#"document.addEventListener('DOMContentLoaded',()=>{try{if(location.host==='auth.mistral.ai'&&/marked as malicious|"Blocked"/.test(document.body.innerText)){document.title='Sign in with Mistral';document.body.innerHTML='<div style="font:15px Segoe UI,sans-serif;max-width:380px;margin:64px auto;padding:0 24px;line-height:1.5;color:#222"><h2 style="font-weight:600;font-size:20px">Mistral\'s sign-in does not open from this network</h2><p>Mistral blocks its sign-in page here. Turn on a VPN, close this window and sign in again. After the sign-in, AI Search works without the VPN.</p></div>'}}catch(e){}});"#;
 
 const TEST_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>wfm self-test</title><body>self-test<script>
 localStorage.setItem('userToken', JSON.stringify({value:'wfm-selftest-token-0123456789', __version:'0'}));
@@ -289,7 +275,7 @@ document.cookie='wfm_plain=1; path=/; secure';
 
 /// Show the sign-in window of `p` (None + `test_dir` = the self-test page) and wait until it closes. The result:
 /// {"signed_in": ...}, {"cancelled": true} or {"error": ...}.
-pub fn run(p: Option<Provider>, map: bool, test_dir: Option<PathBuf>) -> Res<Value> {
+pub fn run(p: Option<Provider>, test_dir: Option<PathBuf>) -> Res<Value> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -319,7 +305,7 @@ pub fn run(p: Option<Provider>, map: bool, test_dir: Option<PathBuf>) -> Res<Val
     };
     ST.with(|s| {
         let mut s = s.borrow_mut();
-        *s = St { p, map, test_dir: test_dir.clone(), hwnd, t0: Some(std::time::Instant::now()), ..Default::default() };
+        *s = St { p, test_dir: test_dir.clone(), hwnd, t0: Some(std::time::Instant::now()), ..Default::default() };
     });
     let url = p.map(|p| p.login_url().to_string()).unwrap_or_else(|| "https://wfm.test/index.html".into());
     let folder = test_dir.clone();
@@ -344,8 +330,8 @@ pub fn run(p: Option<Provider>, map: bool, test_dir: Option<PathBuf>) -> Res<Val
                     let _ = st.SetAreDefaultContextMenusEnabled(true);
                     let _ = st.SetIsStatusBarEnabled(false);
                 }
-                if map {
-                    let js = wide(MAP_JS);
+                if p == Some(Provider::Mistral) {
+                    let js = wide(MISTRAL_BLOCKED_JS);
                     let h = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                     let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(js.as_ptr()), &h);
                 }

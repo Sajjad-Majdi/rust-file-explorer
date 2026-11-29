@@ -37,10 +37,12 @@
 //! Settings and the undo journal live in `%LOCALAPPDATA%\WinTools\` (`fm.json`, `fm-journal.json`); set the
 //! `WFM_DATA_DIR` environment variable to use another folder (the tests do).
 pub mod ai;
+pub mod aibrowser;
 pub mod ailogin;
 pub mod aiweb;
 pub mod cleanup;
 pub mod deepseek;
+pub mod mistral;
 pub mod defaultfm;
 pub mod dialog;
 pub mod dnd;

@@ -1,14 +1,13 @@
 //! (Ported from the Rust Taskbar's core/src/aiweb.rs.)
 //! The AI behind AI Search (Sajjad 2026-11-29): the user's own sign-in to DeepSeek or Le Chat (Mistral) in a small
-//! window of the app's own (`ailogin`), then the site's web backend is called directly. No API key, no relay, nothing
-//! shipped or hard-coded: the session is kept in the data folder (%LOCALAPPDATA%\WinTools), DPAPI-encrypted for this
-//! Windows user, never printed or logged.
+//! window of the app's own (`ailogin`), then the site's web backend is used. No API key, no relay, nothing shipped
+//! or hard-coded: the session is kept in the data folder (%LOCALAPPDATA%\WinTools), DPAPI-encrypted for this Windows
+//! user, never printed or logged.
 //!
-//! Order: DeepSeek, then Mistral, then the Gemini key (and relay) of Settings as the last fallback (`ai.rs`).
-//! Any failure falls through to the next one; when none works the message says why in plain words.
-//! Le Chat: the sign-in keeps its cookies, but its chat request is not mapped yet (it needs a signed-in account to
-//! see it): Mistral answers "not ready" until then. `wfm ai-login mistral --map` records the request shape when the
-//! user sends one message in the sign-in window.
+//! Order: DeepSeek (plain HTTPS, `deepseek`), then Mistral (Le Chat, inside a hidden WebView2 page with the sign-in
+//! window's profile, `mistral`), then the Gemini key of Settings as the last fallback (`ai.rs`). Any failure falls
+//! through to the next one; when none works the user sees one plain line (`ai::NO_ANSWER`, or where to sign in) and
+//! the reasons go to the AI log.
 use crate::util::*;
 use serde_json::{Value, json};
 use std::ffi::c_void;
@@ -39,6 +38,13 @@ impl Provider {
             "deepseek" | "ds" => Some(Provider::DeepSeek),
             "mistral" | "lechat" | "le-chat" => Some(Provider::Mistral),
             _ => None,
+        }
+    }
+    /// The page the hidden browser opens to make its calls from (same origin as the API).
+    pub fn home_url(self) -> &'static str {
+        match self {
+            Provider::DeepSeek => "https://chat.deepseek.com/",
+            Provider::Mistral => "https://chat.mistral.ai/chat",
         }
     }
     /// The site's own sign-in page, shown in the sign-in window.
@@ -125,17 +131,6 @@ pub fn token_from_storage(raw: &str) -> Option<String> {
     (t.len() >= 16 && !t.contains(char::is_whitespace)).then_some(t)
 }
 
-/// Le Chat's request shape recorded by `wfm ai-login mistral --map` (DPAPI), for the next step of the work.
-pub fn save_mistral_map(shape: &str) -> Res<()> {
-    std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    write_atomic(&data_dir().join("ai-mistral-map.bin"), &dpapi(shape.as_bytes(), true)?)
-}
-
-pub fn mistral_map() -> Option<String> {
-    let b = std::fs::read(data_dir().join("ai-mistral-map.bin")).ok()?;
-    String::from_utf8(dpapi(&b, false).ok()?).ok()
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // status
 
@@ -143,14 +138,14 @@ pub fn mistral_map() -> Option<String> {
 pub fn status() -> Value {
     json!({
         "deepseek": {"signed_in": signed_in(Provider::DeepSeek), "ready": signed_in(Provider::DeepSeek)},
-        "mistral": {"signed_in": signed_in(Provider::Mistral), "ready": false, "note": "Le Chat's chat call is not mapped yet", "mapped": mistral_map().is_some()},
+        "mistral": {"signed_in": signed_in(Provider::Mistral), "ready": signed_in(Provider::Mistral)},
         "gemini": {"key": crate::ai::has_key()},
     })
 }
 
-/// Can AI Search run at all (a DeepSeek sign-in or a Gemini key)?
+/// Can AI Search run at all (a sign-in or a Gemini key)?
 pub fn available() -> bool {
-    signed_in(Provider::DeepSeek) || crate::ai::has_key()
+    signed_in(Provider::DeepSeek) || signed_in(Provider::Mistral) || crate::ai::has_key()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -159,7 +154,9 @@ pub fn available() -> bool {
 /// The chain: the signed-in web chats in order, then Gemini (`call` with None) when a key is saved. `system` and
 /// `prompt` go as one message to the web chats (they have no system part); `call` gets that text. The answer and
 /// who gave it. A cancel stops the chain at once; Gemini's free-quota message comes back as it is when Gemini was the
-/// only one asked (the Cleanup review schedules its retries on it).
+/// only one asked (the Cleanup review schedules its retries on it). Any other failure comes back as one plain line
+/// (`ai::NO_ANSWER`, `ai::SIGN_IN_AGAIN` when every sign-in asked has expired, `ai::NEEDS_SIGN_IN` when nobody can
+/// be asked); the reasons are written to the AI log.
 pub fn complete_with(system: &str, prompt: &str, call: &dyn Fn(Option<Provider>, &str) -> Res<String>) -> Res<(String, &'static str)> {
     chain(system, prompt, &|p| match p {
         Some(p) => signed_in(p),
@@ -171,6 +168,7 @@ pub fn complete_with(system: &str, prompt: &str, call: &dyn Fn(Option<Provider>,
 fn chain(system: &str, prompt: &str, ready: &dyn Fn(Option<Provider>) -> bool, call: &dyn Fn(Option<Provider>, &str) -> Res<String>) -> Res<(String, &'static str)> {
     let one = format!("{system}\n\n{prompt}");
     let mut why = vec![];
+    let mut expired = 0;
     for p in [Provider::DeepSeek, Provider::Mistral] {
         if !ready(Some(p)) {
             continue;
@@ -178,7 +176,10 @@ fn chain(system: &str, prompt: &str, ready: &dyn Fn(Option<Provider>) -> bool, c
         match call(Some(p), &one) {
             Ok(t) => return Ok((t, p.name())),
             Err(e) if e == crate::ai::CANCELLED => return Err(e),
-            Err(e) => why.push(e),
+            Err(e) => {
+                expired += e.contains("sign in again") as usize;
+                why.push(e);
+            }
         }
     }
     if ready(None) {
@@ -189,9 +190,10 @@ fn chain(system: &str, prompt: &str, ready: &dyn Fn(Option<Provider>) -> bool, c
         }
     }
     if why.is_empty() {
-        return Err("AI Search needs a sign-in: Settings > Search and AI > Sign in with DeepSeek".into());
+        return Err(crate::ai::NEEDS_SIGN_IN.into());
     }
-    Err(why.join(" \u{00b7} "))
+    crate::ai::log(&why.join(" | "));
+    Err(if expired == why.len() { crate::ai::SIGN_IN_AGAIN } else { crate::ai::NO_ANSWER }.into())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -301,7 +303,7 @@ mod tests {
             assert!(text.starts_with("sys\n\nq"));
             match p {
                 Some(Provider::DeepSeek) => Err("DeepSeek: the sign-in has expired, sign in again".into()),
-                Some(Provider::Mistral) => Err("Mistral: not ready yet".into()),
+                Some(Provider::Mistral) => Err("Mistral answered 500".into()),
                 None => Ok("{}".into()),
             }
         });
@@ -309,21 +311,34 @@ mod tests {
         assert_eq!(*seen.borrow(), ["deepseek", "mistral", "gemini"]);
         let r = chain("s", "q", &|_| true, &|p, _| if p == Some(Provider::DeepSeek) { Ok("x".into()) } else { panic!("not asked") });
         assert_eq!(r.unwrap().1, "DeepSeek");
+        // what the user sees is one plain line, never the reasons or the names of the AIs
         let e = chain("s", "q", &|_| true, &|_, _| Err("no".into())).unwrap_err();
-        assert!(e.contains("Gemini: no"), "{e}");
+        assert_eq!(e, crate::ai::NO_ANSWER);
         // a cancel stops at once; a quota after a failed sign-in is reported with it
         let e = chain("s", "q", &|_| true, &|p, _| if p == Some(Provider::DeepSeek) { Err(crate::ai::CANCELLED.into()) } else { panic!("not asked") }).unwrap_err();
         assert_eq!(e, crate::ai::CANCELLED);
         let e = chain("s", "q", &|_| true, &|p, _| if p.is_none() { Err(crate::ai::FREE_QUOTA.into()) } else { Err("x".into()) }).unwrap_err();
-        assert!(e.starts_with('x') && e.ends_with(crate::ai::FREE_QUOTA), "{e}");
+        assert_eq!(e, crate::ai::NO_ANSWER);
+        // every sign-in asked has expired and nothing else is there: sign in again
+        let e = chain("s", "q", &|p| p.is_some(), &|p, _| Err(format!("{}: the sign-in has expired, sign in again", p.unwrap().name()))).unwrap_err();
+        assert_eq!(e, crate::ai::SIGN_IN_AGAIN);
         // only a Gemini key: its quota message comes back as it is; nobody ready: where to sign in
         let e = chain("s", "q", &|p| p.is_none(), &|p, _| if p.is_none() { Err(crate::ai::FREE_QUOTA.into()) } else { panic!("not signed in") }).unwrap_err();
         assert_eq!(e, crate::ai::FREE_QUOTA);
         let e = chain("s", "q", &|_| false, &|_, _| panic!("nobody to ask")).unwrap_err();
-        assert!(e.contains("Sign in with DeepSeek"), "{e}");
-        // a Mistral sign-in alone is skipped over to the key
-        let r = chain("s", "q", &|p| p != Some(Provider::DeepSeek), &|p, _| if p.is_none() { Ok("g".into()) } else { Err("Mistral: not ready yet".into()) });
-        assert_eq!(r.unwrap(), ("g".to_string(), "Gemini"));
+        assert_eq!(e, crate::ai::NEEDS_SIGN_IN);
+        // a Mistral sign-in alone answers
+        let r = chain("s", "q", &|p| p == Some(Provider::Mistral), &|p, _| if p == Some(Provider::Mistral) { Ok("m".into()) } else { panic!("not signed in") });
+        assert_eq!(r.unwrap(), ("m".to_string(), "Mistral"));
+        for e in ["Mistral answered 500", "Gemini refused the request (HTTP 403)", crate::ai::FREE_QUOTA] {
+            let shown = crate::ai::plain(e, "AI search");
+            assert_eq!(shown, crate::ai::NO_ANSWER);
+            for word in ["Mistral", "Gemini", "DeepSeek", "relay", "region", "quota", "ready"] {
+                assert!(!shown.contains(word));
+            }
+        }
+        assert_eq!(crate::ai::plain(crate::ai::NEEDS_SIGN_IN, "AI search"), crate::ai::NEEDS_SIGN_IN);
+        assert_eq!(crate::ai::plain("x", "AI review"), "AI review could not answer");
     }
     #[test]
     fn sessions_are_encrypted_on_disk() {

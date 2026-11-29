@@ -41,7 +41,8 @@ impl App {
         self.invalidate();
         self.spawn_search(tab_id, p, move || match run(&words, &base, &sp, whole, show_hidden, junk_ok) {
             Ok((items, note)) => Msg::Found { tab: tab_id, pane: p, seq, res: Ok((items.len() as u32, items.clone())), rows: items, ai: Some(note) },
-            Err(e) => Msg::Found { tab: tab_id, pane: p, seq, res: Err(e), rows: vec![], ai: None },
+            // one plain line, never the names of the AIs or their reasons (those go to the AI log)
+            Err(e) => Msg::Found { tab: tab_id, pane: p, seq, res: Err(fmcore::ai::plain(&e, "AI search")), rows: vec![], ai: None },
         });
     }
 }

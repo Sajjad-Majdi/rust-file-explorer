@@ -114,12 +114,15 @@ Window (RustFileExplorer.exe must be running; every command answers with one lin
 
 AI Search sign-in (the session is kept DPAPI-encrypted in the data folder and never printed)
   ai-status                               who is signed in, what is ready
-  ai-login deepseek|mistral [--map]       the sign-in window (WebView2, the site's own page); --map also
-                                          records Le Chat's request shape
+  ai-login deepseek|mistral               the sign-in window (WebView2, the site's own page)
   ai-login selftest                       the sign-in window's plumbing on a local page (run it on a hidden
                                           desktop with WFM_DATA_DIR set); the answer also goes to
                                           ai-login-selftest.json in the data folder
   ai-logout deepseek|mistral              forget the kept session and the window's cookies
+  ai-test deepseek|mistral|gemini <text>  one real question to that AI through the app's own code, with the
+                                          time it took
+  ai-test search <words>                  the first AI Search step (words to Everything queries) through the
+                                          whole chain
 
 Notes
   --json gives one line of JSON on every command (copy/move/watch: one JSON object per line).
@@ -130,6 +133,7 @@ Notes
 const WITH_VALUE: &[&str] = &[
     "--sort", "--top", "--in", "--ext", "--size", "--modified", "--conflict", "--pattern", "--to", "--name", "--verb", "--app", "--timeout", "--count",
     "--out", "--path", "--hwnd", "--desktop", "--limit", "--engine", "--invoke", "--select", "--set", "--value",
+    "--url", "--init", "--profile",
 ];
 
 struct Out {
@@ -268,6 +272,8 @@ fn run(a: &Args) -> R {
         "ai-status" => cmd_ai_status(),
         "ai-login" => cmd_ai_login(a),
         "ai-logout" => cmd_ai_logout(a),
+        "ai-web" => cmd_ai_web(a),
+        "ai-test" => cmd_ai_test(a),
         other => Err(usage(&format!("unknown command '{other}'"))),
     }
 }
@@ -1245,7 +1251,7 @@ fn cmd_ai_status() -> R {
     let v = fmcore::aiweb::status();
     let yes = |b: bool| if b { "yes" } else { "no" };
     let text = format!(
-        "DeepSeek  signed in: {}\nMistral   signed in: {}  (not ready yet)\nGemini    key: {}\n",
+        "DeepSeek  signed in: {}\nMistral   signed in: {}\nGemini    key: {}\n",
         yes(v["deepseek"]["signed_in"].as_bool().unwrap_or(false)),
         yes(v["mistral"]["signed_in"].as_bool().unwrap_or(false)),
         yes(v["gemini"]["key"].as_bool().unwrap_or(false))
@@ -1263,19 +1269,64 @@ fn cmd_ai_login(a: &Args) -> R {
     if a.pos.get(1).map(String::as_str) == Some("selftest") {
         let dir = fmcore::util::data_dir().join("ai-login-selftest");
         std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
-        let r = fmcore::ailogin::run(None, false, Some(dir)).unwrap_or_else(|e| json!({"error": e}));
+        let r = fmcore::ailogin::run(None, Some(dir)).unwrap_or_else(|e| json!({"error": e}));
         // a hidden-desktop run has no console to read: the answer goes to a file too
         let _ = std::fs::write(fmcore::util::data_dir().join("ai-login-selftest.json"), r.to_string());
         let text = format!("{r}\n");
         return Ok(Out { v: r, text });
     }
     let p = ai_provider(a)?;
-    let v = fmcore::ailogin::run(Some(p), a.flag("--map"), None).map_err(fail)?;
+    let v = fmcore::ailogin::run(Some(p), None).map_err(fail)?;
     if let Some(e) = v["error"].as_str() {
         return Err(fail(e.to_string()));
     }
     let text = if v["cancelled"].as_bool() == Some(true) { "cancelled\n".to_string() } else { format!("signed in to {}\n", p.name()) };
     Ok(Out { v, text })
+}
+
+/// The hidden page that runs Le Chat's calls (started by the AI chain itself; one JSON object per line on stdin and
+/// stdout, see fmcore::aibrowser). --profile DIR uses another WebView2 profile folder (a test copy), --url another
+/// start page, --init FILE a script for every document.
+fn cmd_ai_web(a: &Args) -> R {
+    let p = ai_provider(a)?;
+    let profile = a.opt("--profile").map(std::path::PathBuf::from).unwrap_or_else(|| fmcore::ailogin::profile_dir(p));
+    let url = a.opt("--url").unwrap_or(p.home_url()).to_string();
+    let init: Vec<String> = match a.opt("--init") {
+        Some(f) => vec![std::fs::read_to_string(f).map_err(|e| fail(format!("{f}: {e}")))?],
+        None => vec![],
+    };
+    if let Err(e) = fmcore::aibrowser::serve(&profile, &url, &init) {
+        println!("{}", json!({"error": e}));
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+/// One real question to one AI through the app's own code (deepseek, mistral or gemini), with the time it took.
+fn cmd_ai_test(a: &Args) -> R {
+    let who = a.arg(1, "ai-test deepseek|mistral|gemini|search \"question\"")?.to_string();
+    let prompt = a.pos[2..].join(" ");
+    if prompt.trim().is_empty() {
+        return Err(usage("ai-test needs a question"));
+    }
+    let t0 = std::time::Instant::now();
+    if who == "search" {
+        let (qs, note) = fmcore::ai::search_queries(&prompt).map_err(fail)?;
+        let ms = t0.elapsed().as_millis() as u64;
+        let text = format!("{} ms
+queries: {}
+note: {note}
+", ms, qs.join("  |  "));
+        return Ok(Out { v: json!({"ok": true, "ms": ms, "queries": qs, "note": note}), text });
+    }
+    let r = fmcore::ai::ask_one(&who, "", &prompt);
+    let ms = t0.elapsed().as_millis() as u64;
+    match r {
+        Ok(answer) => Ok(Out { text: format!("{answer}
+({ms} ms)
+"), v: json!({"ok": true, "ms": ms, "answer": answer}) }),
+        Err(e) => Err(fail(format!("{e} ({ms} ms)"))),
+    }
 }
 
 fn cmd_ai_logout(a: &Args) -> R {

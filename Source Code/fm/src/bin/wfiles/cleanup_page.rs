@@ -857,7 +857,7 @@ impl App {
             Update::Reviewed(r) => {
                 self.stop_cleanup_review();
                 if let Err(e) = r {
-                    self.toast_err(&e);
+                    self.toast_err(&fmcore::ai::plain(&e, "AI review"));
                 }
             }
             Update::Limits(limits) => {
