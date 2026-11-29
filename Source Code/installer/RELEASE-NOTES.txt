@@ -1,4 +1,12 @@
-Rust Task Manager and Rust File Explorer 0.2.11: a fast Task Manager and a fast file manager for Windows 10/11.
+Rust File Explorer 0.2.12 and Rust Task Manager 0.2.11: a fast file manager and a fast Task Manager for Windows 10/11.
+
+New in 0.2.12
+- Rust File Explorer: Libraries. Videos, Music and Pictures gather one kind of file from the whole PC; make,
+  edit or remove your own from file types. They show in the sidebar and on This PC.
+- Rust File Explorer: reorder the sidebar by drag and drop, items and whole groups; the order is saved.
+- Rust File Explorer: Settings in five categories (General, Appearance, Libraries, Search and AI, Updates).
+- Rust File Explorer fix: the Close, Maximize and Minimize buttons light up when the pointer comes from inside
+  the window.
 
 New in 0.2.11
 - Rust File Explorer: the drive list is live. A mounted .iso, a USB stick, a DVD, a subst or a mapped network drive
