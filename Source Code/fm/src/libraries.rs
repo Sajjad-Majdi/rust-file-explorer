@@ -1,0 +1,463 @@
+//! Libraries: virtual drives that gather one kind of file from the whole PC. A library is a name and a set of file
+//! extensions; opening it lists every folder that holds such files (from the Everything index, never a disk walk),
+//! and a folder opened inside it shows only those files. Videos, Music and Pictures come by default; the user can
+//! remove them and make, edit or delete their own (`libraries.json` in the data dir).
+use crate::util::{Res, data_dir};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Library {
+    /// stable key (tabs, saved views, the pipe): "videos", "music", "pictures", or one made from the name
+    pub id: String,
+    pub name: String,
+    /// "videos" | "music" | "pictures" for the built-in ones (their icon and words), "" for the user's own
+    pub kind: String,
+    /// lower case, no dot
+    pub exts: Vec<String>,
+}
+
+impl Library {
+    /// What one file of this library is called: ("video", "videos").
+    pub fn noun(&self) -> (&'static str, &'static str) {
+        match self.kind.as_str() {
+            "videos" => ("video", "videos"),
+            "music" => ("song", "songs"),
+            "pictures" => ("picture", "pictures"),
+            _ => ("file", "files"),
+        }
+    }
+    /// "12 videos", "1 song".
+    pub fn count_text(&self, n: u32) -> String {
+        let (one, many) = self.noun();
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+    /// Does a file name belong to this library?
+    pub fn matches(&self, name: &str) -> bool {
+        match name.rsplit_once('.') {
+            Some((_, ext)) => {
+                let e = ext.to_ascii_lowercase();
+                self.exts.contains(&e)
+            }
+            _ => false,
+        }
+    }
+    /// The Everything query for every file of this library outside system and junk places.
+    pub fn query(&self) -> String {
+        query_for(&self.exts)
+    }
+}
+
+pub const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "flv", "mpg", "mpeg", "3gp", "ts", "m2ts", "vob", "ogv"];
+pub const MUSIC_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "alac", "aiff", "aif", "ape", "mka"];
+pub const PICTURE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "jxl", "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2"];
+
+/// The three built-in libraries, in sidebar order.
+pub fn defaults() -> Vec<Library> {
+    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect() };
+    vec![mk("videos", "Videos", VIDEO_EXTS), mk("music", "Music", MUSIC_EXTS), mk("pictures", "Pictures", PICTURE_EXTS)]
+}
+
+/// Places that never hold a person's own media (lower case, backslashes around): Windows, programs, app data,
+/// caches, build output, game installs, the Recycle Bin. Folders under them are left out of every library.
+pub const SKIP: &[&str] = &[
+    "\\appdata\\", "\\program files\\", "\\program files (x86)\\", "\\programdata\\", "\\$recycle.bin\\", "\\system volume information\\",
+    "\\windowsapps\\", "\\$windows.~ws\\", "\\$windows.~bt\\", "\\$winreagent\\", "\\msocache\\", "\\recovery\\", "\\node_modules\\", "\\.git\\",
+    "\\site-packages\\", "\\__pycache__\\", "\\.venv\\", "\\venv\\", "\\.cache\\", "\\cache\\", "\\caches\\", "\\temp\\", "\\tmp\\",
+    "\\target\\debug\\", "\\target\\release\\", "\\.gradle\\", "\\.m2\\", "\\.cargo\\", "\\.npm\\", "\\.vs\\", "\\obj\\debug\\",
+    "\\obj\\release\\", "\\.next\\", "\\.dart_tool\\", "\\build\\intermediates\\", "\\build\\generated\\", "\\steamapps\\",
+    "\\steamlibrary\\", "\\epic games\\", "\\xboxgames\\", "\\riot games\\", "\\gog galaxy\\", "\\ea games\\", "\\ubisoft game launcher\\",
+];
+
+/// The terms that keep the biggest junk places out of the Everything reply itself (the rest is [`skipped`]).
+const QUERY_SKIP: &[&str] = &["!\\appdata\\", "!c:\\windows\\", "!\"\\program files\"", "!\\programdata\\", "!\\$recycle.bin\\", "!\\node_modules\\", "!\\steamapps\\", "!\\windowsapps\\", "!\\."];
+
+/// Is a folder in a system or junk place (or a hidden dot folder)?
+pub fn skipped(folder: &str) -> bool {
+    let mut s = folder.to_lowercase().replace('/', "\\");
+    if !s.ends_with('\\') {
+        s.push('\\');
+    }
+    if s.get(3..).is_some_and(|r| r.starts_with("windows\\")) {
+        return true;
+    }
+    s.contains("\\.") || SKIP.iter().any(|j| s.contains(j))
+}
+
+/// `file: ext:mp3;flac <skip terms>` for these extensions.
+pub fn query_for(exts: &[String]) -> String {
+    let list: Vec<&str> = exts.iter().map(|e| e.as_str()).filter(|e| !e.is_empty()).collect();
+    format!("file: ext:{} {}", list.join(";"), QUERY_SKIP.join(" "))
+}
+
+/// Parse what the user typed as file types: "mp3, .flac; *.wav ogg" -> ["mp3", "flac", "wav", "ogg"] (lower case, no
+/// dots, each once). Errors name the first bad one.
+pub fn parse_exts(text: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for raw in text.split(|c: char| c == ',' || c == ';' || c == '|' || c.is_whitespace()) {
+        let e = raw.trim().trim_start_matches('*').trim_start_matches('.').trim().to_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        if e.len() > 16 || !e.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '~') {
+            return Err(format!("\u{201C}{}\u{201D} is not a file type", raw.trim()));
+        }
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    if out.is_empty() {
+        return Err("Type at least one file type, for example mp3".into());
+    }
+    if out.len() > 60 {
+        return Err("Up to 60 file types".into());
+    }
+    Ok(out)
+}
+
+/// The types as the user reads and edits them: "mp3, flac, wav".
+pub fn exts_text(exts: &[String]) -> String {
+    exts.join(", ")
+}
+
+/// A short line of the types: ".mp3 .flac .wav +4".
+pub fn exts_short(exts: &[String], max: usize) -> String {
+    let mut s = exts.iter().take(max).map(|e| format!(".{e}")).collect::<Vec<_>>().join(" ");
+    if exts.len() > max {
+        s += &format!(" +{}", exts.len() - max);
+    }
+    s
+}
+
+/// Check a library being saved: a name, its types, and a name no other library has. `editing` = the id it replaces.
+pub fn validate(all: &[Library], editing: Option<&str>, name: &str, exts_typed: &str) -> Result<(String, Vec<String>), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the library a name".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("The name is too long".into());
+    }
+    if all.iter().any(|l| Some(l.id.as_str()) != editing && l.name.trim().eq_ignore_ascii_case(name)) {
+        return Err(format!("There is a library called {name} already"));
+    }
+    let exts = parse_exts(exts_typed)?;
+    Ok((name.to_string(), exts))
+}
+
+/// A new id from a name, different from every id in `all`.
+pub fn new_id(name: &str, all: &[Library]) -> String {
+    let base: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() { "library".to_string() } else { base };
+    let mut id = base.clone();
+    let mut k = 2;
+    while all.iter().any(|l| l.id == id) {
+        id = format!("{base}-{k}");
+        k += 1;
+    }
+    id
+}
+
+pub fn to_json(all: &[Library]) -> Value {
+    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts})).collect::<Vec<_>>()})
+}
+
+/// Libraries from saved JSON (bad entries dropped); None when it holds no list at all.
+pub fn from_json(v: &Value) -> Option<Vec<Library>> {
+    let arr = v["libraries"].as_array()?;
+    let mut out: Vec<Library> = vec![];
+    for x in arr {
+        let (Some(id), Some(name)) = (x["id"].as_str(), x["name"].as_str()) else { continue };
+        let exts: Vec<String> = x["exts"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).map(|e| e.to_lowercase()).filter(|e| !e.is_empty()).collect()).unwrap_or_default();
+        if id.is_empty() || name.trim().is_empty() || exts.is_empty() || out.iter().any(|l| l.id == id) {
+            continue;
+        }
+        let kind = x["kind"].as_str().unwrap_or("").to_string();
+        out.push(Library { id: id.into(), name: name.into(), kind, exts });
+    }
+    Some(out)
+}
+
+fn file() -> std::path::PathBuf {
+    data_dir().join("libraries.json")
+}
+
+static ALL: Mutex<Option<Vec<Library>>> = Mutex::new(None);
+
+/// Every library (read once from `libraries.json`; the defaults while that file does not exist).
+pub fn all() -> Vec<Library> {
+    let mut g = ALL.lock().unwrap();
+    if g.is_none() {
+        let saved = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| from_json(&v));
+        *g = Some(saved.unwrap_or_else(defaults));
+    }
+    g.clone().unwrap_or_default()
+}
+
+pub fn get(id: &str) -> Option<Library> {
+    all().into_iter().find(|l| l.id == id)
+}
+
+/// Save the whole list (an empty list stays empty: the user removed them all).
+pub fn save_all(list: &[Library]) -> Res<()> {
+    let p = file();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&to_json(list)).unwrap_or_default()).map_err(|e| format!("cannot save the libraries: {e}"))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("cannot save the libraries: {e}"))?;
+    *ALL.lock().unwrap() = Some(list.to_vec());
+    Ok(())
+}
+
+/// Forget the cached list (the next [`all`] reads the file again).
+pub fn reload() {
+    *ALL.lock().unwrap() = None;
+}
+
+/// The built-in libraries that are not in `all` (by id), for "Restore default libraries".
+pub fn missing_defaults(all: &[Library]) -> Vec<Library> {
+    defaults().into_iter().filter(|d| !all.iter().any(|l| l.id == d.id)).collect()
+}
+
+/// One folder of a library: where, how many of its files, their total size and the newest one's time (FILETIME).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: String,
+    pub files: u32,
+    pub bytes: u64,
+    pub newest: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Folders {
+    pub folders: Vec<Folder>,
+    /// files found (after the skipped places), and whether Everything's reply stopped at the limit
+    pub files: u64,
+    pub cut: bool,
+    pub ms: f64,
+}
+
+/// Add one file (its folder, size, time) to the running groups. Files of one folder usually come together (the
+/// reply is sorted by path), so the last group is checked first.
+pub fn add(groups: &mut Vec<Folder>, index: &mut HashMap<String, usize>, folder: &str, size: Option<u64>, modified: u64) {
+    let i = match groups.last() {
+        Some(g) if g.path == folder => groups.len() - 1,
+        _ => {
+            let key = folder.to_lowercase();
+            match index.get(&key) {
+                Some(i) => *i,
+                None => {
+                    groups.push(Folder { path: folder.to_string(), files: 0, bytes: 0, newest: 0 });
+                    index.insert(key, groups.len() - 1);
+                    groups.len() - 1
+                }
+            }
+        }
+    };
+    let g = &mut groups[i];
+    g.files += 1;
+    g.bytes += size.unwrap_or(0);
+    g.newest = g.newest.max(modified);
+}
+
+/// Group files (folder, size, modified) into library folders, leaving out skipped places; newest folder first.
+pub fn group<'a>(files: impl IntoIterator<Item = (&'a str, Option<u64>, u64)>) -> Vec<Folder> {
+    let mut groups = vec![];
+    let mut index = HashMap::new();
+    for (folder, size, modified) in files {
+        add(&mut groups, &mut index, folder, size, modified);
+    }
+    finish(groups)
+}
+
+fn finish(mut groups: Vec<Folder>) -> Vec<Folder> {
+    groups.retain(|g| !skipped(&g.path));
+    groups.sort_by(|a, b| b.newest.cmp(&a.newest).then_with(|| a.path.cmp(&b.path)));
+    groups
+}
+
+/// Most files one library asks Everything for (about 200 bytes each in the reply).
+pub const MAX_FILES: u32 = 1_000_000;
+
+/// Every folder of a library, from one Everything query (paths, sizes and times only; the reply is walked in place).
+pub fn folders(lib: &Library, timeout: Duration) -> Res<Folders> {
+    use crate::evipc::*;
+    let t0 = std::time::Instant::now();
+    let b = query_bytes(&lib.query(), MAX_FILES, REQ_PATH | REQ_SIZE | REQ_MODIFIED, SORT_PATH_ASC, timeout)?;
+    let mut groups: Vec<Folder> = vec![];
+    let mut index = HashMap::new();
+    let mut last: Vec<u8> = vec![];
+    let mut last_s = String::new();
+    let mut files = 0u64;
+    let (total, num) = visit(&b, |e| {
+        if e.is_dir {
+            return;
+        }
+        if e.path != last.as_slice() {
+            last = e.path.to_vec();
+            last_s = utf16le(e.path);
+        }
+        files += 1;
+        add(&mut groups, &mut index, &last_s, e.size, e.modified);
+    })
+    .ok_or("bad reply from Everything")?;
+    let folders = finish(groups);
+    let kept: u64 = folders.iter().map(|f| f.files as u64).sum();
+    let _ = files;
+    Ok(Folders { folders, files: kept, cut: total > num, ms: t0.elapsed().as_secs_f64() * 1000.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_parse_like_people_type_them() {
+        assert_eq!(parse_exts("mp3, .FLAC; *.wav  ogg|mp3").unwrap(), vec!["mp3", "flac", "wav", "ogg"]);
+        assert_eq!(parse_exts(".mp3").unwrap(), vec!["mp3"]);
+        assert!(parse_exts("  , ; ").is_err());
+        assert!(parse_exts("mp3, a/b").unwrap_err().contains("a/b"));
+        assert!(parse_exts("mp3 \"x\"").is_err());
+        assert_eq!(exts_text(&parse_exts("mp3 flac").unwrap()), "mp3, flac");
+        assert_eq!(exts_short(&parse_exts("a b c d e").unwrap(), 3), ".a .b .c +2");
+    }
+
+    #[test]
+    fn names_are_checked_and_ids_stay_unique() {
+        let all = defaults();
+        assert!(validate(&all, None, "  ", "mp3").is_err());
+        assert!(validate(&all, None, "music", "mp3").unwrap_err().contains("already"));
+        // editing Music may keep its own name
+        assert_eq!(validate(&all, Some("music"), "Music", "mp3 flac").unwrap(), ("Music".to_string(), vec!["mp3".to_string(), "flac".to_string()]));
+        assert!(validate(&all, None, "Podcasts", "").is_err());
+        assert_eq!(new_id("My MP3s!", &all), "my-mp3s");
+        assert_eq!(new_id("Music", &all), "music-2");
+        assert_eq!(new_id("آهنگ ها", &all), "آهنگ-ها");
+        assert_eq!(new_id("***", &all), "library");
+    }
+
+    #[test]
+    fn files_match_by_extension_only() {
+        let m = &defaults()[1];
+        assert!(m.matches("Song.MP3"));
+        assert!(m.matches("a.b.flac"));
+        assert!(!m.matches("mp3"));
+        assert!(!m.matches("cover.jpg"));
+        assert!(!m.matches("notes.mp3.txt"));
+        assert_eq!(m.count_text(1), "1 song");
+        assert_eq!(defaults()[0].count_text(12), "12 videos");
+    }
+
+    #[test]
+    fn saved_list_round_trips_and_bad_entries_drop() {
+        let mut all = defaults();
+        all.remove(0);
+        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()] });
+        let back = from_json(&to_json(&all)).unwrap();
+        assert_eq!(back, all);
+        // an empty saved list stays empty (not the defaults)
+        assert_eq!(from_json(&to_json(&[])).unwrap(), vec![]);
+        let v = json!({"libraries": [{"id": "x", "name": "X", "exts": []}, {"id": "", "name": "Y", "exts": ["a"]}, {"id": "z", "name": "Z", "exts": ["A"]}, {"id": "z", "name": "Z2", "exts": ["b"]}]});
+        let got = from_json(&v).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].exts, vec!["a"]);
+        assert!(from_json(&json!({})).is_none());
+        assert_eq!(missing_defaults(&all).iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec!["videos"]);
+    }
+
+    #[test]
+    fn junk_places_are_skipped() {
+        for p in [
+            r"C:\Windows\Web\Wallpaper",
+            r"C:\Program Files\App\res",
+            r"C:\Users\S\AppData\Local\Temp\x",
+            r"D:\SteamLibrary\steamapps\common\Game",
+            r"E:\code\app\node_modules\pkg\img",
+            r"E:\code\app\.git\objects",
+            r"C:\Users\S\.vscode\ext",
+            r"D:\$RECYCLE.BIN\S-1-5",
+            r"E:\proj\target\release\build",
+        ] {
+            assert!(skipped(p), "{p}");
+        }
+        for p in [r"C:\Users\S\Music\Album", r"D:\Movies", r"E:\Photos\2024\Trip", r"C:\Users\S\Videos\Windows tips", r"D:\"] {
+            assert!(!skipped(p), "{p}");
+        }
+        let q = defaults()[1].query();
+        assert!(q.starts_with("file: ext:mp3;flac;"), "{q}");
+        assert!(q.contains("!\\appdata\\") && q.contains("!\\."), "{q}");
+    }
+
+    #[test]
+    fn files_group_into_folders_newest_first() {
+        let files = [
+            (r"D:\Music\A", Some(10), 5),
+            (r"D:\Music\A", Some(20), 9),
+            (r"D:\Music\B", None, 3),
+            (r"C:\Program Files\X", Some(1), 99),
+            (r"d:\music\a", Some(1), 1),
+        ];
+        let g = group(files.iter().map(|(p, s, m)| (*p, *s, *m)));
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0], Folder { path: r"D:\Music\A".into(), files: 3, bytes: 31, newest: 9 });
+        assert_eq!(g[1].files, 1);
+        assert_eq!(g[1].bytes, 0);
+    }
+
+    /// A reply in Everything's QUERY2 layout (REQ_PATH | REQ_SIZE | REQ_MODIFIED), for the raw walker.
+    fn fake_reply(rows: &[(&str, u64, u64, bool)], total: u32) -> Vec<u8> {
+        use crate::evipc::*;
+        let req = REQ_PATH | REQ_SIZE | REQ_MODIFIED;
+        let mut head = vec![];
+        for v in [total, rows.len() as u32, 0, req, SORT_PATH_ASC] {
+            head.extend_from_slice(&v.to_le_bytes());
+        }
+        let data_at = 20 + rows.len() * 8;
+        let mut data = vec![];
+        let mut table = vec![];
+        for (p, size, m, dir) in rows {
+            table.extend_from_slice(&(if *dir { 1u32 } else { 0 }).to_le_bytes());
+            table.extend_from_slice(&((data_at + data.len()) as u32).to_le_bytes());
+            let w: Vec<u16> = p.encode_utf16().collect();
+            data.extend_from_slice(&(w.len() as u32).to_le_bytes());
+            for c in &w {
+                data.extend_from_slice(&c.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0]);
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&m.to_le_bytes());
+        }
+        [head, table, data].concat()
+    }
+
+    #[test]
+    fn raw_reply_walks_without_a_result_list() {
+        let b = fake_reply(&[(r"D:\Music\آلبوم", 5, 7, false), (r"D:\Music\آلبوم", u64::MAX, 8, false), (r"D:\Music", 0, 0, true)], 9);
+        let mut seen = vec![];
+        let (total, num) = crate::evipc::visit(&b, |e| seen.push((crate::evipc::utf16le(e.path), e.size, e.modified, e.is_dir))).unwrap();
+        assert_eq!((total, num), (9, 3));
+        assert_eq!(seen[0], (r"D:\Music\آلبوم".to_string(), Some(5), 7, false));
+        assert_eq!(seen[1].1, None);
+        assert!(seen[2].3);
+        // a cut or foreign reply is refused, never read past its end
+        assert!(crate::evipc::visit(&b[..b.len() - 5], |_| {}).is_none());
+        assert!(crate::evipc::visit(b"error: Everything is not running\r\n", |_| {}).is_none());
+    }
+
+    /// Live: the real index on this PC (`cargo test libraries_live -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn libraries_live() {
+        for lib in defaults() {
+            let r = folders(&lib, Duration::from_secs(5)).unwrap();
+            println!("{}: {} folders, {} files, cut {}, {:.0} ms", lib.name, r.folders.len(), r.files, r.cut, r.ms);
+            for f in r.folders.iter().take(5) {
+                println!("   {:>5}  {}", f.files, f.path);
+            }
+            assert!(r.folders.iter().all(|f| !skipped(&f.path)));
+        }
+    }
+}

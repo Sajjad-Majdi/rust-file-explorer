@@ -18,6 +18,7 @@ mod gfx;
 mod input;
 mod jobs;
 mod known;
+mod libs;
 mod look;
 mod model;
 mod motion;

@@ -46,6 +46,7 @@ pub mod explorer;
 pub mod info;
 pub mod journal;
 pub mod jumplist;
+pub mod libraries;
 pub mod list;
 pub mod menu;
 pub mod models;

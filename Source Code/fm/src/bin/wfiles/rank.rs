@@ -202,6 +202,7 @@ fn marker(path: &str, label: &str) -> Item {
         hl: vec![],
         recycled: None,
         empty: false,
+        count: 0,
     }
 }
 
@@ -210,7 +211,7 @@ mod tests {
     use super::*;
     fn it(path: &str, dir: bool, modified: u64) -> Item {
         let p = PathBuf::from(path);
-        Item { name: p.file_name().unwrap().to_string_lossy().into_owned(), path: p, is_dir: dir, size: None, modified, attrs: 0, kind: crate::ficons::Kind::Folder, folder: String::new(), hl: vec![], recycled: None, empty: false }
+        Item { name: p.file_name().unwrap().to_string_lossy().into_owned(), path: p, is_dir: dir, size: None, modified, attrs: 0, kind: crate::ficons::Kind::Folder, folder: String::new(), hl: vec![], recycled: None, empty: false, count: 0 }
     }
 
     #[test]

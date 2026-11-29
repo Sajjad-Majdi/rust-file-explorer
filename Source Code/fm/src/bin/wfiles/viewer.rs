@@ -1264,11 +1264,32 @@ impl Viewer {
         }
     }
 
+    /// The caption button under the real pointer (the leave messages come after the move that lit a new place).
+    fn caption_now(&self) -> VHit {
+        if self.full {
+            return VHit::None;
+        }
+        let Some((x, y)) = crate::app::cursor_in(self.hwnd, self.k()) else { return VHit::None };
+        let maxed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        if (!maxed && (x < 6.0 || x > self.w - 6.0 || y < 6.0 || y > self.h - 6.0)) || y >= TITLE_H {
+            return VHit::None;
+        }
+        match self.hit_at(x, y) {
+            h @ (VHit::Min | VHit::Max | VHit::Close) => h,
+            _ => VHit::None,
+        }
+    }
+
     fn mouse_leave(&mut self) {
         self.tracking = false;
+        // onto a caption button from inside: keep that button's hover (see the main window's WM_MOUSELEAVE)
+        self.nc_hover = self.caption_now();
+        if self.nc_hover != VHit::None {
+            crate::app::track_nc_leave(self.hwnd);
+        }
         if self.drag.is_none() {
             self.hover = VHit::None;
-            self.hov_f.only(None);
+            self.hov_f.only(if self.nc_hover != VHit::None { Some(self.nc_hover) } else { None });
             self.area_f.only(None);
             self.tip = None;
             self.anim();
@@ -2316,8 +2337,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             crate::app::WM_NCMOUSELEAVE => {
-                v.nc_hover = VHit::None;
-                v.set_hover(VHit::None);
+                v.nc_hover = v.caption_now();
+                if v.nc_hover != VHit::None {
+                    crate::app::track_nc_leave(hwnd);
+                }
+                let h = v.hover;
+                v.set_hover(h);
                 LRESULT(0)
             }
             WM_NCLBUTTONDOWN => match wp.0 as u32 {

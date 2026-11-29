@@ -96,7 +96,7 @@ pub fn pane_geoms(a: &App, t: usize) -> Vec<PG> {
 
 pub fn row_h(a: &App, t: usize, p: usize) -> f32 {
     let pane = &a.tabs[t].panes[p];
-    if pane.searching() { ROW2_H } else { a.look.row_h() }
+    if pane.searching() || pane.loc.is_lib_list() { ROW2_H } else { a.look.row_h() }
 }
 
 /// Height the size slider adds to the View menu.
@@ -137,6 +137,10 @@ pub struct PcLay {
     pub tw: f32,
     pub cols: usize,
     pub n_d: usize,
+    /// library tiles (after the drives)
+    pub n_l: usize,
+    pub head_l: f32,
+    pub y_l: f32,
     pub head_d: f32,
     pub y_d: f32,
     pub head_p: f32,
@@ -149,7 +153,8 @@ pub const PC_TILE_P: f32 = 56.0;
 pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let rows = a.tabs[t].panes[p].rows();
     let n_d = rows.iter().take_while(|i| i.kind == crate::ficons::Kind::Drive).count();
-    let n_p = rows.len() - n_d;
+    let n_l = rows.iter().skip(n_d).take_while(|i| lib_tile_id(&i.path).is_some()).count();
+    let n_p = rows.len() - n_d - n_l;
     let avail = (list.w - 40.0).max(120.0);
     // the tiles share the whole width (no empty band on the right)
     let cols = (((avail + 12.0) / (260.0 + 12.0)).floor() as usize).max(1);
@@ -157,11 +162,13 @@ pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let head_d = 10.0;
     let y_d = head_d + 34.0;
     let rows_d = n_d.div_ceil(cols);
-    let head_p = y_d + rows_d as f32 * (PC_TILE_D + 8.0) + 14.0;
+    let head_l = y_d + rows_d as f32 * (PC_TILE_D + 8.0) + 14.0;
+    let y_l = head_l + 34.0;
+    let head_p = if n_l == 0 { head_l } else { y_l + n_l.div_ceil(cols) as f32 * (PC_TILE_P + 8.0) + 14.0 };
     let y_p = head_p + 34.0;
     let rows_p = n_p.div_ceil(cols);
     let h = if n_p == 0 { head_p } else { y_p + rows_p as f32 * (PC_TILE_P + 8.0) + 12.0 };
-    PcLay { tw, cols, n_d, head_d, y_d, head_p, y_p, h }
+    PcLay { tw, cols, n_d, n_l, head_l, y_l, head_d, y_d, head_p, y_p, h }
 }
 
 /// Rect of item `i` in content coordinates: window x, y from the top of the list content (scroll not applied).
@@ -170,7 +177,13 @@ pub fn item_rect(a: &App, t: usize, p: usize, i: usize) -> Rect {
     let list = g.list;
     if is_pc(a, t, p) {
         let l = pc_lay(a, t, p, list);
-        let (k, y0, th) = if i < l.n_d { (i, l.y_d, PC_TILE_D) } else { (i - l.n_d, l.y_p, PC_TILE_P) };
+        let (k, y0, th) = if i < l.n_d {
+            (i, l.y_d, PC_TILE_D)
+        } else if i < l.n_d + l.n_l {
+            (i - l.n_d, l.y_l, PC_TILE_P)
+        } else {
+            (i - l.n_d - l.n_l, l.y_p, PC_TILE_P)
+        };
         return Rect::new(list.x + 20.0 + (k % l.cols) as f32 * (l.tw + 12.0), y0 + (k / l.cols) as f32 * (th + 8.0), l.tw, th);
     }
     if tiled(a, t, p) {
@@ -220,7 +233,8 @@ pub fn col_pos(a: &App, r: Rect, name_x: f32) -> ColPos {
     let right = r.r() - 10.0;
     // the Recycle Bin always shows where each item came from (in the Type column's place)
     let bin = a.pane().loc == Loc::RecycleBin;
-    let mut want = [(lk.col_date, lk.w_date), (lk.col_type || bin, if bin { lk.w_type.max(220.0) } else { lk.w_type }), (lk.col_size, lk.w_size)];
+    let lib_list = a.pane().loc.is_lib_list() && !a.pane().searching();
+    let mut want = [(lk.col_date, lk.w_date), (lk.col_type || bin || lib_list, if bin { lk.w_type.max(220.0) } else { lk.w_type }), (lk.col_size, lk.w_size)];
     let total = |w: &[(bool, f32)]| w.iter().filter(|c| c.0).map(|c| c.1 + 12.0).sum::<f32>();
     for drop in [1usize, 0, 2] {
         if right - name_x - total(&want) >= crate::look::NAME_MIN {
@@ -358,7 +372,7 @@ impl App {
             self.anim();
         }
         // caret blink only while a text field has focus
-        let field = self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some();
+        let field = self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
         if field && !self.caret_timer {
             self.caret_timer = true;
             self.timer(T_CARET, 530);
@@ -454,7 +468,7 @@ impl App {
         self.gfx.stroke_round(r.inset(-1.0, -1.0), rad + 1.0, if t.dark { C(0.0, 0.0, 0.0, 0.35) } else { C(0.06, 0.09, 0.16, 0.07) }, 1.0);
     }
 
-    fn toggle(&mut self, r: Rect, on: bool, h: Hit, t: &Theme) {
+    pub(crate) fn toggle(&mut self, r: Rect, on: bool, h: Hit, t: &Theme) {
         let tr = Rect::new(r.x, r.y + (r.h - 20.0) / 2.0, 40.0, 20.0);
         if on {
             self.gfx.fill_round(tr, 10.0, if self.hov(h) { t.accent2 } else { t.accent });
@@ -467,7 +481,7 @@ impl App {
         self.hit(tr, h);
     }
 
-    fn dropdown(&mut self, r: Rect, label: &str, h: Hit, t: &Theme, font: Font) {
+    pub(crate) fn dropdown(&mut self, r: Rect, label: &str, h: Hit, t: &Theme, font: Font) {
         self.gfx.fill_round(r, R_CTRL, t.field);
         self.gfx.stroke_round(r, R_CTRL, t.field_border, 1.0);
         if self.hov(h) {
@@ -492,7 +506,7 @@ impl App {
     }
 
     /// A text input: one even, subtle border at rest; a clean accent ring all around when focused (no bottom bar).
-    fn field_box(&mut self, r: Rect, focus: bool, t: &Theme) {
+    pub(crate) fn field_box(&mut self, r: Rect, focus: bool, t: &Theme) {
         self.gfx.fill_round(r, R_CTRL, t.field);
         if focus {
             self.gfx.stroke_round(r, R_CTRL, t.accent, 1.5);
@@ -616,6 +630,10 @@ impl App {
                 Loc::Cleanup => self.gfx.glyph(crate::cleanup_page::BROOM, ir, 15.0, t.text2),
                 Loc::RecycleBin => self.gfx.glyph(0xE74D, ir, 15.0, t.text2),
                 Loc::ThisPc => self.gfx.glyph(0xE7F8, ir, 15.0, t.text2),
+                Loc::Lib(ref id, None) => {
+                    let k = fmcore::libraries::get(id).map(|l| l.kind).unwrap_or_default();
+                    self.gfx.glyph(lib_glyph(&k).0, ir, 15.0, crate::libs::lib_color(&k, t));
+                }
                 Loc::Folder(ref p) if p.parent().is_none() && self.is_disc(p) => ficons::disc(&self.gfx, t, ir),
                 Loc::Folder(ref p) if p.parent().is_none() => ficons::draw(&self.gfx, t, Kind::Drive, ir),
                 _ => ficons::draw(&self.gfx, t, Kind::Folder, ir),
@@ -733,6 +751,9 @@ impl App {
 
     fn crumbs(&self) -> Vec<(String, Loc)> {
         let loc = &self.pane().loc;
+        if let Some(v) = lib_crumbs(loc) {
+            return v;
+        }
         let mut v = vec![];
         match loc {
             Loc::Folder(p) => {
@@ -1046,6 +1067,10 @@ impl App {
                 Loc::Cleanup => self.gfx.glyph(crate::cleanup_page::BROOM, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, t.text2),
                 Loc::RecycleBin => self.gfx.glyph(0xE74D, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, t.text2),
                 Loc::ThisPc => self.gfx.glyph(0xE7F8, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, t.text2),
+                Loc::Lib(ref id, _) => {
+                    let k = fmcore::libraries::get(id).map(|l| l.kind).unwrap_or_default();
+                    self.gfx.glyph(lib_glyph(&k).0, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, crate::libs::lib_color(&k, t));
+                }
                 _ => ficons::draw(&self.gfx, t, Kind::Folder, ir),
             }
             let crumbs = self.crumbs();
@@ -1177,6 +1202,8 @@ impl App {
             }
             y += 6.0;
         }
+        // libraries: the virtual drives (Videos, Music, Pictures, the user's own)
+        y = self.paint_side_libs(x, y, w, area, &mut reveal, fs, t);
         if self.look.show_pinned {
             group(self, &mut y, "Pinned");
             for (i, (name, glyph, color, loc)) in side.iter().enumerate() {
@@ -1262,7 +1289,7 @@ impl App {
         }
     }
 
-    fn nav_bg(&mut self, r: Rect, sel: bool, h: Hit, t: &Theme) {
+    pub(crate) fn nav_bg(&mut self, r: Rect, sel: bool, h: Hit, t: &Theme) {
         let (hk, pk) = (self.hk(h), self.pk(h));
         if sel {
             self.gfx.fill_round(r, R_CTRL, t.navsel);
@@ -1302,7 +1329,8 @@ impl App {
         let area = Rect::new(0.0, y, x + 46.0, (limit - y).max(0.0));
         let n_d = if self.look.show_drives { drives.len() } else { 0 };
         let n_p = if self.look.show_pinned { side.len() } else { 0 };
-        let content = 38.0 + 38.0 * n_d as f32 + if self.look.show_drives { 16.0 } else { 0.0 } + 38.0 * n_p as f32;
+        let n_l = self.rail_libs();
+        let content = 38.0 + 38.0 * n_d as f32 + if self.look.show_drives { 16.0 } else { 0.0 } + 38.0 * n_l as f32 + if n_l > 0 { 16.0 } else { 0.0 } + 38.0 * n_p as f32;
         let max = (content - area.h).max(0.0);
         self.side_scrolled(area, content, None);
         self.side_area = area;
@@ -1356,6 +1384,7 @@ impl App {
             self.gfx.fill(Rect::new(x + 8.0, y, 24.0, 1.0), t.divider);
             y += 10.0;
         }
+        y = self.paint_rail_libs(x, y, area, t);
         if self.look.show_pinned {
             for (i, (_, glyph, color, loc)) in side.iter().enumerate() {
                 let r = Rect::new(x, y, 40.0, 36.0);
@@ -1551,6 +1580,8 @@ impl App {
     fn paint_list(&mut self, g: PG, p: usize, t: &Theme) {
         let cur = self.cur;
         let pane_searching = self.tabs[cur].panes[p].searching();
+        let lib_list = self.tabs[cur].panes[p].loc.is_lib_list() && !pane_searching;
+        let lib = self.tabs[cur].panes[p].loc.lib();
         let pc = is_pc(self, cur, p);
         let grid = tiled(self, cur, p) && !pc;
         let (fs, fs2) = (self.look.text(), self.look.small_text());
@@ -1567,7 +1598,13 @@ impl App {
                 heads.push((if bin { "Date deleted" } else { "Date modified" }, x, w, SortCol::Date, false, 1));
             }
             if let Some((x, w)) = cp.ty {
-                heads.push((if bin { "Original location" } else { "Type" }, x, w, SortCol::Type, false, 3));
+                let cap = match lib.as_ref().map(|l| l.noun().1) {
+                    Some("videos") => "Videos",
+                    Some("songs") => "Songs",
+                    Some("pictures") => "Pictures",
+                    _ => "Files",
+                };
+                heads.push((if bin { "Original location" } else if lib_list { cap } else { "Type" }, x, w, SortCol::Type, false, 3));
             }
             if let Some((x, w)) = cp.size {
                 heads.push(("Size", x, w, SortCol::Size, true, 2));
@@ -1672,7 +1709,12 @@ impl App {
             } else if pane_searching {
                 if self.tabs[cur].panes[p].search.as_ref().map(|s| s.busy && !s.quiet()).unwrap_or(false) { String::new() } else { "No results".into() }
             } else {
-                if self.tabs[cur].panes[p].loc == Loc::RecycleBin { "The Recycle Bin is empty".into() } else { "This folder is empty".into() }
+                match (&self.tabs[cur].panes[p].loc, &lib) {
+                    (Loc::RecycleBin, _) => "The Recycle Bin is empty".into(),
+                    (Loc::Lib(_, None), Some(l)) => format!("No {} found", l.noun().1),
+                    (Loc::Lib(_, Some(_)), Some(l)) => format!("No {} in this folder", l.noun().1),
+                    _ => "This folder is empty".into(),
+                }
             };
             self.gfx.text(&msg, Rect::new(list.x, list.y + 40.0, list.w, 24.0), Font::Ui, 13.0, 400, Align::Center, t.text3);
             // a hint of what to do next (empty folder / no results)
@@ -1692,7 +1734,7 @@ impl App {
                 } else {
                     "Check the spelling or try fewer words"
                 }
-            } else if self.tabs[cur].panes[p].loc == Loc::RecycleBin {
+            } else if matches!(self.tabs[cur].panes[p].loc, Loc::RecycleBin | Loc::Lib(..)) {
                 ""
             } else {
                 "Drop files here, or press Ctrl+Shift+N for a new folder"
@@ -1765,7 +1807,11 @@ impl App {
             // section titles of the This PC page
             let hy = list.y + l.head_d - scroll + dy;
             self.gfx.text("Drives", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
-            if l.n_d < n {
+            if l.n_l > 0 {
+                let hy = list.y + l.head_l - scroll + dy;
+                self.gfx.text("Libraries", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
+            }
+            if l.n_d + l.n_l < n {
                 let hy = list.y + l.head_p - scroll + dy;
                 self.gfx.text("Pinned", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
             }
@@ -1812,6 +1858,8 @@ impl App {
             if let Some(l) = pl {
                 if i < l.n_d {
                     self.paint_drive_tile(r, it, t);
+                } else if i < l.n_d + l.n_l {
+                    self.paint_lib_tile(r, it, t);
                 } else {
                     self.item_icon_a(&it.path, &it.name, true, it.attrs, it.modified, Kind::Folder, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), t);
                     self.gfx.text(&it.name, Rect::new(r.x + 56.0, r.y + 9.0, r.w - 66.0, 20.0), Font::Ui, fs, 400, Align::Left, t.text);
@@ -1858,7 +1906,7 @@ impl App {
                     self.inline_rect = fr;
                     self.field_box(fr, true, t);
                     self.field_text(FieldId::Inline, f, Rect::new(fr.x + 6.0, fr.y, fr.w - 12.0, fr.h), 13.0, true, t, &[]);
-                } else if pane_searching {
+                } else if pane_searching || lib_list {
                     let spans: Vec<Span> = it.hl.iter().map(|(s, l)| Span { start: *s, len: *l, color: t.accent_text, weight: 600, italic: false }).collect();
                     self.gfx.text_spans(&name, Rect::new(nx, r.y + 5.0, nw, 20.0), Font::Ui, fs, 400, t.text, &spans);
                     self.gfx.text(&it.folder, Rect::new(nx, r.y + 25.0, nw, 16.0), Font::Ui, fs2, 400, Align::Left, t.text3);
@@ -1872,6 +1920,8 @@ impl App {
                 if let Some((x, w)) = cp.ty {
                     let ty = if it.recycled.is_some() {
                         it.folder.clone()
+                    } else if let (true, Some(l)) = (lib_list, lib.as_ref()) {
+                        l.count_text(it.count)
                     } else if it.kind == Kind::Drive {
                         "Drive".to_string()
                     } else {
@@ -2343,12 +2393,12 @@ impl App {
     }
 
     // ------------------------------------------------------------------ settings
-    fn set_card(&mut self, r: Rect, t: &Theme) {
+    pub(crate) fn set_card(&mut self, r: Rect, t: &Theme) {
         self.gfx.fill_round(r, R_CARD, t.card.a(self.panel_alpha()));
         self.gfx.stroke_round(r, R_CARD, t.stroke, 1.0);
     }
 
-    fn set_row(&mut self, x: f32, y: f32, w: f32, h: f32, glyph: u32, title: &str, sub: &str, first: bool, t: &Theme) {
+    pub(crate) fn set_row(&mut self, x: f32, y: f32, w: f32, h: f32, glyph: u32, title: &str, sub: &str, first: bool, t: &Theme) {
         if !first {
             self.gfx.fill(Rect::new(x, y, w, 1.0), t.divider);
         }
@@ -2395,16 +2445,14 @@ impl App {
         for r in &roots {
             walk(self, r, 0, &mut rows);
         }
-        let tree_h = 30.0 + 22.0 + 32.0 * rows.len() as f32 + 10.0;
-        let h = 30.0 + 30.0 + chips_h + tree_h + 52.0 + 4.0;
+        let tree_h = 30.0 + 32.0 * rows.len() as f32 + 10.0;
+        let h = 30.0 + chips_h + tree_h + 52.0 + 4.0;
         let r = Rect::new(x, y, w, h);
         self.set_card(r, t);
-        self.gfx.text("Search", Rect::new(r.x + 16.0, r.y + 12.0, 120.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
-        self.gfx.text("For searches of This PC", Rect::new(r.x + 80.0, r.y + 12.0, r.w - 96.0, 20.0), Font::Ui, 12.0, 400, Align::Right, t.text3);
-        let mut ry = r.y + 30.0;
+        let mut ry = r.y;
         let sub = |a: &mut App, ry: &mut f32, title: &str| {
             // the first section sits right under the card title: no line there
-            if *ry > r.y + 31.0 {
+            if *ry > r.y + 1.0 {
                 a.gfx.fill(Rect::new(r.x, *ry, r.w, 1.0), t.divider);
             }
             a.gfx.text(title, Rect::new(r.x + 46.0, *ry + 8.0, r.w - 62.0, 20.0), Font::Ui, 12.0, 600, Align::Left, t.text3);
@@ -2429,8 +2477,6 @@ impl App {
         ry += chips_h;
         // places: tick the drives and folders to search (like Windows' Indexing Options)
         sub(self, &mut ry, "Places to search");
-        self.gfx.text("Ticked folders are searched. Open a drive to pick single folders.", Rect::new(r.x + 46.0, ry - 6.0, r.w - 62.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
-        ry += 22.0;
         self.place_rows = rows.iter().map(|r| r.0.clone()).collect();
         for (i, (p, depth)) in rows.iter().enumerate() {
             let rx0 = r.x + 16.0 + 20.0 * *depth as f32;
@@ -2482,21 +2528,67 @@ impl App {
         r.b() + 12.0
     }
 
+    /// Settings: the categories on the left (the version under them), the chosen category's page on the right,
+    /// in sections (a small heading over a card of rows). Only the page scrolls.
     fn paint_settings(&mut self, t: &Theme) {
         let c = content_rect(self);
         self.hit(c, Hit::ListBg(0));
-        let max = (self.settings_h - c.h).max(0.0);
+        let nav_w = if c.w < 640.0 { 168.0 } else { 224.0 };
+        // categories
+        let cat = self.set_cat as usize % SET_CATS.len();
+        let mut ny = c.y + 16.0;
+        for (i, (title, glyph, _)) in SET_CATS.iter().enumerate() {
+            let r = Rect::new(c.x + 12.0, ny, nav_w - 24.0, 36.0);
+            let h = Hit::SetCat(i as u8);
+            self.nav_bg(r, i == cat, h, t);
+            self.gfx.glyph(*glyph, Rect::new(r.x + 12.0, r.y, 16.0, r.h), 16.0, t.text2);
+            self.gfx.text(title, Rect::new(r.x + 40.0, r.y, r.w - 48.0, r.h), Font::Ui, 13.0, if i == cat { 600 } else { 400 }, Align::Left, t.text);
+            self.hit(r, h);
+            ny += 40.0;
+        }
+        // the version: small plain text at the bottom of the list
+        let vy = (c.b() - 32.0).max(ny + 8.0);
+        self.gfx.text(&format!("Version {}", env!("CARGO_PKG_VERSION")), Rect::new(c.x + 24.0, vy, nav_w - 36.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
+        // the page
+        let pg = Rect::new(c.x + nav_w, c.y, c.w - nav_w, c.h);
+        let max = (self.settings_h - pg.h).max(0.0);
         if self.pane().scroll > max && self.settings_h > 0.0 {
             self.pane_mut().scroll = max;
         }
         let scroll = self.pane().scroll;
-        self.gfx.clip(c);
-        // one column on a narrow window
-        let one = c.w < 760.0;
-        let colw = if one { c.w - 40.0 } else { (c.w - 40.0 - 12.0) / 2.0 };
-        let lx = c.x + 20.0;
-        let rx = if one { lx } else { lx + colw + 12.0 };
-        let mut y = c.y + 16.0 - scroll;
+        let k = prog(self.pane().shown_at, 300.0, self.shooting);
+        self.gfx.clip(pg);
+        if k != 1.0 {
+            self.gfx.opacity_layer(pg, k.clamp(0.05, 1.0));
+            self.anim();
+        }
+        let colw = (pg.w - 32.0).clamp(240.0, 760.0);
+        let lx = pg.x + 8.0;
+        let top = pg.y + 16.0 - scroll + (1.0 - k) * 8.0;
+        self.gfx.text(SET_CATS[cat].0, Rect::new(lx + 2.0, top, colw, 32.0), Font::Display, 20.0, 600, Align::Left, t.text);
+        let y = top + 48.0;
+        let end = match cat {
+            0 => self.set_general(lx, y, colw, t),
+            1 => self.set_appearance(lx, y, colw, t),
+            2 => self.paint_libs_settings(lx, y, colw, t),
+            3 => self.set_search(lx, y, colw, t),
+            _ => self.set_updates(lx, y, colw, t),
+        };
+        if k != 1.0 {
+            self.gfx.pop_layer();
+        }
+        self.settings_h = end + scroll - (1.0 - k) * 8.0 - pg.y + 16.0;
+        self.gfx.unclip();
+    }
+
+    /// A section heading of a Settings page; returns where its card starts.
+    fn set_section(&mut self, x: f32, y: f32, w: f32, title: &str, t: &Theme) -> f32 {
+        self.gfx.text(title, Rect::new(x + 2.0, y, w, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
+        y + 28.0
+    }
+
+    /// General: default file manager, start page, files and folders.
+    fn set_general(&mut self, lx: f32, mut y: f32, colw: f32, t: &Theme) -> f32 {
         // Default file manager: the text wraps and the buttons go to a second line when the column is narrow, so
         // nothing ever leaves the card
         let st = fmcore::defaultfm::status();
@@ -2526,15 +2618,53 @@ impl App {
         self.button(Rect::new(tx, r.y + by, b1w, 32.0), b1l, 0, if all { Btn::Disabled } else { Btn::Accent }, Hit::Set(1), t);
         let (b2x, b2y) = if two_rows { (tx, r.y + by + 40.0) } else { (tx + b1w + 8.0, r.y + by) };
         self.button(Rect::new(b2x, b2y, b2w, 32.0), "Restore Explorer", 0, if any { Btn::Std } else { Btn::Disabled }, Hit::Set(2), t);
-        y = r.b() + 12.0;
-        // Personalize: theme, background, transparency, accent, corners
+        y = r.b() + 24.0;
+        // start page
+        y = self.set_section(lx, y, colw, "Start", t);
+        let dw = 168.0f32.min(colw * 0.45);
+        let r = Rect::new(lx, y, colw, 48.0);
+        self.set_card(r, t);
+        let start_label = self.start_options().into_iter().find(|o| o.1 == self.look.start).map(|o| o.0).unwrap_or_else(|| "This PC".into());
+        self.set_row(r.x, r.y, r.w, 48.0, 0xE80F, "Start page", "", true, t);
+        self.dropdown(Rect::new(r.r() - 16.0 - dw, r.y + 8.0, dw, 32.0), &start_label, Hit::Set(33), t, Font::Ui);
+        y = r.b() + 24.0;
+        // files and folders
+        y = self.set_section(lx, y, colw, "Files and folders", t);
+        let rows: [(u32, &str, &str, bool, u8); 4] = [
+            (0xE8B7, "Show folder sizes", "", self.ui.sizes, 4),
+            (0xE8AC, "Show file extensions", "", self.ui.ext, 5),
+            (0xE7B3, "Show hidden files", "", self.ui.hidden, 6),
+            (0xE74D, "Ask before delete", "Delete goes to the Recycle Bin and can be undone", self.ui.ask_delete, 7),
+        ];
+        let r = Rect::new(lx, y, colw, 4.0 * 48.0 + 4.0 + 48.0 + 48.0);
+        self.set_card(r, t);
+        let mut ry = r.y;
+        for (i, (g, title, sub, on, id)) in rows.iter().enumerate() {
+            let h = if sub.is_empty() { 48.0 } else { 52.0 };
+            self.set_row(r.x, ry, r.w, h, *g, title, sub, i == 0, t);
+            self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, h), *on, Hit::Set(*id), t);
+            ry += h;
+        }
+        // where a double-clicked picture opens: the built-in viewer (default) or the Windows default app
+        self.set_row(r.x, ry, r.w, 48.0, 0xE91B, "Open pictures in", "", false, t);
+        let pw = 214.0f32.min(r.w * 0.5);
+        let full = crate::input::PICTURE_OPENERS[if self.ui.viewer { 0 } else { 1 }];
+        let label = if self.ui.viewer && self.gfx.measure(full, Font::Ui, 13.0, 400) > pw - 50.0 { "Built-in viewer" } else { full };
+        self.dropdown(Rect::new(r.r() - 16.0 - pw, ry + 8.0, pw, 32.0), label, Hit::Set(35), t, Font::Ui);
+        ry += 48.0;
+        self.paint_cleanup_hidden(Rect::new(r.x, ry, r.w, 48.0), t);
+        r.b() + 12.0
+    }
+
+    /// Appearance: colours, layout, sidebar sections, columns.
+    fn set_appearance(&mut self, lx: f32, mut y: f32, colw: f32, t: &Theme) -> f32 {
         let lk = self.look.clone();
-        let rows_h = 38.0 + 48.0 * 4.0 + 48.0 + 44.0 + if self.accent_field.is_some() { PICK_H } else { 0.0 } + 48.0 + 4.0;
+        let dw = 168.0f32.min(colw * 0.45);
+        y = self.set_section(lx, y, colw, "Colours", t);
+        let rows_h = 48.0 * 4.0 + 48.0 + 44.0 + if self.accent_field.is_some() { PICK_H } else { 0.0 } + 48.0;
         let r = Rect::new(lx, y, colw, rows_h);
         self.set_card(r, t);
-        self.gfx.text("Personalize", Rect::new(r.x + 16.0, r.y + 12.0, 200.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
-        let mut ry = r.y + 38.0;
-        let dw = 168.0f32.min(r.w * 0.45);
+        let mut ry = r.y;
         let dd = |a: &mut App, ry: f32, glyph: u32, title: &str, val: &str, id: u8, first: bool| {
             a.set_row(r.x, ry, r.w, 48.0, glyph, title, "", first, t);
             a.dropdown(Rect::new(r.r() - 16.0 - dw, ry + 8.0, dw, 32.0), val, Hit::Set(id), t, Font::Ui);
@@ -2559,7 +2689,6 @@ impl App {
         // the accent colours the whole window; this is how strongly (the chroma of the panel tones)
         dd(self, ry, 0xE2B1, "Colour strength", crate::look::STRENGTHS[lk.strength as usize % 3], 34, false);
         ry += 48.0;
-        // accent: Windows, presets, custom
         // the one colour the whole window follows: Windows, Follow desktop (the wallpaper), a preset or custom
         self.set_row(r.x, ry, r.w, 48.0, 0xE790, "Accent color", match (lk.desktop, lk.accent) {
             (true, _) => "Follow desktop (wallpaper colour)",
@@ -2636,17 +2765,16 @@ impl App {
             ry += PICK_H;
         }
         dd(self, ry, 0xE8B3, "Corners", crate::look::CORNERS[lk.square as usize], 25, false);
-        y = r.b() + 12.0;
-        // Layout: density, text and icon size, sidebar, columns, start page
-        let rows_h = 38.0 + 48.0 * 6.0 + 3.0 * 44.0 + 30.0 + 3.0 * 44.0 + 30.0 + 48.0 + 4.0;
-        let r = Rect::new(lx, y, colw, rows_h);
+        y = r.b() + 24.0;
+        // layout: density, text and icon size, sidebar width, toolbar
+        y = self.set_section(lx, y, colw, "Layout", t);
+        let r = Rect::new(lx, y, colw, 48.0 * 5.0);
         self.set_card(r, t);
-        self.gfx.text("Layout", Rect::new(r.x + 16.0, r.y + 12.0, 200.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
-        let mut ry = r.y + 38.0;
         let dd = |a: &mut App, ry: f32, glyph: u32, title: &str, val: &str, id: u8, first: bool| {
             a.set_row(r.x, ry, r.w, 48.0, glyph, title, "", first, t);
             a.dropdown(Rect::new(r.r() - 16.0 - dw, ry + 8.0, dw, 32.0), val, Hit::Set(id), t, Font::Ui);
         };
+        let mut ry = r.y;
         dd(self, ry, 0xE8FD, "Density", crate::look::DENSITY[lk.density as usize % 2], 22, true);
         ry += 48.0;
         dd(self, ry, 0xE8D2, "Text size", crate::look::SIZES3[lk.font as usize % 3], 23, false);
@@ -2657,169 +2785,138 @@ impl App {
         dd(self, ry, 0xE700, "Sidebar width", &sw_label, 26, false);
         ry += 48.0;
         dd(self, ry, 0xE712, "Toolbar", crate::look::TOOLBARS[lk.toolbar as usize % 2], 36, false);
-        ry += 48.0;
-        let sub = |a: &mut App, ry: &mut f32, title: &str| {
-            a.gfx.fill(Rect::new(r.x, *ry, r.w, 1.0), t.divider);
-            a.gfx.text(title, Rect::new(r.x + 46.0, *ry + 8.0, 300.0, 20.0), Font::Ui, 12.0, 600, Align::Left, t.text3);
-            *ry += 30.0;
-        };
-        sub(self, &mut ry, "Sidebar sections");
-        for (title, on, id) in [("Drives", lk.show_drives, 28u8), ("Pinned", lk.show_pinned, 27), ("Recent", lk.show_recent, 29)] {
-            self.gfx.text(title, Rect::new(r.x + 46.0, ry, r.w - 120.0, 44.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-            self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, 44.0), on, Hit::Set(id), t);
-            ry += 44.0;
+        y = r.b() + 24.0;
+        // what the sidebar shows, and the columns of the Details view
+        for (head, rows) in [
+            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29)]),
+            ("Columns", vec![(0xE787, "Date modified", lk.col_date, 30), (0xE8EC, "Type", lk.col_type, 31), (0xE9A6, "Size", lk.col_size, 32)]),
+        ] {
+            y = self.set_section(lx, y, colw, head, t);
+            let r = Rect::new(lx, y, colw, 48.0 * rows.len() as f32);
+            self.set_card(r, t);
+            for (i, (g, title, on, id)) in rows.iter().enumerate() {
+                let ry = r.y + 48.0 * i as f32;
+                self.set_row(r.x, ry, r.w, 48.0, *g, title, "", i == 0, t);
+                self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, 48.0), *on, Hit::Set(*id), t);
+            }
+            y = r.b() + 24.0;
         }
-        sub(self, &mut ry, "Columns");
-        for (title, on, id) in [("Date modified", lk.col_date, 30u8), ("Type", lk.col_type, 31), ("Size", lk.col_size, 32)] {
-            self.gfx.text(title, Rect::new(r.x + 46.0, ry, r.w - 120.0, 44.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-            self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, 44.0), on, Hit::Set(id), t);
-            ry += 44.0;
-        }
-        let start_label = self.start_options().into_iter().find(|o| o.1 == lk.start).map(|o| o.0).unwrap_or_else(|| "This PC".into());
-        dd(self, ry, 0xE80F, "Start page", &start_label, 33, false);
-        y = r.b() + 12.0;
-        // right column: search and AI (below the left one on a narrow window)
-        let left_end = y;
-        let mut y = if one { left_end } else { c.y + 16.0 - scroll };
+        y - 12.0
+    }
+
+    /// Search and AI: the Everything index, AI Search (switch, key, relay), the rules for This PC searches.
+    fn set_search(&mut self, lx: f32, mut y: f32, colw: f32, t: &Theme) -> f32 {
         let ev = match self.set.ev_running {
             None => "Checking...".to_string(),
             Some(true) => format!("Running · {} items", fmt::thousands(self.set.ev_total as u64)),
             Some(false) => "Not running (search walks the folder instead)".into(),
         };
+        y = self.set_section(lx, y, colw, "Index", t);
+        let r = Rect::new(lx, y, colw, 52.0);
+        self.set_card(r, t);
+        self.gfx.glyph(0xE721, Rect::new(r.x + 16.0, r.y, 18.0, 52.0), 16.0, t.text2);
+        self.gfx.text("Everything index", Rect::new(r.x + 46.0, r.y + 8.0, r.w - 80.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+        let dot_c = if self.set.ev_running == Some(true) { t.ok } else { t.text3 };
+        self.gfx.ellipse(r.x + 50.0, r.y + 35.0, 4.0, dot_c, true, 1.0);
+        self.gfx.text(&ev, Rect::new(r.x + 60.0, r.y + 27.0, r.w - 80.0, 16.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
+        y = r.b() + 24.0;
+        // AI Search: switch + what it does and exactly what is sent; the key and relay rows show only once it is on
         let ai_switch = crate::ai::switch_on();
         let has_key = crate::ai::has_key();
-
         let note_h = self.gfx.para_height(crate::ai::SENT_NOTE, colw - 46.0 - 72.0, Font::Ui, 12.0, 16.0, false);
         let ai_h = 30.0 + note_h + 12.0;
-        // the key and relay rows show only once AI Search is switched on (they are what it needs)
-        let ai_rows = crate::ai::switch_on();
-        let rows_h = 38.0 + 52.0 + ai_h + if ai_rows { 96.0 + 122.0 } else { 0.0 } + 4.0;
-        let r = Rect::new(rx, y, colw, rows_h);
+        y = self.set_section(lx, y, colw, "AI Search", t);
+        let r = Rect::new(lx, y, colw, ai_h + if ai_switch { 96.0 + 122.0 } else { 0.0 });
         self.set_card(r, t);
-        self.gfx.text("Search and AI", Rect::new(r.x + 16.0, r.y + 12.0, 200.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
-        let mut ry = r.y + 38.0;
-        self.set_row(r.x, ry, r.w, 52.0, 0xE721, "Everything index", "", true, t);
-        self.gfx.fill(Rect::new(r.x + 46.0, ry + 8.0, r.w - 80.0, 36.0), t.card);
-        self.gfx.text("Everything index", Rect::new(r.x + 46.0, ry + 8.0, r.w - 80.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-        let dot_c = if self.set.ev_running == Some(true) { t.ok } else { t.text3 };
-        self.gfx.ellipse(r.x + 50.0, ry + 35.0, 4.0, dot_c, true, 1.0);
-        self.gfx.text(&ev, Rect::new(r.x + 60.0, ry + 27.0, r.w - 80.0, 16.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
-        ry += 52.0;
-        // AI Search: switch + what it does and exactly what is sent
-        self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
+        let mut ry = r.y;
         self.gfx.glyph(0xF4A5, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
         self.gfx.text("AI features", Rect::new(r.x + 46.0, ry + 8.0, r.w - 120.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
         self.gfx.para(crate::ai::SENT_NOTE, Rect::new(r.x + 46.0, ry + 30.0, r.w - 46.0 - 72.0, note_h + 2.0), Font::Ui, 12.0, 400, Align::Left, t.text2, 16.0, false, 0);
         self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry + 4.0, 40.0, 28.0), ai_switch, Hit::Set(9), t);
         ry += ai_h;
-        if ai_rows {
-        // API key (masked) + Save + Test key + link
-        self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
-        self.gfx.glyph(0xE8D7, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
-        self.gfx.text("Gemini API key", Rect::new(r.x + 46.0, ry + 8.0, 200.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-        let lw = self.gfx.measure("Get a free key", Font::Ui, 12.0, 400);
-        let lr = Rect::new(r.r() - 16.0 - lw - 18.0, ry + 8.0, lw + 18.0, 20.0);
-        self.gfx.text("Get a free key", Rect::new(lr.x, lr.y, lw + 2.0, lr.h), Font::Ui, 12.0, 400, Align::Left, if self.hov(Hit::Set(14)) { t.accent2 } else { t.accent_text });
-        self.gfx.glyph(0xE8A7, Rect::new(lr.x + lw + 4.0, lr.y, 12.0, lr.h), 10.0, t.accent_text);
-        self.hit(lr, Hit::Set(14));
-        let fy = ry + 34.0;
-        let sw_ = self.gfx.measure("Save", Font::Ui, 13.0, 400) + 26.0;
-        let tw_ = self.gfx.measure("Test key", Font::Ui, 13.0, 400) + 26.0;
-        let fr = Rect::new(r.x + 46.0, fy, r.w - 46.0 - 16.0 - sw_ - 8.0 - tw_ - 8.0, 32.0);
-        let focus = self.key_focus;
-        self.field_box(fr, focus, t);
-        let masked: String = if self.key_field.text.is_empty() && !focus && has_key { "\u{2022}".repeat(24) } else { "\u{2022}".repeat(self.key_field.text.chars().count()) };
-        let mut mf = crate::fmt::Field::new(&masked);
-        mf.caret = masked.chars().count();
-        mf.anchor = mf.caret;
-        self.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, focus, t, &[]);
-        if masked.is_empty() && !focus {
-            self.gfx.text("Paste your Gemini API key", Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
-        }
-        self.hit(fr, Hit::Set(15));
-        let can_save = !self.key_field.text.trim().is_empty();
-        self.button(Rect::new(fr.r() + 8.0, fy, sw_, 32.0), "Save", 0, if can_save { Btn::Accent } else { Btn::Disabled }, Hit::Set(16), t);
-        self.button(Rect::new(fr.r() + 8.0 + sw_ + 8.0, fy, tw_, 32.0), "Test key", 0, if has_key || can_save { Btn::Std } else { Btn::Disabled }, Hit::Set(17), t);
-        let status = self.set.msg.clone().unwrap_or_else(|| if crate::ai::key_from_env() { "Using the key from GEMINI_API_KEY (environment)".into() } else if has_key { "Key saved (encrypted for this Windows user)".into() } else { "No key saved".into() });
-        let sc = if self.set.msg_ok { t.ok } else if self.set.msg.is_some() { t.warn } else { t.text3 };
-        self.gfx.text(&status, Rect::new(r.x + 46.0, fy + 36.0, r.w - 62.0, 18.0), Font::Ui, 12.0, 400, Align::Left, sc);
-        ry += 96.0;
-        // relay (optional): where Google is blocked, the address of a relay that keeps Google's paths, the header
-        // that carries its secret, and the secret (masked)
-        self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
-        self.gfx.glyph(0xE774, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
-        self.gfx.text("Relay (optional)", Rect::new(r.x + 46.0, ry + 8.0, 160.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-        self.gfx.text("Where Google is blocked", Rect::new(r.x + 200.0, ry + 8.0, r.w - 216.0, 20.0), Font::Ui, 12.0, 400, Align::Right, t.text3);
-        let (_, _, has_secret) = crate::ai::relay_saved();
-        let fx = r.x + 46.0;
-        let fw = r.w - 46.0 - 16.0;
-        let rf = self.relay_fields.clone();
-        let rfocus = self.relay_focus;
-        let field = |a: &mut App, fr: Rect, i: usize, shown: &crate::fmt::Field, hint: &str| {
-            let focus = rfocus == i as u8 + 1;
-            a.field_box(fr, focus, t);
-            a.field_text(if i < 2 { FieldId::Relay(i as u8) } else { FieldId::None }, shown, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, focus, t, &[]);
-            if shown.text.is_empty() && !focus {
-                a.gfx.text(hint, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
+        if ai_switch {
+            // API key (masked) + Save + Test key + link
+            self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
+            self.gfx.glyph(0xE8D7, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
+            self.gfx.text("Gemini API key", Rect::new(r.x + 46.0, ry + 8.0, 200.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+            let lw = self.gfx.measure("Get a free key", Font::Ui, 12.0, 400);
+            let lr = Rect::new(r.r() - 16.0 - lw - 18.0, ry + 8.0, lw + 18.0, 20.0);
+            self.gfx.text("Get a free key", Rect::new(lr.x, lr.y, lw + 2.0, lr.h), Font::Ui, 12.0, 400, Align::Left, if self.hov(Hit::Set(14)) { t.accent2 } else { t.accent_text });
+            self.gfx.glyph(0xE8A7, Rect::new(lr.x + lw + 4.0, lr.y, 12.0, lr.h), 10.0, t.accent_text);
+            self.hit(lr, Hit::Set(14));
+            let fy = ry + 34.0;
+            let sw_ = self.gfx.measure("Save", Font::Ui, 13.0, 400) + 26.0;
+            let tw_ = self.gfx.measure("Test key", Font::Ui, 13.0, 400) + 26.0;
+            let fr = Rect::new(r.x + 46.0, fy, r.w - 46.0 - 16.0 - sw_ - 8.0 - tw_ - 8.0, 32.0);
+            let focus = self.key_focus;
+            self.field_box(fr, focus, t);
+            let masked: String = if self.key_field.text.is_empty() && !focus && has_key { "\u{2022}".repeat(24) } else { "\u{2022}".repeat(self.key_field.text.chars().count()) };
+            let mut mf = crate::fmt::Field::new(&masked);
+            mf.caret = masked.chars().count();
+            mf.anchor = mf.caret;
+            self.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, focus, t, &[]);
+            if masked.is_empty() && !focus {
+                self.gfx.text("Paste your Gemini API key", Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
             }
-            a.hit(fr, Hit::Set(90 + i as u8));
-        };
-        field(self, Rect::new(fx, ry + 34.0, fw, 32.0), 0, &rf[0], "https://your-relay.example.com");
-        let sw2 = self.gfx.measure("Save", Font::Ui, 13.0, 400) + 26.0;
-        let hw = 140.0f32.min(fw * 0.35);
-        field(self, Rect::new(fx, ry + 74.0, hw, 32.0), 1, &rf[1], "x-relay-secret");
-        let masked: String = if rf[2].text.is_empty() && rfocus != 3 && has_secret { "\u{2022}".repeat(16) } else { "\u{2022}".repeat(rf[2].text.chars().count()) };
-        let mut mf = crate::fmt::Field::new(&masked);
-        mf.caret = masked.chars().count();
-        mf.anchor = mf.caret;
-        let sx = fx + hw + 8.0;
-        field(self, Rect::new(sx, ry + 74.0, fw - hw - 8.0 - sw2 - 8.0, 32.0), 2, &mf, "Secret");
-        self.button(Rect::new(fx + fw - sw2, ry + 74.0, sw2, 32.0), "Save", 0, Btn::Std, Hit::Set(93), t);
-        let _ = ry + 122.0;
+            self.hit(fr, Hit::Set(15));
+            let can_save = !self.key_field.text.trim().is_empty();
+            self.button(Rect::new(fr.r() + 8.0, fy, sw_, 32.0), "Save", 0, if can_save { Btn::Accent } else { Btn::Disabled }, Hit::Set(16), t);
+            self.button(Rect::new(fr.r() + 8.0 + sw_ + 8.0, fy, tw_, 32.0), "Test key", 0, if has_key || can_save { Btn::Std } else { Btn::Disabled }, Hit::Set(17), t);
+            let status = self.set.msg.clone().unwrap_or_else(|| if crate::ai::key_from_env() { "Using the key from GEMINI_API_KEY (environment)".into() } else if has_key { "Key saved (encrypted for this Windows user)".into() } else { "No key saved".into() });
+            let sc = if self.set.msg_ok { t.ok } else if self.set.msg.is_some() { t.warn } else { t.text3 };
+            self.gfx.text(&status, Rect::new(r.x + 46.0, fy + 36.0, r.w - 62.0, 18.0), Font::Ui, 12.0, 400, Align::Left, sc);
+            ry += 96.0;
+            // relay (optional): where Google is blocked, the address of a relay that keeps Google's paths, the header
+            // that carries its secret, and the secret (masked)
+            self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
+            self.gfx.glyph(0xE774, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
+            self.gfx.text("Relay (optional)", Rect::new(r.x + 46.0, ry + 8.0, 160.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+            self.gfx.text("Where Google is blocked", Rect::new(r.x + 200.0, ry + 8.0, r.w - 216.0, 20.0), Font::Ui, 12.0, 400, Align::Right, t.text3);
+            let (_, _, has_secret) = crate::ai::relay_saved();
+            let fx = r.x + 46.0;
+            let fw = r.w - 46.0 - 16.0;
+            let rf = self.relay_fields.clone();
+            let rfocus = self.relay_focus;
+            let field = |a: &mut App, fr: Rect, i: usize, shown: &crate::fmt::Field, hint: &str| {
+                let focus = rfocus == i as u8 + 1;
+                a.field_box(fr, focus, t);
+                a.field_text(if i < 2 { FieldId::Relay(i as u8) } else { FieldId::None }, shown, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, focus, t, &[]);
+                if shown.text.is_empty() && !focus {
+                    a.gfx.text(hint, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
+                }
+                a.hit(fr, Hit::Set(90 + i as u8));
+            };
+            field(self, Rect::new(fx, ry + 34.0, fw, 32.0), 0, &rf[0], "https://your-relay.example.com");
+            let sw2 = self.gfx.measure("Save", Font::Ui, 13.0, 400) + 26.0;
+            let hw = 140.0f32.min(fw * 0.35);
+            field(self, Rect::new(fx, ry + 74.0, hw, 32.0), 1, &rf[1], "x-relay-secret");
+            let masked: String = if rf[2].text.is_empty() && rfocus != 3 && has_secret { "\u{2022}".repeat(16) } else { "\u{2022}".repeat(rf[2].text.chars().count()) };
+            let mut mf = crate::fmt::Field::new(&masked);
+            mf.caret = masked.chars().count();
+            mf.anchor = mf.caret;
+            let sx = fx + hw + 8.0;
+            field(self, Rect::new(sx, ry + 74.0, fw - hw - 8.0 - sw2 - 8.0, 32.0), 2, &mf, "Secret");
+            self.button(Rect::new(fx + fw - sw2, ry + 74.0, sw2, 32.0), "Save", 0, Btn::Std, Hit::Set(93), t);
         }
-        y = r.b() + 12.0;
-        y = self.paint_search_rules(rx, y, colw, t);
-        // Files and folders (right column, below Search)
-        let rows: [(u32, &str, &str, bool, u8); 4] = [
-            (0xE8B7, "Show folder sizes", "", self.ui.sizes, 4),
-            (0xE8AC, "Show file extensions", "", self.ui.ext, 5),
-            (0xE7B3, "Show hidden files", "", self.ui.hidden, 6),
-            (0xE74D, "Ask before delete", "Delete goes to the Recycle Bin and can be undone", self.ui.ask_delete, 7),
-        ];
-        let r = Rect::new(rx, y, colw, 38.0 + 4.0 * 48.0 + 52.0 + 48.0 + 4.0);
+        y = r.b() + 24.0;
+        y = self.set_section(lx, y, colw, "Searches of This PC", t);
+        self.paint_search_rules(lx, y, colw, t)
+    }
+
+    /// Updates: the version and a check for updates (the update card can come back here after "Later").
+    fn set_updates(&mut self, lx: f32, y: f32, colw: f32, t: &Theme) -> f32 {
+        let r = Rect::new(lx, y, colw, 52.0);
         self.set_card(r, t);
-        self.gfx.text("Files and folders", Rect::new(r.x + 16.0, r.y + 12.0, 200.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
-        let mut ry = r.y + 38.0;
-        for (i, (g, title, sub, on, id)) in rows.iter().enumerate() {
-            let h = if sub.is_empty() { 48.0 } else { 52.0 };
-            self.set_row(r.x, ry, r.w, h, *g, title, sub, i == 0, t);
-            self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, h), *on, Hit::Set(*id), t);
-            ry += h;
-        }
-        // where a double-clicked picture opens: the built-in viewer (default) or the Windows default app
-        self.set_row(r.x, ry, r.w, 48.0, 0xE91B, "Open pictures in", "", false, t);
-        let pw = 214.0f32.min(r.w * 0.5);
-        let full = crate::input::PICTURE_OPENERS[if self.ui.viewer { 0 } else { 1 }];
-        let label = if self.ui.viewer && self.gfx.measure(full, Font::Ui, 13.0, 400) > pw - 50.0 { "Built-in viewer" } else { full };
-        self.dropdown(Rect::new(r.r() - 16.0 - pw, ry + 8.0, pw, 32.0), label, Hit::Set(35), t, Font::Ui);
-        ry += 48.0;
-        self.paint_cleanup_hidden(Rect::new(r.x, ry, r.w, 48.0), t);
-        // About: the version and a check for updates (the update card can come back here after "Later")
-        let r = Rect::new(rx, r.b() + 12.0, colw, 38.0 + 52.0 + 4.0);
-        self.set_card(r, t);
-        self.gfx.text("About", Rect::new(r.x + 16.0, r.y + 12.0, 200.0, 20.0), Font::Ui, 13.0, 600, Align::Left, t.text);
         let sub = match &self.upd_note {
             Some(n) => format!("Version {} \u{00B7} {n}", env!("CARGO_PKG_VERSION")),
             None => format!("Version {}", env!("CARGO_PKG_VERSION")),
         };
-        self.set_row(r.x, r.y + 38.0, r.w, 52.0, 0xE946, "Rust File Explorer", &sub, true, t);
+        self.set_row(r.x, r.y, r.w, 52.0, 0xE946, "Rust File Explorer", &sub, true, t);
         let cl = "Check for updates";
         let cw = self.gfx.measure(cl, Font::Ui, 13.0, 400) + 26.0;
         let busy = self.upd_note.as_deref() == Some(crate::upd::CHECKING);
-        self.button(Rect::new(r.r() - 16.0 - cw, r.y + 38.0 + 10.0, cw, 32.0), cl, 0, if busy { Btn::Disabled } else { Btn::Std }, Hit::Set(120), t);
-        // the longer column decides how far Settings scrolls
-        self.settings_h = r.b().max(left_end - 12.0) + 16.0 + scroll - c.y;
-        self.gfx.unclip();
+        self.button(Rect::new(r.r() - 16.0 - cw, r.y + 10.0, cw, 32.0), cl, 0, if busy { Btn::Disabled } else { Btn::Std }, Hit::Set(120), t);
+        r.b() + 12.0
     }
 
     // ------------------------------------------------------------------ overlays
@@ -2848,7 +2945,7 @@ impl App {
     fn paint_tip(&mut self, t: &Theme) {
         let Some((_, text, x, y)) = self.tip.clone() else { return };
         // never over a menu, dialog, palette or preview
-        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() {
+        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() || self.lib_edit.is_some() {
             self.tip = None;
             return;
         }
@@ -2898,6 +2995,9 @@ impl App {
             if self.drop.is_some() {
                 self.paint_drop(false, t, None);
             }
+        }
+        if self.lib_edit.is_some() {
+            self.paint_lib_edit(t);
         }
         if self.confirm.is_some() {
             self.paint_confirm(t);
@@ -3682,7 +3782,7 @@ impl App {
         }
         // the same name as in the list (shortcuts without .lnk / .url, extensions as set)
         let shown = {
-            let it = Item { name: name.clone(), path: path.clone(), is_dir, size: None, modified: 0, attrs: 0, kind: ficons::kind_of(&name, is_dir), folder: String::new(), hl: vec![], recycled: None, empty: false };
+            let it = Item { name: name.clone(), path: path.clone(), is_dir, size: None, modified: 0, attrs: 0, kind: ficons::kind_of(&name, is_dir), folder: String::new(), hl: vec![], recycled: None, empty: false, count: 0 };
             self.display_name(&it)
         };
         self.gfx.text(&shown, Rect::new(hr.x + 54.0, hr.y + 8.0, bx - hr.x - 66.0, 20.0), Font::Ui, 14.0, 600, Align::Left, t.text);

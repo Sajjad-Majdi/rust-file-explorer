@@ -112,6 +112,9 @@ impl App {
             Hit::MenuQuick(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Rename (F2)", "Delete (Delete)"].get(k as usize)?.to_string(),
             Hit::SideSettings => "Settings (Ctrl+,)".to_string(),
             Hit::SideThisPc if self.rail() => "This PC".to_string(),
+            Hit::SideLib(i) if self.rail() => fmcore::libraries::all().get(i)?.name.clone(),
+            Hit::LibSet(0, _) => "Edit".to_string(),
+            Hit::LibSet(1, _) => "Remove".to_string(),
             Hit::Side(usize::MAX) => if self.rail() && !self.side_open { "Expand sidebar".to_string() } else { "Collapse sidebar".to_string() },
             Hit::Side(i) if self.rail() => {
                 let n = self.side.len();
@@ -148,9 +151,30 @@ impl App {
 
     pub fn nc_hover_changed(&mut self) {
         self.tip_arm();
-        let key = if self.nc_hover != Hit::None { Some(self.nc_hover) } else { None };
+        // off a caption button: the client place under the pointer keeps its hover (WM_NCMOUSELEAVE comes after
+        // the WM_MOUSEMOVE that lit it)
+        let h = self.hover;
+        let key = if self.nc_hover != Hit::None { Some(self.nc_hover) } else if matches!(h, Hit::None | Hit::Block | Hit::ListBg(_)) { None } else { Some(h) };
         self.hov_f.only(key);
         self.anim();
+    }
+
+    /// Settings: show category `k` (from the top of its page).
+    pub fn set_category(&mut self, k: u8) {
+        let k = k % crate::app::SET_CATS.len() as u8;
+        if self.set_cat != k {
+            self.set_cat = k;
+            self.key_focus = false;
+            self.relay_focus = 0;
+            self.accent_field = None;
+            let p = self.tab().active;
+            let pane = &mut self.tab_mut().panes[p];
+            pane.scroll = 0.0;
+            pane.sf.set(0.0);
+            pane.sf_written = 0.0;
+            pane.shown_at = Instant::now();
+        }
+        self.invalidate();
     }
 
     fn sel_items(&self) -> Vec<Item> {
@@ -276,7 +300,7 @@ impl App {
                 }
                 T_CARET => {
                     self.caret_on = !self.caret_on;
-                    if self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some() {
+                    if self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.relay_focus != 0 || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some() {
                         self.invalidate();
                     } else {
                         // nothing to blink: no timer at all while idle
@@ -335,6 +359,11 @@ impl App {
         if it.recycled.is_some() {
             return;
         }
+        // a library tile of This PC
+        if let Some(id) = lib_tile_id(&it.path) {
+            if new_tab { self.new_tab(Loc::Lib(id, None)) } else { self.go(Loc::Lib(id, None)) }
+            return;
+        }
         if it.path.to_string_lossy().starts_with("::") {
             let p = self.tab().active;
             let path = it.path.to_string_lossy().into_owned();
@@ -342,6 +371,12 @@ impl App {
             return;
         }
         if it.is_dir {
+            // a folder of a library's list opens inside the library (only its kind of file)
+            if let Loc::Lib(id, None) = self.pane().loc.clone() {
+                let l = Loc::Lib(id, Some(it.path.clone()));
+                if new_tab { self.new_tab(l) } else { self.go(l) }
+                return;
+            }
             if new_tab {
                 self.new_tab(Loc::Folder(it.path.clone()));
             } else {
@@ -732,7 +767,7 @@ impl App {
                 self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin));
             }
             Act::TabNew | Act::TabClose | Act::TabCloseOthers | Act::TabCloseRight | Act::TabDuplicate => self.tab_act(a),
-            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin => self.side_act(a),
+            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove => self.side_act(a),
             Act::EditUndo | Act::EditCut | Act::EditCopy | Act::EditPaste | Act::EditDelete | Act::EditSelectAll => self.edit_act(a),
             Act::MoreMenu | Act::None => {}
         }
@@ -859,6 +894,16 @@ impl App {
             Act::Cleanup(cmd) => self.cleanup_action(cmd, path),
             Act::SideNewTab => self.new_tab(loc),
             Act::SideEmptyBin => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
+            Act::LibEdit => {
+                if let Loc::Lib(id, _) = loc {
+                    self.lib_edit_open(Some(id));
+                }
+            }
+            Act::LibRemove => {
+                if let Loc::Lib(id, _) = loc {
+                    self.lib_remove_ask(id);
+                }
+            }
             Act::SideUnpin => {
                 if let Some(p) = path {
                     match fmcore::pins::unpin(&p.to_string_lossy()) {
@@ -1482,7 +1527,7 @@ impl App {
             self.cleanup_finish_scope();
         }
         self.sub = None;
-        if self.pv.is_some() || self.rename.is_some() || self.palette.is_some() {
+        if self.pv.is_some() || self.rename.is_some() || self.palette.is_some() || self.lib_edit.is_some() {
             return;
         }
         let h = self.hit_at(x, y);
@@ -1504,6 +1549,16 @@ impl App {
         }
         match h {
             Hit::Cleanup(crate::cleanup_page::Target::Row(i)) => self.cleanup_menu(i, x, y),
+            Hit::Row(p, i) if self.tab().panes[p].rows().get(i).and_then(|x| lib_tile_id(&x.path)).is_some() => {
+                let id = self.tab().panes[p].rows().get(i).and_then(|x| lib_tile_id(&x.path)).unwrap_or_default();
+                self.select_row(p, i, false, false);
+                self.lib_menu(&id, x, y);
+            }
+            Hit::SideLib(i) => {
+                if let Some(l) = fmcore::libraries::all().get(i) {
+                    self.lib_menu(&l.id.clone(), x, y);
+                }
+            }
             Hit::Row(p, i) => {
                 let path = self.tab().panes[p].rows().get(i).map(|x| x.path.clone());
                 if let Some(path) = path
@@ -1603,6 +1658,10 @@ impl App {
         if let Some(c) = &self.confirm {
             let act = c.1;
             match h {
+                Hit::Dlg(41) if act == Act::LibRemove => {
+                    self.confirm = None;
+                    self.lib_remove_now();
+                }
                 Hit::Dlg(41) if act == Act::EmptyBin => {
                     self.confirm = None;
                     self.empty_bin();
@@ -1616,7 +1675,10 @@ impl App {
                         self.delete_now(paths, act == Act::DeleteForGood);
                     }
                 }
-                Hit::Dlg(40) => self.confirm = None,
+                Hit::Dlg(40) => {
+                    self.confirm = None;
+                    self.lib_remove = None;
+                }
                 _ => {}
             }
             self.invalidate();
@@ -1724,6 +1786,10 @@ impl App {
                 self.tab_mut().panes[p].shown_at = Instant::now();
             }
             Hit::Side(i) => self.side_click(i),
+            Hit::SideLib(i) => self.lib_side_click(i),
+            Hit::LibSet(k, i) => self.lib_settings_click(k, i),
+            Hit::LibDlg(k) => self.lib_dlg_click(k),
+            Hit::SetCat(k) => self.set_category(k),
             Hit::SideThisPc => self.go(Loc::ThisPc),
             Hit::SideSettings => self.open_settings(),
             Hit::SideEdge => {
@@ -1752,7 +1818,7 @@ impl App {
                 pane.sort = if pane.sort.0 == col { (col, !pane.sort.1) } else { (col, col != SortCol::Name) };
                 pane.sort_items();
             }
-            Hit::Row(p, i) if self.tab().panes[p].rows().get(i).map(|r| r.path.to_string_lossy().starts_with("::")).unwrap_or(false) => {
+            Hit::Row(p, i) if self.tab().panes[p].rows().get(i).map(|r| r.path.to_string_lossy().starts_with("::") && lib_tile_id(&r.path).is_none()).unwrap_or(false) => {
                 // "N more in ..." / "N hidden in temp / system folders": one click shows them
                 let path = self.tab().panes[p].rows()[i].path.to_string_lossy().into_owned();
                 self.search_marker(p, &path);
@@ -1969,6 +2035,7 @@ impl App {
                 FieldId::Path => had_path,
                 FieldId::Ren(k) => self.rename.as_ref().is_some_and(|r| r.focus == k % 2),
                 FieldId::Relay(k) => self.relay_focus == k + 1,
+                FieldId::Lib(k) => self.lib_edit.as_ref().is_some_and(|e| e.focus == k),
                 _ => true,
             };
             if open {
@@ -2099,6 +2166,9 @@ impl App {
 
     pub fn crumbs_pub(&self) -> Vec<(String, Loc)> {
         let loc = &self.pane().loc;
+        if let Some(v) = lib_crumbs(loc) {
+            return v;
+        }
         let mut v = vec![];
         if let Loc::Folder(p) = loc {
             let s = p.to_string_lossy().to_string();
@@ -2375,6 +2445,7 @@ impl App {
             }),
             FieldId::Relay(k) => self.relay_fields.get_mut(k as usize),
             FieldId::Dp => self.dp.edit.as_mut().map(|e| &mut e.1),
+            FieldId::Lib(k) => self.lib_field(k),
         }
     }
 
@@ -2391,6 +2462,7 @@ impl App {
             (FieldId::Ren(k), Hit::Dlg(d)) => self.rename.is_some() && d == if k % 2 == 0 { 20 } else { 22 },
             (FieldId::Relay(k), Hit::Set(s)) => s == 90 + k,
             (FieldId::Dp, Hit::DpRow(i)) => self.dp.edit.as_ref().is_some_and(|e| e.0 == i),
+            (FieldId::Lib(k), Hit::LibDlg(d)) => self.lib_edit.is_some() && d == 10 + k,
             _ => false,
         };
         ok.then_some(g)
@@ -2550,6 +2622,11 @@ impl App {
         let s = c.to_string();
         // a confirm box or an open menu owns the keys: letters never reach the list behind it
         if self.confirm.is_some() || self.cleanup.modal() || self.menu.is_some() || self.drop.is_some() {
+            return;
+        }
+        if self.lib_edit.is_some() {
+            self.lib_char(&s);
+            self.caret_on = true;
             return;
         }
         if self.key_focus {
@@ -2743,6 +2820,10 @@ impl App {
         if self.confirm.is_some() {
             match vk {
                 ESC => self.confirm = None,
+                ENTER if self.confirm.as_ref().is_some_and(|c| c.1 == Act::LibRemove) => {
+                    self.confirm = None;
+                    self.lib_remove_now();
+                }
                 ENTER if self.confirm.as_ref().map(|c| c.1 == Act::EmptyBin).unwrap_or(false) => {
                     self.confirm = None;
                     self.empty_bin();
@@ -2758,6 +2839,11 @@ impl App {
                 }
                 _ => {}
             }
+            return true;
+        }
+        // the library editor owns the keys while open
+        if self.lib_edit.is_some() && self.menu.is_none() {
+            self.lib_key(vk, ctrl, shift);
             return true;
         }
         // the Quick settings panel owns the keys while open
@@ -3977,6 +4063,7 @@ impl App {
             27 => self.look.show_pinned = !self.look.show_pinned,
             28 => self.look.show_drives = !self.look.show_drives,
             29 => self.look.show_recent = !self.look.show_recent,
+            37 => self.look.show_libs = !self.look.show_libs,
             30 => self.look.col_date = !self.look.col_date,
             31 => self.look.col_type = !self.look.col_type,
             32 => self.look.col_size = !self.look.col_size,
@@ -4333,12 +4420,13 @@ impl App {
         let title = match act {
             Act::DeleteForGood => "Delete for good",
             Act::EmptyBin => "Empty Recycle Bin",
+            Act::LibRemove => "Remove library",
             _ => "Delete",
         };
         self.gfx.text(title, Rect::new(r.x + 24.0, r.y + 20.0, w - 48.0, 28.0), Font::Display, 20.0, 600, Align::Left, t.text);
         self.gfx.para(&msg, Rect::new(r.x + 24.0, r.y + 58.0, w - 48.0, 44.0), Font::Ui, 13.0, 400, Align::Left, t.text2, 20.0, false, 2);
         let bw = 100.0;
-        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), if act == Act::EmptyBin { "Empty" } else { "Delete" }, 0, crate::paint::Btn::Danger, Hit::Dlg(41), t);
+        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), match act { Act::EmptyBin => "Empty", Act::LibRemove => "Remove", _ => "Delete" }, 0, if act == Act::LibRemove { crate::paint::Btn::Accent } else { crate::paint::Btn::Danger }, Hit::Dlg(41), t);
         self.button(Rect::new(r.r() - 24.0 - 2.0 * bw - 8.0, r.b() - 24.0 - 32.0, bw, 32.0), "Cancel", 0, crate::paint::Btn::Std, Hit::Dlg(40), t);
     }
 }
@@ -4911,7 +4999,7 @@ const NAME_BAD: &str = "\\/:*?\"<>|";
 /// One key in a text box: the clipboard keys first (Ctrl+C / X / V, Ctrl+Insert, Shift+Insert, Shift+Delete with a
 /// selection, as in the EDIT control), then the box's own editing keys. `bad` = characters a paste leaves out.
 /// Returns (the key was used, a pasted character was left out).
-fn edit_key(hwnd: HWND, f: &mut Field, vk: u16, ctrl: bool, shift: bool, bad: &str) -> (bool, bool) {
+pub(crate) fn edit_key(hwnd: HWND, f: &mut Field, vk: u16, ctrl: bool, shift: bool, bad: &str) -> (bool, bool) {
     let copy = ctrl && !shift && (vk == 0x43 || vk == 0x2D);
     let cut = (ctrl && !shift && vk == 0x58) || (shift && !ctrl && vk == 0x2E && f.has_sel());
     let paste = (ctrl && !shift && vk == 0x56) || (shift && !ctrl && vk == 0x2D);
@@ -5199,8 +5287,16 @@ fn ipc_inner(a: &mut App, line: &str) -> String {
         }
         "settings" => {
             a.open_settings();
+            // settings CATEGORY: one of the pages (general, appearance, libraries, search, updates or its number)
+            if !arg.is_empty() {
+                match crate::app::SET_CATS.iter().position(|c| c.0.to_lowercase().starts_with(&arg.to_lowercase()) || c.2 == arg).or_else(|| arg.parse::<usize>().ok().filter(|i| *i < crate::app::SET_CATS.len())) {
+                    Some(i) => a.set_category(i as u8),
+                    None => return err("settings [general | appearance | libraries | search | updates]"),
+                }
+            }
             ok()
         }
+        "lib" | "libs" | "library" => return a.lib_ipc(arg),
         "palette" => {
             a.palette_open(arg);
             ok()
@@ -5392,7 +5488,7 @@ fn ipc_inner(a: &mut App, line: &str) -> String {
             match (it.next(), it.next()) {
                 (Some(k), Some(v)) if !k.is_empty() => {
                     if !a.look.set(k, v.trim()) {
-                        return err("look KEY VALUE (backdrop, transparency, theme, accent, density, font, icons, sidebar, corners, pinned, drives, recent, date, size, type, start)");
+                        return err("look KEY VALUE (backdrop, transparency, theme, accent, density, font, icons, sidebar, corners, pinned, drives, recent, libraries, date, size, type, start)");
                     }
                     a.look_changed();
                 }

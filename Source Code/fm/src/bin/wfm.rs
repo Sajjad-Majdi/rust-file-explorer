@@ -109,6 +109,8 @@ Window (RustFileExplorer.exe must be running; every command answers with one lin
   explorer check <folder> [--parent]      would RustFileExplorer.exe hand this folder back to the Explorer
                                           window in front? (--parent: also require Explorer as parent)
   ev <words...> [--top N]                 Everything IPC query (no es.exe), with timing
+  libraries [NAME] [--top N]              the libraries (name, file types); with NAME every folder of the PC
+                                          that holds its files, from the Everything index (newest first)
 
 Notes
   --json gives one line of JSON on every command (copy/move/watch: one JSON object per line).
@@ -224,6 +226,7 @@ fn run(a: &Args) -> R {
         "drives" => cmd_drives(a),
         "recent" => cmd_recent(a),
         "pins" => cmd_pins(),
+        "libraries" | "libs" | "library" => cmd_libs(a),
         "pin" => cmd_pin(a),
         "unpin" => cmd_unpin(a),
         "copy" | "cp" => cmd_transfer(a, false),
@@ -645,6 +648,29 @@ fn pins_out(p: Vec<pins::Pin>) -> Out {
         t = "no pins\n".into();
     }
     Out { v: json!({"ok": true, "pins": p.iter().map(|x| json!({"path": x.path, "name": x.name, "exists": x.exists})).collect::<Vec<_>>()}), text: t }
+}
+
+fn cmd_libs(a: &Args) -> R {
+    use fmcore::libraries as libs;
+    let all = libs::all();
+    let Some(name) = a.pos.get(1) else {
+        let mut t = String::new();
+        for l in &all {
+            t += &format!("{:<16} {}
+", l.name, libs::exts_text(&l.exts));
+        }
+        return Ok(Out { v: json!({"ok": true, "libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts})).collect::<Vec<_>>()}), text: t });
+    };
+    let lib = all.iter().find(|l| l.id.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name)).ok_or_else(|| fail(format!("no library called {name}")))?;
+    let r = libs::folders(lib, Duration::from_secs(6)).map_err(fail)?;
+    let top = a.num("--top")?.unwrap_or(40) as usize;
+    let mut t = format!("{}: {} folders, {} files, {:.0} ms{}
+", lib.name, r.folders.len(), r.files, r.ms, if r.cut { " (Everything stopped at the limit)" } else { "" });
+    for f in r.folders.iter().take(top) {
+        t += &format!("{:>6}  {:>10}  {}
+", f.files, fmt_bytes(f.bytes), f.path);
+    }
+    Ok(Out { v: json!({"ok": true, "library": lib.id, "ms": r.ms, "files": r.files, "cut": r.cut, "folders": r.folders.iter().take(top).map(|f| json!({"path": f.path, "files": f.files, "bytes": f.bytes, "newest": ft_unix(f.newest)})).collect::<Vec<_>>(), "total_folders": r.folders.len()}), text: t })
 }
 
 fn cmd_pins() -> R {

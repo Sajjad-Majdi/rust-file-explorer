@@ -12,6 +12,9 @@ pub enum Loc {
     RecycleBin,
     Settings,
     Cleanup,
+    /// a library (its id): every folder of the PC that holds its kind of file; with a folder, that folder's files
+    /// of that kind only
+    Lib(String, Option<PathBuf>),
 }
 
 impl Loc {
@@ -22,19 +25,53 @@ impl Loc {
             Loc::RecycleBin => "Recycle Bin".into(),
             Loc::Settings => "Settings".into(),
             Loc::Cleanup => "Cleanup".into(),
+            Loc::Lib(_, Some(p)) => folder_title(p),
+            Loc::Lib(id, None) => lib_name(id),
         }
     }
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Loc::Folder(p) => Some(p),
+            Loc::Folder(p) | Loc::Lib(_, Some(p)) => Some(p),
             _ => None,
         }
     }
     pub fn display(&self) -> String {
         match self {
-            Loc::Folder(p) => p.display().to_string(),
+            Loc::Folder(p) | Loc::Lib(_, Some(p)) => p.display().to_string(),
             other => other.title(),
         }
+    }
+    /// The library this place belongs to (its list or one of its folders).
+    pub fn lib(&self) -> Option<fmcore::libraries::Library> {
+        match self {
+            Loc::Lib(id, _) => fmcore::libraries::get(id),
+            _ => None,
+        }
+    }
+    /// The page that lists a library's folders.
+    pub fn is_lib_list(&self) -> bool {
+        matches!(self, Loc::Lib(_, None))
+    }
+}
+
+/// A library's name ("Library" when it was removed meanwhile).
+pub fn lib_name(id: &str) -> String {
+    fmcore::libraries::get(id).map(|l| l.name).unwrap_or_else(|| "Library".into())
+}
+
+/// The path of a library's tile on This PC ("::lib::videos"), and back.
+pub const LIB_TILE: &str = "::lib::";
+pub fn lib_tile_id(p: &Path) -> Option<String> {
+    p.to_str()?.strip_prefix(LIB_TILE).map(|s| s.to_string())
+}
+
+/// Segoe Fluent glyph and colour of a library: Videos, Music, Pictures, or the user's own.
+pub fn lib_glyph(kind: &str) -> (u32, u32) {
+    match kind {
+        "videos" => (0xE714, 0x9B4FD6),
+        "music" => (0xEC4F, 0xE3562F),
+        "pictures" => (0xE91B, 0x2B8FD9),
+        _ => (0xE8F1, 0x2E9E8E),
     }
 }
 
@@ -91,6 +128,8 @@ pub struct Item {
     pub recycled: Option<usize>,
     /// a folder with nothing in it at all (not "0 bytes": that can be empty files or folders)
     pub empty: bool,
+    /// a library's folder: how many of the library's files it holds
+    pub count: u32,
 }
 
 impl Item {
@@ -108,6 +147,7 @@ impl Item {
             hl: vec![],
             recycled: None,
             empty: false,
+            count: 0,
         }
     }
     pub fn hidden(&self) -> bool {
@@ -198,6 +238,8 @@ fn view_key(loc: &Loc) -> Option<String> {
     match loc {
         Loc::Folder(p) => Some(p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()).filter(|k| !k.is_empty()),
         Loc::RecycleBin => Some("::bin".into()),
+        Loc::Lib(id, None) => Some(format!("::lib:{id}")),
+        Loc::Lib(id, Some(p)) => Some(format!("::lib:{id}:{}", p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase())),
         _ => None,
     }
 }
@@ -631,6 +673,8 @@ impl Pane {
                 SortCol::Name => fmcore::list::natural_cmp(&a.name, &b.name),
                 SortCol::Date => a.modified.cmp(&b.modified),
                 SortCol::Size => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
+                // a library's folders: by how many of its files they hold
+                SortCol::Type if a.count + b.count > 0 => a.count.cmp(&b.count),
                 SortCol::Type => a.ext().cmp(&b.ext()),
             };
             let o = if o == std::cmp::Ordering::Equal { fmcore::list::natural_cmp(&a.name, &b.name) } else { o };
@@ -736,7 +780,7 @@ mod history_tests {
             let row = Item {
                 name: "found folder".into(), path: r"C:\fixture\found folder".into(), is_dir: true,
                 size: None, modified: 0, attrs: 0, kind: Kind::Folder, folder: r"C:\fixture".into(),
-                hl: vec![], recycled: None, empty: true,
+                hl: vec![], recycled: None, empty: true, count: 0,
             };
             let mut search = Search::new("fixture", false);
             search.ai = ai.clone();
@@ -818,6 +862,7 @@ pub fn recycle_items() -> (Vec<Item>, Vec<fmcore::recycle::Recycled>) {
                 hl: vec![],
                 recycled: Some(i),
                 empty: false,
+                count: 0,
             }
         })
         .collect();
@@ -862,6 +907,11 @@ pub fn special_loc(s: &str) -> Option<Loc> {
     match s {
         "{20d04fe0-3aea-1069-a2d8-08002b30309d}" | "mycomputerfolder" | "this pc" => Some(Loc::ThisPc),
         "{645ff040-5081-101b-9f08-00aa002f954e}" | "recyclebinfolder" | "recycle bin" => Some(Loc::RecycleBin),
+        // library:<id or name> (agents, tests)
+        l if l.starts_with("library:") => {
+            let k = l["library:".len()..].trim();
+            fmcore::libraries::all().into_iter().find(|x| x.id.eq_ignore_ascii_case(k) || x.name.trim().eq_ignore_ascii_case(k)).map(|x| Loc::Lib(x.id, None))
+        }
         _ => None,
     }
 }
@@ -1129,5 +1179,53 @@ mod peek_tests {
         assert_eq!(m.get(&Loc::Folder(PathBuf::from(r"D:\old"))), Some(View::Details));
         assert_eq!(m.get(&Loc::Folder(PathBuf::from(r"D:\pics"))), Some(View::Grid));
         assert_eq!(m.to_json()["views"].as_array().unwrap().len(), 1, "only the Grid entry is kept");
+    }
+}
+
+/// The address bar of a library page: This PC › Videos (› the folder).
+pub fn lib_crumbs(loc: &Loc) -> Option<Vec<(String, Loc)>> {
+    let Loc::Lib(id, dir) = loc else { return None };
+    let mut v = vec![("This PC".to_string(), Loc::ThisPc), (lib_name(id), Loc::Lib(id.clone(), None))];
+    if let Some(d) = dir {
+        v.push((folder_title(d), loc.clone()));
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn library_places_have_their_own_keys_paths_and_crumbs() {
+        let list = Loc::Lib("music".into(), None);
+        let dir = Loc::Lib("music".into(), Some(PathBuf::from(r"D:\Songs\Album")));
+        // a library's list is no folder; one of its folders is that folder (paste, details, watching)
+        assert_eq!(list.path(), None);
+        assert_eq!(dir.path(), Some(Path::new(r"D:\Songs\Album")));
+        assert!(list.is_lib_list() && !dir.is_lib_list());
+        assert_eq!(dir.title(), "Album");
+        // views are remembered apart from the plain folder
+        assert_eq!(view_key(&list).as_deref(), Some("::lib:music"));
+        assert_eq!(view_key(&dir).as_deref(), Some(r"::lib:music:d:\songs\album"));
+        assert_ne!(view_key(&dir), view_key(&Loc::Folder(PathBuf::from(r"D:\Songs\Album"))));
+        let c = lib_crumbs(&dir).unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].1, Loc::ThisPc);
+        assert_eq!(c[1].1, list);
+        assert_eq!(c[2].0, "Album");
+        assert!(lib_crumbs(&Loc::ThisPc).is_none());
+        assert_eq!(lib_tile_id(Path::new("::lib::pictures")).as_deref(), Some("pictures"));
+        assert_eq!(lib_tile_id(Path::new(r"C:\x")), None);
+    }
+
+    #[test]
+    fn library_folders_sort_by_how_many_files_under_type() {
+        let mk = |n: &str, c: u32| Item { name: n.into(), path: PathBuf::from(n), is_dir: true, size: None, modified: 0, attrs: 0, kind: Kind::Folder, folder: String::new(), hl: vec![], recycled: None, empty: false, count: c };
+        let mut p = Pane::new(Loc::Lib("music".into(), None));
+        p.items = vec![mk("a", 3), mk("b", 10), mk("c", 1)];
+        p.sort = (SortCol::Type, true);
+        p.sort_items();
+        assert_eq!(p.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["b", "a", "c"]);
     }
 }

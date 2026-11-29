@@ -7,7 +7,8 @@ Two small, fast replacements for built-in Windows tools, written in Rust with pl
   "Why is this running?" (startup entry, scheduled task, service, parent), "Free up memory", Restart, and startup apps.
 - **Rust File Explorer** (`RustFileExplorer.exe`): a file manager with instant search as you type (through
   [Everything](https://www.voidtools.com/), if installed), folder sizes, quick preview with Space, tabs, split view,
-  a copy queue with pause and Undo, batch rename and the normal Windows right-click menu.
+  a copy queue with pause and Undo, batch rename, the normal Windows right-click menu, and Libraries: Videos, Music,
+  Pictures or your own file types gathered from the whole PC like virtual drives.
 
 Both apps follow the Windows light/dark theme and accent color, and every action is also available from a command line
 (`wtm` and `wfm`, JSON output), so scripts and AI agents can use them without the window.

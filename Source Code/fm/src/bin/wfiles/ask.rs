@@ -180,6 +180,7 @@ fn merge_sorted(qs: &[String], base: &str, sp: &SearchPrefs, whole: bool, show_h
                     path: PathBuf::from(&full),
                     recycled: None,
                     empty: false,
+                    count: 0,
                 };
                 (0, qi, item)
             });

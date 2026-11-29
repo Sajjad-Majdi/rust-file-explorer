@@ -23,6 +23,7 @@ pub const REQ_ACCESSED: u32 = 0x80;
 pub const REQ_ATTRS: u32 = 0x100;
 
 pub const SORT_NAME: u32 = 1;
+pub const SORT_PATH_ASC: u32 = 3;
 pub const SORT_SIZE_ASC: u32 = 5;
 pub const SORT_SIZE_DESC: u32 = 6;
 pub const SORT_DATE_MODIFIED_DESC: u32 = 14;
@@ -111,8 +112,17 @@ fn relay_exe() -> Option<std::path::PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Run `wfm ev-raw` on the Default desktop (CREATE_NO_WINDOW, nothing is shown) and read its reply bytes.
+/// Run `wfm ev-raw` on the Default desktop (CREATE_NO_WINDOW, nothing is shown) and parse its reply.
 fn relay(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Reply> {
+    let t0 = Instant::now();
+    let out = relay_bytes(search, max, request, sort, match_path, timeout)?;
+    let mut r = parse(&out).ok_or("bad reply from Everything")?;
+    r.ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(r)
+}
+
+/// The raw reply bytes of `wfm ev-raw` run on the Default desktop (CREATE_NO_WINDOW, nothing is shown).
+fn relay_bytes(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Vec<u8>> {
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::ReadFile;
     use windows::Win32::System::Pipes::CreatePipe;
@@ -170,10 +180,71 @@ fn relay(search: &str, max: u32, request: u32, sort: u32, match_path: bool, time
         if out.len() < 20 {
             return Err("Everything did not answer".into());
         }
-        let mut r = parse(&out).ok_or("bad reply from Everything")?;
-        r.ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(r)
+        Ok(out)
     }
+}
+
+/// The raw QUERY2 reply of one query, from this desktop or through the relay (for callers that walk a big reply
+/// without building a result list: [`visit`]).
+pub fn query_bytes(search: &str, max: u32, request: u32, sort: u32, timeout: Duration) -> Res<Vec<u8>> {
+    let here = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()).is_ok() };
+    if !here {
+        if on_default_desktop() {
+            return relay_bytes(search, max, request, sort, false, timeout);
+        }
+        return Err("Everything is not running".into());
+    }
+    raw(search, max, request, sort, false, timeout)
+}
+
+/// One result of a raw reply: its path (UTF-16 LE bytes, as Everything sent them), size and modified time.
+pub struct RawEntry<'a> {
+    pub is_dir: bool,
+    pub path: &'a [u8],
+    pub size: Option<u64>,
+    pub modified: u64,
+}
+
+/// Walk a raw reply asked with REQ_PATH (plus REQ_SIZE / REQ_MODIFIED if wanted) and no other field: calls `f` for
+/// every result, allocating nothing. Returns (total matches, results in the reply), None when the bytes are not a
+/// reply of that shape.
+pub fn visit(b: &[u8], mut f: impl FnMut(RawEntry<'_>)) -> Option<(u32, u32)> {
+    let total = u32_at(b, 0)?;
+    let num = u32_at(b, 4)? as usize;
+    let req = u32_at(b, 12)?;
+    if req & !(REQ_PATH | REQ_SIZE | REQ_MODIFIED) != 0 || req & REQ_PATH == 0 {
+        return None;
+    }
+    if num.checked_mul(8).and_then(|n| n.checked_add(20)).is_none_or(|n| n > b.len()) {
+        return None;
+    }
+    for i in 0..num {
+        let base = 20 + i * 8;
+        let flags = u32_at(b, base)?;
+        let o = u32_at(b, base + 4)? as usize;
+        let len = u32_at(b, o)? as usize;
+        let path = b.get(o + 4..o + 4 + len.checked_mul(2)?)?;
+        let mut q = o + 4 + (len + 1) * 2;
+        let mut size = None;
+        if req & REQ_SIZE != 0 {
+            let v = u64_at(b, q)?;
+            size = (v != u64::MAX).then_some(v);
+            q += 8;
+        }
+        let mut modified = 0;
+        if req & REQ_MODIFIED != 0 {
+            let v = u64_at(b, q)?;
+            modified = if v == u64::MAX { 0 } else { v };
+        }
+        f(RawEntry { is_dir: flags & 3 != 0, path, size, modified });
+    }
+    Some((total, num as u32))
+}
+
+/// UTF-16 LE bytes as a String.
+pub fn utf16le(b: &[u8]) -> String {
+    let w: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    String::from_utf16_lossy(&w)
 }
 
 /// For `wfm ev-raw`: the raw QUERY2 reply bytes (the relay above parses them).

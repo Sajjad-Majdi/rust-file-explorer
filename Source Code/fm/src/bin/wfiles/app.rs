@@ -144,6 +144,14 @@ pub enum Hit {
     New,
     ViewBtn,
     Side(usize),
+    /// a library row of the sidebar (index in fmcore::libraries::all())
+    SideLib(usize),
+    /// Settings > Libraries: 0 edit / 1 remove library i, 2 new, 3 restore the built-in ones
+    LibSet(u8, usize),
+    /// the library editor: 0 cancel, 1 save, 2 remove, 10 name box, 11 types box
+    LibDlg(u8),
+    /// Settings: category i of the list on the left
+    SetCat(u8),
     SideThisPc,
     SideSettings,
     SideEdge,
@@ -257,6 +265,9 @@ pub enum Act {
     SideCopyPath,
     SideProps,
     SideEmptyBin,
+    /// a library's menu (the library is App::menu_side): edit it, remove it
+    LibEdit,
+    LibRemove,
     /// "More options ›" (the shell's other verbs, Send to)
     MoreMenu,
     /// the menu of a text box (the box is App::menu_field), the EDIT control's own entries
@@ -436,6 +447,8 @@ pub enum FieldId {
     Relay(u8),
     /// the Details pane's value being edited
     Dp,
+    /// the library editor: 0 name, 1 file types
+    Lib(u8),
 }
 
 /// Where a text box's text was drawn this frame (the text area, not the border) and its font size.
@@ -606,6 +619,10 @@ pub struct App {
     /// Settings > AI relay: address, header name, secret (masked); which one has the caret (0 = none)
     pub relay_fields: [Field; 3],
     pub relay_focus: u8,
+    /// the library editor (new or edit), the library waiting for "Remove?" and the Settings category shown
+    pub lib_edit: Option<crate::libs::LibEdit>,
+    pub lib_remove: Option<String>,
+    pub set_cat: u8,
     pub confirm: Option<(String, Act)>,
     pub pending_rename: Option<PathBuf>,
     pub toast_job: Option<u64>,
@@ -703,8 +720,14 @@ pub struct Marquee {
     pub shift: bool,
 }
 
+/// WFILES_TRACE is set (read once).
+pub fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WFILES_TRACE").is_ok())
+}
+
 pub fn trace(msg: &str) {
-    if std::env::var("WFILES_TRACE").is_ok() {
+    if trace_on() {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("wfiles-trace.log")) {
             let warp = unsafe { GetModuleHandleW(w!("d3d10warp.dll")).is_ok() };
@@ -1193,7 +1216,13 @@ impl App {
                 self.pane_mut().want = want;
                 self.pane_mut().back_anim = true;
             }
-            Loc::RecycleBin | Loc::Settings => self.go(Loc::ThisPc),
+            Loc::RecycleBin | Loc::Settings | Loc::Lib(_, None) => self.go(Loc::ThisPc),
+            // a library's folder: back to the library's list, with that folder selected
+            Loc::Lib(id, Some(p)) => {
+                self.go(Loc::Lib(id, None));
+                self.pane_mut().want = Some(p);
+                self.pane_mut().back_anim = true;
+            }
             Loc::Cleanup => {}
             Loc::ThisPc => {}
         }
@@ -1248,7 +1277,21 @@ impl App {
         }
         let loc = pane.loc.clone();
         match &loc {
-            Loc::Folder(dir) => {
+            Loc::Lib(id, None) => {
+                let lib = fmcore::libraries::get(id);
+                self.spawn(move || {
+                    let s = Instant::now();
+                    let res = match lib {
+                        None => Err("This library was removed".to_string()),
+                        Some(lib) => fmcore::libraries::folders(&lib, Duration::from_secs(6))
+                            .map(|r| r.folders.into_iter().map(lib_folder_item).collect())
+                            .map_err(|e| if e.contains("not running") { "Libraries need Everything (voidtools), and it is not running".to_string() } else { e }),
+                    };
+                    Msg::Listed { tab: tab_id, pane: p, seq, res, ms: s.elapsed().as_secs_f64() * 1000.0 }
+                });
+            }
+            Loc::Folder(dir) | Loc::Lib(_, Some(dir)) => {
+                let lib = loc.lib();
                 let dir = dir.clone();
                 // the Desktop shows what the real desktop shows: the user's and the Public Desktop's items together
                 let public = if known("Desktop").map(|d| fmcore::util::path_eq(&d, &dir)).unwrap_or(false) { public_desktop() } else { None };
@@ -1278,6 +1321,10 @@ impl App {
                         }
                         // protected system files (hidden + system, e.g. desktop.ini) stay hidden, as in Explorer
                         items.retain(|i| i.attrs & 0x6 != 0x6);
+                        // inside a library: only its kind of file
+                        if let Some(l) = &lib {
+                            items.retain(|i| !i.is_dir && l.matches(&i.name));
+                        }
                         items
                     });
                     let _ = t0;
@@ -1301,10 +1348,12 @@ impl App {
                             hl: vec![],
                             recycled: None,
                             empty: false,
+                            count: 0,
                         }
                     })
                     .collect::<Vec<Item>>();
                 let mut items = items;
+                items.extend(fmcore::libraries::all().iter().map(crate::libs::lib_tile));
                 if self.look.show_pinned {
                     let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
                     for (name, dir) in pins {
@@ -1322,6 +1371,7 @@ impl App {
                                 hl: vec![],
                                 recycled: None,
                                 empty: false,
+                                count: 0,
                             });
                         }
                     }
@@ -1583,6 +1633,7 @@ impl App {
                 path,
                 recycled: None,
                 empty: false,
+                count: 0,
             };
             let res: Result<(u32, Vec<Item>), String> = match r {
                 Ok(r) => {
@@ -1702,7 +1753,7 @@ impl App {
                             self.first_list_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
                             trace(&format!("first list {:.1} ms (list itself {ms:.1} ms)", self.first_list_ms.unwrap()));
                         }
-                        if !searching && let Some(d) = dir {
+                        if !searching && let Some(d) = dir.filter(|_| matches!(self.tabs[t].panes[p].loc, Loc::Folder(_))) {
                             self.ask_sizes(&d);
                         }
                         if let Some(pr) = self.pending_rename.take() {
@@ -1951,7 +2002,7 @@ impl App {
         self.peeks.retain(|_, v| v.is_none());
         for t in 0..self.tabs.len() {
             for p in 0..self.tabs[t].panes.len() {
-                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin) {
+                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_))) {
                     self.load(t, p, true);
                 }
             }
@@ -2107,6 +2158,8 @@ impl App {
             "preview"
         } else if self.menu.is_some() {
             "menu"
+        } else if self.lib_edit.is_some() {
+            "library"
         } else if self.rename.is_some() {
             "rename"
         } else if self.palette.is_some() {
@@ -2124,7 +2177,7 @@ impl App {
             json!({"path": self.dp.path, "loading": self.dp.loading, "error": self.dp.err, "editing": editing, "saving": self.dp.saving.as_ref().map(|s| s.1.clone()), "props": props})
         });
         let previews: HashMap<String, usize> = self.peeks.iter().filter_map(|(k, v)| v.as_ref().filter(|v| !v.is_empty()).map(|v| (k.display().to_string(), v.len()))).collect();
-        json!({
+        let mut v = json!({
             "ok": true, "tabs": tabs, "current_tab": self.cur, "overlay": overlay,
             "menu_items": self.menu.as_ref().map(|m| m.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()),
             "dropdown": self.drop.as_ref().map(|d| d.items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()),
@@ -2154,7 +2207,19 @@ impl App {
             "details": details,
             "folder_previews": previews,
             "views_remembered": self.views.to_json()["views"].as_array().map(|a| a.len()).unwrap_or(0),
-        })
+        });
+        // (one json! of everything goes past the macro's recursion limit)
+        let more = json!({
+            "libraries": crate::libs::lib_json(),
+            "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "focus": e.focus, "error": e.err})),
+            "confirm": self.confirm.as_ref().map(|c| c.0.clone()),
+            "settings_category": SET_CATS[self.set_cat as usize % SET_CATS.len()].2,
+            "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)]
+        });
+        if let (Some(o), Some(m)) = (v.as_object_mut(), more.as_object()) {
+            o.extend(m.clone());
+        }
+        v
     }
 }
 
@@ -2352,17 +2417,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => Hit::None,
                 };
                 if h != app.nc_hover {
+                    if trace_on() {
+                        trace(&format!("{:?} WM_NCMOUSEMOVE {h:?} (was {:?})", app.started.elapsed(), app.nc_hover));
+                    }
                     app.nc_hover = h;
                     app.hover = Hit::None;
                     app.nc_hover_changed();
-                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
-                    let _ = TrackMouseEvent(&mut tme);
+                    track_nc_leave(hwnd);
                     app.invalidate();
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_NCMOUSELEAVE => {
-                app.nc_hover = Hit::None;
+                // posted when the pointer leaves a caption button: out of the window, into the client area, or onto
+                // the next button, and only after the move that already lit the new place. So the hover follows where
+                // the pointer is now, never "nothing" (it put out Max when coming from Min)
+                let was = app.nc_hover;
+                app.nc_hover = caption_under_cursor(app, hwnd);
+                if trace_on() {
+                    trace(&format!("{:?} WM_NCMOUSELEAVE: was {was:?}, pointer on {:?}", app.started.elapsed(), app.nc_hover));
+                }
+                if app.nc_hover != Hit::None {
+                    track_nc_leave(hwnd);
+                }
                 app.nc_hover_changed();
                 app.invalidate();
                 LRESULT(0)
@@ -2407,9 +2484,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
+                // the pointer left the client area. Moving from inside the window onto a caption button, Windows
+                // posts this AFTER the WM_NCMOUSEMOVE that lit the button: clearing every hover here put out the red
+                // Close hover (it only showed when the pointer came from outside the window). Keep the button the
+                // pointer is on now.
                 app.hover = Hit::None;
-                app.hov_f.only(None);
-                app.anim();
+                let was = app.nc_hover;
+                app.nc_hover = caption_under_cursor(app, hwnd);
+                if trace_on() {
+                    trace(&format!("{:?} WM_MOUSELEAVE: caption hover was {was:?}, pointer on {:?}", app.started.elapsed(), app.nc_hover));
+                }
+                if app.nc_hover != Hit::None {
+                    track_nc_leave(hwnd);
+                }
+                app.nc_hover_changed();
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2626,6 +2714,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Loc::ThisPc => Some("::thispc".to_string()),
                         Loc::RecycleBin => Some("::bin".to_string()),
                         Loc::Cleanup => Some("::cleanup".to_string()),
+                        Loc::Lib(id, None) => Some(format!("::lib:{id}")),
+                        Loc::Lib(id, Some(p)) => Some(format!("::lib:{id}|{}", p.display())),
                         _ => None,
                     })
                     .collect();
@@ -2845,6 +2935,9 @@ pub fn run(o: Opts) -> i32 {
             key_focus: false,
             relay_fields: Default::default(),
             relay_focus: 0,
+            lib_edit: None,
+            lib_remove: None,
+            set_cat: 0,
             confirm: None,
             pending_rename: None,
             toast_job: None,
@@ -2917,6 +3010,10 @@ pub fn run(o: Opts) -> i32 {
                     "::thispc" => Some(Loc::ThisPc),
                     "::bin" => Some(Loc::RecycleBin),
                     "::cleanup" => Some(Loc::Cleanup),
+                    l if l.starts_with("::lib:") => {
+                        let (id, dir) = l["::lib:".len()..].split_once('|').map(|(a, b)| (a, Some(PathBuf::from(b)))).unwrap_or((&l["::lib:".len()..], None));
+                        fmcore::libraries::get(id).map(|_| Loc::Lib(id.to_string(), dir.filter(|d| d.is_dir())))
+                    }
                     p => Some(PathBuf::from(p)).filter(|p| p.is_dir()).map(Loc::Folder),
                 })
                 .collect::<Option<Vec<_>>>()
@@ -3161,3 +3258,71 @@ pub fn thumb_zoom_for(z: f32) -> u32 {
     let w = crate::paint::grid_icon(z) + 24.0;
     if w <= 128.0 { 100 } else if w <= 192.0 { 150 } else { 200 }
 }
+
+/// One folder of a library as a row: its name, where it is (under the name), its newest file's time, how many of the
+/// library's files it holds (Type column) and their size.
+pub fn lib_folder_item(f: fmcore::libraries::Folder) -> Item {
+    let path = PathBuf::from(&f.path);
+    Item {
+        name: folder_title(&path),
+        folder: path.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+        path,
+        is_dir: true,
+        size: Some(f.bytes),
+        modified: f.newest,
+        attrs: 0,
+        kind: crate::ficons::Kind::Folder,
+        hl: vec![],
+        recycled: None,
+        empty: false,
+        count: f.files,
+    }
+}
+
+/// Ask for WM_NCMOUSELEAVE when the pointer leaves the caption button it is on.
+pub fn track_nc_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+    unsafe {
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
+/// Where the real pointer is in a window's client area (DIPs), when that window is the one under it.
+pub fn cursor_in(hwnd: HWND, scale: f32) -> Option<(f32, f32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        let top = WindowFromPoint(pt);
+        if top != hwnd && GetAncestor(top, GA_ROOT) != hwnd {
+            return None;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+        Some((pt.x as f32 / scale, pt.y as f32 / scale))
+    }
+}
+
+/// The caption button (Min, Max, Close) under the real pointer, as WM_NCHITTEST sees it (the resize edge wins).
+pub fn caption_under_cursor(app: &App, hwnd: HWND) -> Hit {
+    let Some((x, y)) = cursor_in(hwnd, app.scale()) else { return Hit::None };
+    caption_at(app, x, y, unsafe { IsZoomed(hwnd).as_bool() })
+}
+
+pub fn caption_at(app: &App, x: f32, y: f32, maxed: bool) -> Hit {
+    let b = 6.0;
+    if (!maxed && (x < b || x > app.w - b || y < b || y > app.h - b)) || y >= TITLE_H {
+        return Hit::None;
+    }
+    match app.hit_at(x, y) {
+        h @ (Hit::Min | Hit::Max | Hit::Close) => h,
+        _ => Hit::None,
+    }
+}
+
+/// Settings categories: (title, glyph, pipe name).
+pub const SET_CATS: [(&str, u32, &str); 5] = [
+    ("General", 0xE713, "general"),
+    ("Appearance", 0xE790, "appearance"),
+    ("Libraries", 0xE8F1, "libraries"),
+    ("Search and AI", 0xE721, "search"),
+    ("Updates", 0xE895, "updates"),
+];
