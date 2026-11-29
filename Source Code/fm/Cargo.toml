@@ -28,6 +28,8 @@ path = "src/bin/wfiles/main.rs"
 serde_json = "1.0.151"
 windows-numerics = "0.2"
 windows-core = "0.61"
+# the AI sign-in window (WebView2; the loader is found at run time, see src/ailogin.rs)
+webview2-com = "0.38"
 windows = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
   "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Time",

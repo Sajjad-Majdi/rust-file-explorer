@@ -1971,7 +1971,7 @@ impl App {
             }
             Hit::AiOffer => {
                 // AI features off: turn them on right here when a key exists, then search; else Settings shows where
-                if crate::ai::has_key() && crate::ai::set_enabled(true).is_ok() {
+                if crate::ai::has_backend() && crate::ai::set_enabled(true).is_ok() {
                     self.refresh_ai_flags();
                     self.toast("AI features are on (Settings > Search and AI)", "", false);
                     self.search_focus = true;
@@ -1980,7 +1980,7 @@ impl App {
                     let _ = crate::models::set_switch(crate::models::Section::Ai, true);
                     self.refresh_ai_flags();
                     self.open_settings();
-                    self.toast("Add your Gemini API key to use AI Search", "", false);
+                    self.toast("Sign in with DeepSeek to use AI Search", "", false);
                 }
             }
             Hit::Ask => {
@@ -4011,6 +4011,38 @@ impl App {
         self.invalidate();
     }
 
+    /// Settings > AI Search: the site's sign-in window (wfm.exe ai-login, its own process, no console), or a
+    /// sign-out; the rows repaint when it is done.
+    fn ai_sign(&mut self, i: u8) {
+        if self.ai_signing.is_some() {
+            return;
+        }
+        let p = if i == 0 { fmcore::aiweb::Provider::DeepSeek } else { fmcore::aiweb::Provider::Mistral };
+        if fmcore::aiweb::signed_in(p) {
+            self.spawn(move || Msg::AiSign(fmcore::ailogin::forget(p)));
+            return;
+        }
+        let Some(wfm) = std::env::current_exe().ok().map(|e| e.with_file_name("wfm.exe")).filter(|w| w.is_file()) else {
+            self.toast_err("wfm.exe is missing next to Rust File Explorer");
+            return;
+        };
+        self.ai_signing = Some(i);
+        self.spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let out = std::process::Command::new(wfm)
+                .args(["ai-login", p.id(), "--json"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(fmcore::util::CREATE_NO_WINDOW)
+                .output();
+            Msg::AiSign(match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => Err(serde_json::from_slice::<serde_json::Value>(&o.stdout).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| format!("{} sign-in failed", p.name()))),
+                Err(e) => Err(e.to_string()),
+            })
+        });
+    }
+
     fn settings_click(&mut self, k: u8) {
         if (100..=108).contains(&k) {
             return self.search_set_click(k);
@@ -4078,6 +4110,8 @@ impl App {
                 }
             }
             15 => self.key_focus = true,
+            // Sign in with DeepSeek / Mistral, or Sign out (only on the user's click)
+            18 | 19 => self.ai_sign(k - 18),
             90..=92 => {
                 self.relay_focus = k - 89;
                 self.key_focus = false;

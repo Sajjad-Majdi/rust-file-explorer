@@ -1,6 +1,8 @@
 //! (Copied from the Task Manager's app/src/ai.rs; the file questions are at the end.)
-//! AI explanations: online only, Google Gemini with the USER's own API key (Sajjad, 2026-11-19).
-//! - OFF by default. The Settings switch AND a saved key are both needed; with no key no AI button shows.
+//! AI explanations: online only. The user's own DeepSeek sign-in first, then Mistral (Le Chat), then Google Gemini
+//! with the USER's own API key and relay as the last fallback (`aiweb`; Sajjad, 2026-11-19 and 2026-11-29).
+//! - OFF by default. The Settings switch AND a DeepSeek sign-in or a saved key are both needed; with neither no AI
+//!   button shows.
 //! - The key is stored encrypted for the current Windows user (DPAPI) in %LOCALAPPDATA%\WinTools\gemini.key,
 //!   never in ai.json or logs, never printed.
 //! - Only what Settings lists is sent: for a process its name, path, file description, publisher, window title and
@@ -22,7 +24,7 @@ const GOOGLE: &str = "https://generativelanguage.googleapis.com";
 const MODELS: [&str; 3] = [MODEL, "gemini-3.1-flash-lite", "gemini-4-hydrogen"];
 const FALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
 pub const FREE_QUOTA: &str = "Free quota reached, try later.";
-const CANCELLED: &str = "AI review cancelled";
+pub const CANCELLED: &str = "AI review cancelled";
 const UNREACHABLE: &str = "cannot reach Google Gemini (check the internet, VPN or proxy)";
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 
@@ -41,7 +43,7 @@ impl Fallback {
 static FALLBACK: Mutex<Option<Fallback>> = Mutex::new(None);
 pub const GET_KEY_URL: &str = "https://aistudio.google.com/apikey";
 /// shown next to the switch in Settings
-pub const SENT_NOTE: &str = "AI Search sends your search words and the names, folders and dates of up to 60 matches. AI Review sends the names, folders, sizes and dates of Cleanup items when you start a review. Both use your own Gemini key. Nothing is sent while AI features are off.";
+pub const SENT_NOTE: &str = "AI Search sends your search words and the names, folders and dates of up to 60 matches. AI Review sends the names, folders, sizes and dates of Cleanup items when you start a review. Both go to the AI you signed in to, else to your own Gemini key. Nothing is sent while AI features are off.";
 
 pub fn config_dir() -> std::path::PathBuf {
     crate::util::data_dir()
@@ -71,9 +73,14 @@ pub fn switch_on() -> bool {
     crate::models::switch_on(crate::models::Section::Ai)
 }
 
-/// AI usable: switch on and a key saved. Gate every AI button, spinner and call on this.
+/// AI usable: switch on and a DeepSeek sign-in or a key saved. Gate every AI button, spinner and call on this.
 pub fn enabled() -> bool {
-    features_ready(switch_on(), has_key)
+    features_ready(switch_on(), has_backend)
+}
+
+/// Someone to ask: a DeepSeek sign-in or a Gemini key (a Mistral sign-in alone is not ready yet).
+pub fn has_backend() -> bool {
+    crate::aiweb::available()
 }
 
 fn features_ready(on: bool, has_key: impl FnOnce() -> bool) -> bool {
@@ -83,6 +90,13 @@ fn features_ready(on: bool, has_key: impl FnOnce() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_is_found_inside_a_chat_answer() {
+        assert_eq!(clean_json("```json\n{\"queries\": [\"a\"]}\n```")["queries"][0], "a");
+        assert_eq!(clean_json("Here you go:\n{\"best\": [2, 0], \"note\": \"ok\"}\nHope it helps.")["best"][1], 0);
+        assert_eq!(clean_json("no json here")["what"], "no json here");
+    }
 
     #[test]
     fn search_and_review_share_the_switch_and_key_gate() {
@@ -170,8 +184,8 @@ pub fn available() -> bool {
 }
 
 pub fn set_enabled(on: bool) -> Result<(), String> {
-    if on && !has_key() {
-        return Err("add your Gemini API key first (Settings > AI features > API key, or: wtm ai key set)".into());
+    if on && !has_backend() {
+        return Err("sign in with DeepSeek or add your Gemini API key first (Settings > Search and AI)".into());
     }
     crate::models::set_switch(crate::models::Section::Ai, on)
 }
@@ -197,7 +211,9 @@ pub fn set_key(key: &str) -> Result<(), String> {
 
 pub fn clear_key() -> Result<(), String> {
     let _ = std::fs::remove_file(key_path());
-    let _ = crate::models::set_switch(crate::models::Section::Ai, false);
+    if !has_backend() {
+        let _ = crate::models::set_switch(crate::models::Section::Ai, false);
+    }
     Ok(())
 }
 
@@ -632,8 +648,23 @@ pub(crate) fn complete_request(system: &str, prompt: &str, max_tokens: u32, canc
     if !enabled() {
         return Err("AI features are off (Settings > AI features)".into());
     }
-    let key = load_key().ok_or("no API key saved")?;
-    gemini_request(&key, system, prompt, max_tokens, cancelled)
+    use crate::aiweb::Provider;
+    let stop = || cancelled.is_some_and(|c| c());
+    crate::aiweb::complete_with(system, prompt, &|p, text| {
+        if stop() {
+            return Err(CANCELLED.into());
+        }
+        match p {
+            Some(Provider::DeepSeek) => {
+                let token = crate::aiweb::session(Provider::DeepSeek).ok_or("DeepSeek: not signed in")?;
+                let answer = crate::deepseek::complete(&token, text);
+                if stop() { Err(CANCELLED.into()) } else { answer }
+            }
+            Some(Provider::Mistral) => Err("Mistral: not ready yet".into()),
+            None => gemini_request(&load_key().ok_or("no API key saved")?, system, prompt, max_tokens, cancelled),
+        }
+    })
+    .map(|(answer, _)| answer)
 }
 
 // ------------------------------------------------------------------------------------------------ file cache
@@ -660,7 +691,14 @@ fn cache_put(key: &str, val: Value) {
 
 fn clean_json(text: &str) -> Value {
     let clean = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    serde_json::from_str(clean).unwrap_or_else(|_| json!({"what": clean}))
+    // a web chat may say a few words around the JSON: the outermost {...} then
+    serde_json::from_str(clean)
+        .ok()
+        .or_else(|| {
+            let (a, b) = (clean.find('{')?, clean.rfind('}')?);
+            (a < b).then(|| serde_json::from_str(&clean[a..=b]).ok()).flatten()
+        })
+        .unwrap_or_else(|| json!({"what": clean}))
 }
 
 /// What "What is this file?" sends (as listed in Settings): file name, path, type, size and the first lines of a

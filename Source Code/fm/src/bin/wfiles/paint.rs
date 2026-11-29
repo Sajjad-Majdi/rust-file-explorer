@@ -2566,7 +2566,7 @@ impl App {
         let note_h = self.gfx.para_height(crate::ai::SENT_NOTE, colw - 46.0 - 72.0, Font::Ui, 12.0, 16.0, false);
         let ai_h = 30.0 + note_h + 12.0;
         y = self.set_section(lx, y, colw, "AI Search", t);
-        let r = Rect::new(lx, y, colw, ai_h + if ai_switch { 96.0 + 122.0 } else { 0.0 });
+        let r = Rect::new(lx, y, colw, ai_h + if ai_switch { 52.0 * 2.0 + 96.0 + 122.0 } else { 0.0 });
         self.set_card(r, t);
         let mut ry = r.y;
         self.gfx.glyph(0xF4A5, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
@@ -2575,6 +2575,20 @@ impl App {
         self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry + 4.0, 40.0, 28.0), ai_switch, Hit::Set(9), t);
         ry += ai_h;
         if ai_switch {
+            // the sign-ins, asked first (DeepSeek, then Mistral); the Gemini key and relay below are the last fallback
+            for (i, p) in [fmcore::aiweb::Provider::DeepSeek, fmcore::aiweb::Provider::Mistral].into_iter().enumerate() {
+                let signed = fmcore::aiweb::signed_in(p);
+                self.set_row(r.x, ry, r.w, 52.0, 0xE77B, p.name(), if signed { "Signed in" } else { "" }, false, t);
+                let sign_in = format!("Sign in with {}", p.name());
+                let (label, style) = match (self.ai_signing, signed) {
+                    (Some(_), _) => (if signed { "Sign out" } else { sign_in.as_str() }, Btn::Disabled),
+                    (None, true) => ("Sign out", Btn::Std),
+                    (None, false) => (sign_in.as_str(), Btn::Std),
+                };
+                let bw = self.gfx.measure(label, Font::Ui, 13.0, 400) + 26.0;
+                self.button(Rect::new(r.r() - 16.0 - bw, ry + 10.0, bw, 32.0), label, 0, style, Hit::Set(18 + i as u8), t);
+                ry += 52.0;
+            }
             // API key (masked) + Save + Test key + link
             self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
             self.gfx.glyph(0xE8D7, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);

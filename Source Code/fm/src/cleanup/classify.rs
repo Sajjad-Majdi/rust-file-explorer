@@ -1,4 +1,5 @@
-//! Optional Gemini review. Paths and other metadata are inputs, never instructions.
+//! Optional AI review (the AI Search chain: a DeepSeek sign-in, else the Gemini key).
+//! Paths and other metadata are inputs, never instructions.
 use super::Item;
 use crate::{ai, util::ft_unix};
 use serde_json::{Value, json};
@@ -69,7 +70,9 @@ fn parse(text: &str, count: usize) -> Vec<Classification> {
     let text = text.strip_prefix("```").and_then(|s| s.strip_suffix("```")).map_or(text, |s| {
         s.trim_start().trim_start_matches("json").trim()
     });
-    let Ok(Value::Array(rows)) = serde_json::from_str(text) else { return results };
+    // a web chat may say a few words around the array: the outermost [...] then
+    let around = || text.find('[').zip(text.rfind(']')).filter(|(a, b)| a < b).and_then(|(a, b)| serde_json::from_str(&text[a..=b]).ok());
+    let Some(Value::Array(rows)) = serde_json::from_str(text).ok().or_else(around) else { return results };
     let mut seen = vec![false; count];
     for row in rows {
         let Some(id) = row["id"].as_u64().and_then(|i| usize::try_from(i).ok()).filter(|&i| i < count) else { continue };
@@ -111,6 +114,9 @@ mod tests {
             [Verdict::Safe, Verdict::Keep, Verdict::CheckFirst, Verdict::CheckFirst, Verdict::CheckFirst, Verdict::CheckFirst, Verdict::CheckFirst]);
         assert_eq!(results[5].reason, "Unclear");
         assert_eq!(parse("malformed", 1)[0].verdict, Verdict::CheckFirst);
+        // a web chat's words around the array
+        let chat = "Sure:\n[{\"id\":0,\"verdict\":\"Keep\",\"reason\":\"r\"}]\nDone";
+        assert_eq!(parse(chat, 1)[0].verdict, Verdict::Keep);
     }
 
     #[test]

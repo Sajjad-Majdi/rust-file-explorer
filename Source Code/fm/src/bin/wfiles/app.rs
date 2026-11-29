@@ -102,6 +102,8 @@ pub enum Msg {
     KeyTest(Result<(), String>),
     OpenWith { path: PathBuf, apps: Vec<fmcore::shell::Handler> },
     AiFlags { ai: bool },
+    /// the sign-in window (or a sign-out) of an AI site is done: Err = what went wrong
+    AiSign(Result<(), String>),
     /// the picture viewer's "Show in folder": the picture's folder here, the picture selected, this window in front
     ViewerReveal(PathBuf),
     /// the Details pane's properties of `path` (answer `seq`)
@@ -618,6 +620,8 @@ pub struct App {
     pub last_error: Option<String>,
     pub key_field: Field,
     pub key_focus: bool,
+    /// Settings > AI Search: the sign-in window of this site is open (0 = DeepSeek, 1 = Mistral)
+    pub ai_signing: Option<u8>,
     /// Settings > AI relay: address, header name, secret (masked); which one has the caret (0 = none)
     pub relay_fields: [Field; 3],
     pub relay_focus: u8,
@@ -1964,6 +1968,13 @@ impl App {
             Msg::AiFlags { ai } => {
                 self.ai_on = ai;
             }
+            Msg::AiSign(r) => {
+                self.ai_signing = None;
+                self.refresh_ai_flags();
+                if let Err(e) = r {
+                    self.toast_err(&e);
+                }
+            }
             Msg::OpenWith { path, apps } => {
                 self.open_with = Some((path, apps));
                 crate::input::show_open_with(self);
@@ -2946,6 +2957,7 @@ pub fn run(o: Opts) -> i32 {
             last_error: None,
             key_field: Field::default(),
             key_focus: false,
+            ai_signing: None,
             relay_fields: Default::default(),
             relay_focus: 0,
             lib_edit: None,

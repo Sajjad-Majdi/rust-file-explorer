@@ -112,6 +112,15 @@ Window (RustFileExplorer.exe must be running; every command answers with one lin
   libraries [NAME] [--top N]              the libraries (name, file types); with NAME every folder of the PC
                                           that holds its files, from the Everything index (newest first)
 
+AI Search sign-in (the session is kept DPAPI-encrypted in the data folder and never printed)
+  ai-status                               who is signed in, what is ready
+  ai-login deepseek|mistral [--map]       the sign-in window (WebView2, the site's own page); --map also
+                                          records Le Chat's request shape
+  ai-login selftest                       the sign-in window's plumbing on a local page (run it on a hidden
+                                          desktop with WFM_DATA_DIR set); the answer also goes to
+                                          ai-login-selftest.json in the data folder
+  ai-logout deepseek|mistral              forget the kept session and the window's cookies
+
 Notes
   --json gives one line of JSON on every command (copy/move/watch: one JSON object per line).
   Times in JSON are Unix seconds (UTC). Settings and the undo journal: %LOCALAPPDATA%\\WinTools.
@@ -256,6 +265,9 @@ fn run(a: &Args) -> R {
         "icon" => cmd_icon(a),
         "eject" => cmd_eject(a),
         "mount" => cmd_mount(a),
+        "ai-status" => cmd_ai_status(),
+        "ai-login" => cmd_ai_login(a),
+        "ai-logout" => cmd_ai_logout(a),
         other => Err(usage(&format!("unknown command '{other}'"))),
     }
 }
@@ -1227,6 +1239,49 @@ fn cmd_default(a: &Args) -> R {
         }
         _ => Err(usage("default status|set|restore|probe [--yes] [--root TESTKEY] [--exe PATH]")),
     }
+}
+
+fn cmd_ai_status() -> R {
+    let v = fmcore::aiweb::status();
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    let text = format!(
+        "DeepSeek  signed in: {}\nMistral   signed in: {}  (not ready yet)\nGemini    key: {}\n",
+        yes(v["deepseek"]["signed_in"].as_bool().unwrap_or(false)),
+        yes(v["mistral"]["signed_in"].as_bool().unwrap_or(false)),
+        yes(v["gemini"]["key"].as_bool().unwrap_or(false))
+    );
+    let mut v = v;
+    v["ok"] = json!(true);
+    Ok(Out { v, text })
+}
+
+fn ai_provider(a: &Args) -> Result<fmcore::aiweb::Provider, (i32, String)> {
+    a.pos.get(1).and_then(|w| fmcore::aiweb::Provider::parse(w)).ok_or_else(|| usage("deepseek or mistral"))
+}
+
+fn cmd_ai_login(a: &Args) -> R {
+    if a.pos.get(1).map(String::as_str) == Some("selftest") {
+        let dir = fmcore::util::data_dir().join("ai-login-selftest");
+        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
+        let r = fmcore::ailogin::run(None, false, Some(dir)).unwrap_or_else(|e| json!({"error": e}));
+        // a hidden-desktop run has no console to read: the answer goes to a file too
+        let _ = std::fs::write(fmcore::util::data_dir().join("ai-login-selftest.json"), r.to_string());
+        let text = format!("{r}\n");
+        return Ok(Out { v: r, text });
+    }
+    let p = ai_provider(a)?;
+    let v = fmcore::ailogin::run(Some(p), a.flag("--map"), None).map_err(fail)?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(fail(e.to_string()));
+    }
+    let text = if v["cancelled"].as_bool() == Some(true) { "cancelled\n".to_string() } else { format!("signed in to {}\n", p.name()) };
+    Ok(Out { v, text })
+}
+
+fn cmd_ai_logout(a: &Args) -> R {
+    let p = ai_provider(a)?;
+    fmcore::ailogin::forget(p).map_err(fail)?;
+    Ok(Out { v: json!({"ok": true, "signed_out": p.id()}), text: format!("signed out of {}\n", p.name()) })
 }
 
 fn cmd_ev(a: &Args) -> R {
