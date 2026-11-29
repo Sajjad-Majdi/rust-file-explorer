@@ -146,6 +146,8 @@ pub enum Hit {
     Side(usize),
     /// a library row of the sidebar (index in fmcore::libraries::all())
     SideLib(usize),
+    /// a group header of the sidebar (crate::sidebar::Grp id): drag it to move the whole group
+    SideGroup(u8),
     /// Settings > Libraries: 0 edit / 1 remove library i, 2 new, 3 restore the built-in ones
     LibSet(u8, usize),
     /// the library editor: 0 cancel, 1 save, 2 remove, 10 name box, 11 types box
@@ -660,6 +662,8 @@ pub struct App {
     pub press_ws: bool,
     /// sidebar edge drag: (start x, start width)
     pub side_drag: Option<(f32, f32)>,
+    /// the sidebar's order, its drag and its slides (sidebar.rs)
+    pub sb: crate::sidebar::SideState,
     /// column divider drag: (column, start x, start width)
     pub col_drag: Option<(u8, f32, f32)>,
     /// the Quick settings size slider is being dragged
@@ -1070,6 +1074,8 @@ impl App {
         }
         side.push(("Recycle Bin".into(), 0xE74D, 0, Loc::RecycleBin));
         self.side = side;
+        // (unpinning drops the pin's place from the saved order)
+        self.sb.order = fmcore::sideorder::SideOrder::load();
     }
 
     // ------------------------------------------------------------------ navigation
@@ -2214,7 +2220,8 @@ impl App {
             "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "focus": e.focus, "error": e.err})),
             "confirm": self.confirm.as_ref().map(|c| c.0.clone()),
             "settings_category": SET_CATS[self.set_cat as usize % SET_CATS.len()].2,
-            "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)]
+            "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)],
+            "sidebar": self.side_json()
         });
         if let (Some(o), Some(m)) = (v.as_object_mut(), more.as_object()) {
             o.extend(m.clone());
@@ -2558,6 +2565,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
+                // the sidebar lost the pointer in the middle of a drag (not our own release): the block goes back
+                // (a press that had not moved yet is just dropped, without a click)
+                if app.sb.drag.is_some() && GetKeyState(VK_LBUTTON.0 as i32) < 0 {
+                    app.side_cancel();
+                    app.invalidate();
+                }
                 if app.marquee.is_some() || app.side_drag.is_some() || app.text_drag.is_some() {
                     app.mouse_up(app.mx, app.my);
                 }
@@ -2962,6 +2975,7 @@ pub fn run(o: Opts) -> i32 {
             marquee: None,
             press_ws: false,
             side_drag: None,
+            sb: crate::sidebar::SideState { order: fmcore::sideorder::SideOrder::load(), ..Default::default() },
             col_drag: None,
             qs_drag: None,
             thumb_zoom: Arc::new(std::sync::atomic::AtomicU32::new(100)),

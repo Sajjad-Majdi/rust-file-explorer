@@ -209,6 +209,12 @@ pub fn save_all(list: &[Library]) -> Res<()> {
     std::fs::write(&tmp, serde_json::to_string_pretty(&to_json(list)).unwrap_or_default()).map_err(|e| format!("cannot save the libraries: {e}"))?;
     std::fs::rename(&tmp, &p).map_err(|e| format!("cannot save the libraries: {e}"))?;
     *ALL.lock().unwrap() = Some(list.to_vec());
+    // a removed library also leaves the sidebar order (made again later, it comes at the end like any new one)
+    let mut order = crate::sideorder::SideOrder::load();
+    let ids: Vec<String> = list.iter().map(|l| l.id.clone()).collect();
+    if order.prune("libraries", &ids) {
+        let _ = order.save();
+    }
     Ok(())
 }
 

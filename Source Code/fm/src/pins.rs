@@ -77,9 +77,24 @@ pub fn unpin(path_or_name: &str) -> Res<Vec<Pin>> {
     if arr.len() == before {
         return Err(format!("not pinned: {path_or_name}"));
     }
+    // its place in the sidebar order goes too: pinned again later, it comes at the end like any new pin
+    let left: Vec<String> = arr.iter().filter_map(|p| p["path"].as_str()).map(crate::sideorder::path_key).collect();
+    let mut order = crate::sideorder::SideOrder::from_json(&cfg["sidebar_order"]);
+    let defaults: Vec<String> = order.pinned.iter().filter(|k| !is_pin_key(k, &cfg, &left)).cloned().collect();
+    let mut keep = left;
+    keep.extend(defaults);
+    if order.prune("pinned", &keep) {
+        cfg["sidebar_order"] = order.to_json();
+    }
     cfg["pins"] = Value::Array(arr);
     save_config(&cfg)?;
     Ok(pins())
+}
+
+/// Was `key` (a sidebar order key) one of the pins in `cfg` that are not in `left`? (Keys of the built-in places,
+/// Desktop, Downloads, Documents and the Recycle Bin, are never pins and stay.)
+fn is_pin_key(key: &str, cfg: &Value, left: &[String]) -> bool {
+    !left.iter().any(|k| k == key) && cfg["pins"].as_array().is_some_and(|a| a.iter().filter_map(|p| p["path"].as_str()).any(|p| crate::sideorder::path_key(p) == key))
 }
 
 #[derive(Clone, Debug)]

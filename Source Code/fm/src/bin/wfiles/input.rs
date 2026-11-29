@@ -1142,6 +1142,15 @@ impl App {
             self.slider_at(k, x);
             return;
         }
+        // a press on a sidebar row or header: past the drag distance it moves (no hover changes meanwhile)
+        if self.sb.drag.is_some() {
+            if down {
+                self.side_drag_move(x, y);
+                return;
+            }
+            // the button came up somewhere we did not hear of: the block goes back
+            self.side_cancel();
+        }
         if let Some((x0, w0)) = self.side_drag {
             self.look.side_w = (w0 + x - x0).clamp(crate::look::SIDE_MIN, crate::look::SIDE_MAX);
             self.invalidate();
@@ -1276,6 +1285,7 @@ impl App {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) {
+        self.side_release(x, y);
         if self.side_drag.take().is_some() || self.col_drag.take().is_some() {
             self.save_look();
         }
@@ -1527,6 +1537,9 @@ impl App {
             self.cleanup_finish_scope();
         }
         self.sub = None;
+        if self.side_cancel() {
+            return;
+        }
         if self.pv.is_some() || self.rename.is_some() || self.palette.is_some() || self.lib_edit.is_some() {
             return;
         }
@@ -1785,8 +1798,20 @@ impl App {
                 let p = self.tab().active;
                 self.tab_mut().panes[p].shown_at = Instant::now();
             }
-            Hit::Side(i) => self.side_click(i),
-            Hit::SideLib(i) => self.lib_side_click(i),
+            // a row or group header that can be moved: it opens on release, unless the pointer moves first (a drag)
+            Hit::Side(i) => {
+                if !self.side_press(h, x, y) {
+                    self.side_click(i);
+                }
+            }
+            Hit::SideLib(i) => {
+                if !self.side_press(h, x, y) {
+                    self.lib_side_click(i);
+                }
+            }
+            Hit::SideGroup(_) => {
+                self.side_press(h, x, y);
+            }
             Hit::LibSet(k, i) => self.lib_settings_click(k, i),
             Hit::LibDlg(k) => self.lib_dlg_click(k),
             Hit::SetCat(k) => self.set_category(k),
@@ -2126,7 +2151,7 @@ impl App {
         self.save_look();
     }
 
-    fn side_click(&mut self, i: usize) {
+    pub fn side_click(&mut self, i: usize) {
         if i == usize::MAX {
             // the menu button: open / close the sidebar on a narrow window, else leave split view or switch
             // between the full sidebar and the icon rail
@@ -2816,6 +2841,10 @@ impl App {
         const ENTER: u16 = 0x0D;
         const SPACE: u16 = 0x20;
         const TAB: u16 = 0x09;
+        // Esc during a sidebar drag: the dragged row or group goes back
+        if vk == ESC && self.side_cancel() {
+            return true;
+        }
         // confirm box
         if self.confirm.is_some() {
             match vk {
@@ -5297,6 +5326,7 @@ fn ipc_inner(a: &mut App, line: &str) -> String {
             ok()
         }
         "lib" | "libs" | "library" => return a.lib_ipc(arg),
+        "sideorder" | "side-order" => return a.side_ipc(arg),
         "palette" => {
             a.palette_open(arg);
             ok()

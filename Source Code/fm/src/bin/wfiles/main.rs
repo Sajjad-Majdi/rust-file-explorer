@@ -28,6 +28,7 @@ mod preview;
 mod quick;
 mod rank;
 mod sicons;
+mod sidebar;
 mod theme;
 mod upd;
 mod viewer;
