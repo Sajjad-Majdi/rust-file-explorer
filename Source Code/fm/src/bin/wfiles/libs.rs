@@ -333,7 +333,7 @@ impl App {
         // the folders: one 36 px row each (or one "All drives" row), then Add folder
         let rows = total.min(LIB_ROWS) as f32;
         let folders_h = 18.0 + 24.0 + rows * 36.0 + 8.0 + 32.0;
-        let icons_h = 14.0 + 24.0 + 36.0;
+        let icons_h = 14.0 + 24.0 + 36.0 * 2.0 + 4.0;
         let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + icons_h + 14.0 + folders_h + err_h + 20.0 + 68.0;
         let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0 + (1.0 - k) * 8.0, w, h);
         self.gfx.opacity_layer(r.inset(-60.0, -60.0), k.clamp(0.05, 1.0));
@@ -357,10 +357,11 @@ impl App {
         y += 14.0;
         self.gfx.text("Icon", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
         y += 24.0;
-        let n = libs::ICONS.len() as f32;
-        let step = ((fw + 4.0) / n).min(40.0);
+        // two rows of 12
+        let per = libs::ICONS.len().div_ceil(2);
+        let step = ((fw + 4.0) / per as f32).min(40.0);
         for (i, key) in libs::ICONS.iter().enumerate() {
-            let br = Rect::new(fx + step * i as f32, y, step - 4.0, 36.0);
+            let br = Rect::new(fx + step * (i % per) as f32, y + 40.0 * (i / per) as f32, step - 4.0, 36.0);
             let hit = Hit::LibDlg(40 + i as u8);
             let on = *key == icon;
             if on {
@@ -372,7 +373,7 @@ impl App {
             self.gfx.glyph(lib_glyph(key).0, br, 17.0, lib_color(key, t));
             self.hit(br, hit);
         }
-        y += 36.0;
+        y += 36.0 * 2.0 + 4.0;
         // Folders: where it looks (none = every drive); system places stay out by themselves
         y += 18.0;
         self.gfx.text("Folders", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
