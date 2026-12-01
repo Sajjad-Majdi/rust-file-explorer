@@ -16,6 +16,8 @@ pub struct LibEdit {
     pub id: Option<String>,
     pub name: Field,
     pub exts: Field,
+    /// the folders it looks in (none = every drive)
+    pub paths: Vec<String>,
     /// 0 name, 1 file types
     pub focus: u8,
     pub err: Option<String>,
@@ -51,33 +53,34 @@ impl App {
     /// Open the editor for a new library (None) or for library `id`.
     pub fn lib_edit_open(&mut self, id: Option<String>) {
         let lib = id.as_deref().and_then(libs::get);
-        let (name, exts) = lib.as_ref().map(|l| (l.name.clone(), libs::exts_text(&l.exts))).unwrap_or_default();
+        let (name, exts, paths) = lib.as_ref().map(|l| (l.name.clone(), libs::exts_text(&l.exts), l.paths.clone())).unwrap_or_default();
         let mut nf = Field::new(&name);
         nf.select_all();
         self.close_popups();
         self.search_focus = false;
         self.path_edit = None;
-        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), focus: 0, err: None, at: Instant::now() });
+        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), paths, focus: 0, err: None, at: Instant::now() });
         self.invalidate();
     }
 
     pub fn lib_save(&mut self) {
         let Some(mut e) = self.lib_edit.take() else { return };
         let mut all = libs::all();
-        match libs::validate(&all, e.id.as_deref(), &e.name.text, &e.exts.text) {
+        match libs::validate_in(&all, e.id.as_deref(), &e.name.text, &e.exts.text, &e.paths) {
             Err(m) => {
                 e.err = Some(m);
                 self.lib_edit = Some(e);
             }
-            Ok((name, exts)) => {
+            Ok((name, exts, paths)) => {
                 match e.id.clone().and_then(|id| all.iter_mut().find(|l| l.id == id)) {
                     Some(l) => {
                         l.name = name.clone();
                         l.exts = exts;
+                        l.paths = paths;
                     }
                     None => {
                         let id = libs::new_id(&name, &all);
-                        all.push(Library { id, name: name.clone(), kind: String::new(), exts });
+                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths });
                     }
                 }
                 match libs::save_all(&all) {
@@ -163,12 +166,46 @@ impl App {
                     self.lib_remove_ask(id);
                 }
             }
+            // Add folder: Windows' folder picker is modal, so it runs on its own thread
+            3 => {
+                if self.lib_edit.as_ref().is_some_and(|e| e.paths.len() < libs::MAX_PATHS) {
+                    let hw = self.hwnd.0 as isize;
+                    self.spawn(move || match crate::input::pick_folder(hw, "Add a folder to the library") {
+                        Some(p) => Msg::LibFolder(p),
+                        None => Msg::Refresh,
+                    });
+                }
+            }
             10 | 11 => {
                 if let Some(e) = self.lib_edit.as_mut() {
                     e.focus = k - 10;
                 }
             }
+            20.. => {
+                if let Some(e) = self.lib_edit.as_mut()
+                    && ((k - 20) as usize) < e.paths.len()
+                {
+                    e.paths.remove((k - 20) as usize);
+                    e.err = None;
+                }
+            }
             _ => {}
+        }
+        self.invalidate();
+    }
+
+    /// A folder chosen in the picker joins the open editor (once; one inside a chosen folder is already covered).
+    pub fn lib_folder_add(&mut self, p: PathBuf) {
+        if let Some(e) = self.lib_edit.as_mut() {
+            let mut v = e.paths.clone();
+            v.push(p.to_string_lossy().into_owned());
+            match libs::clean_paths(&v) {
+                Ok(c) => {
+                    e.paths = c;
+                    e.err = None;
+                }
+                Err(m) => e.err = Some(m),
+            }
         }
         self.invalidate();
     }
@@ -212,12 +249,15 @@ impl App {
     pub fn paint_lib_edit(&mut self, t: &Theme) {
         let Some(e) = self.lib_edit.as_ref() else { return };
         let k = crate::paint::prog(e.at, 180.0, self.shooting);
-        let (editing, name, exts, focus, err) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone());
+        let (editing, name, exts, focus, err, paths) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone(), e.paths.clone());
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim.a(t.scrim.3 * k));
         self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
         let w = 480.0f32.min(self.w - 40.0);
         let err_h = if err.is_some() { 28.0 } else { 0.0 };
-        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + 14.0 + err_h + 20.0 + 68.0;
+        // the folders: one 36 px row each (or one "All drives" row), then Add folder
+        let rows = paths.len().max(1) as f32;
+        let folders_h = 18.0 + 24.0 + rows * 36.0 + 8.0 + 32.0;
+        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + 14.0 + folders_h + err_h + 20.0 + 68.0;
         let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0 + (1.0 - k) * 8.0, w, h);
         self.gfx.opacity_layer(r.inset(-60.0, -60.0), k.clamp(0.05, 1.0));
         self.card(r, R_MENU, t, true);
@@ -236,6 +276,32 @@ impl App {
             self.hit(fr, Hit::LibDlg(10 + i as u8));
             y += 34.0 + if i == 0 { 14.0 } else { 0.0 };
         }
+        // Folders: where it looks (none = every drive); system places stay out by themselves
+        y += 18.0;
+        self.gfx.text("Folders", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
+        y += 24.0;
+        let lr = Rect::new(fx, y, fw, rows * 36.0);
+        self.gfx.fill_round(lr, R_CTRL, t.field);
+        self.gfx.stroke_round(lr, R_CTRL, t.field_border, 1.0);
+        if paths.is_empty() {
+            self.gfx.glyph(0xE7F8, Rect::new(fx + 12.0, y, 16.0, 36.0), 14.0, t.text3);
+            self.gfx.text("All drives", Rect::new(fx + 38.0, y, fw - 50.0, 36.0), Font::Ui, 13.0, 400, Align::Left, t.text3);
+        }
+        for (i, p) in paths.iter().enumerate() {
+            let ry = y + 36.0 * i as f32;
+            if i > 0 {
+                self.gfx.fill(Rect::new(fx + 1.0, ry, fw - 2.0, 1.0), t.divider);
+            }
+            self.gfx.glyph(0xE8B7, Rect::new(fx + 12.0, ry, 16.0, 36.0), 14.0, t.text2);
+            self.gfx.text(p, Rect::new(fx + 38.0, ry, fw - 38.0 - 40.0, 36.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+            self.icon_btn(Rect::new(fx + fw - 34.0, ry + 4.0, 28.0, 28.0), 0xE711, 11.0, t.text2, Hit::LibDlg(20 + i as u8), R_CTRL, t);
+        }
+        y += rows * 36.0 + 8.0;
+        let al = "Add folder";
+        let aw = self.gfx.measure(al, Font::Ui, 13.0, 400) + 14.0 + 8.0 + 28.0;
+        let full = paths.len() >= libs::MAX_PATHS;
+        self.button(Rect::new(fx, y, aw, 32.0), al, 0xE710, if full { Btn::Disabled } else { Btn::Std }, Hit::LibDlg(3), t);
+        y += 32.0;
         if let Some(m) = &err {
             self.gfx.glyph(0xE7BA, Rect::new(fx, y + 8.0, 14.0, 20.0), 12.0, t.warn);
             self.gfx.text(m, Rect::new(fx + 22.0, y + 8.0, fw - 22.0, 20.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
@@ -279,7 +345,13 @@ impl App {
             let bx = r.r() - 16.0 - 32.0 * 2.0 - 4.0;
             let tw = bx - 12.0 - (r.x + 50.0);
             self.gfx.text(&l.name, Rect::new(r.x + 50.0, ry + 11.0, tw, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-            self.gfx.text(&libs::exts_short(&l.exts, 12), Rect::new(r.x + 50.0, ry + 31.0, tw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
+            let mut sub = libs::exts_short(&l.exts, 12);
+            match l.paths.len() {
+                0 => {}
+                1 => sub = format!("{sub}  \u{00B7}  {}", l.paths[0]),
+                n => sub = format!("{sub}  \u{00B7}  {n} folders"),
+            }
+            self.gfx.text(&sub, Rect::new(r.x + 50.0, ry + 31.0, tw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
             self.icon_btn(Rect::new(bx, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
             self.icon_btn(Rect::new(bx + 36.0, ry + 14.0, 32.0, 32.0), 0xE74D, 14.0, t.text2, Hit::LibSet(1, i), R_CTRL, t);
         }
@@ -362,15 +434,20 @@ impl App {
                 None => return err("no such library"),
             },
             "new" => self.lib_edit_open(None),
-            // save NAME|TYPES: fill the open editor and press Save (errors show in it, as for a person)
+            // save NAME|TYPES[|FOLDER;FOLDER]: fill the open editor and press Save (errors show in it, as for a person)
             "save" | "add" => {
-                let (n, e) = rest.split_once('|').unwrap_or((rest, ""));
+                let mut parts = rest.splitn(3, '|');
+                let (n, e) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let folders: Option<Vec<String>> = parts.next().map(|f| f.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
                 if cmd == "add" || self.lib_edit.is_none() {
                     self.lib_edit_open(None);
                 }
                 if let Some(ed) = self.lib_edit.as_mut() {
                     ed.name = Field::new(n.trim());
                     ed.exts = Field::new(e.trim());
+                    if let Some(f) = folders {
+                        ed.paths = f;
+                    }
                 }
                 self.lib_save();
             }
@@ -382,12 +459,12 @@ impl App {
                 None => return err("no such library"),
             },
             "restore" => self.lib_restore(),
-            _ => return err("lib [list | open ID | edit ID | new | add NAME|TYPES | save NAME|TYPES | remove ID | restore]"),
+            _ => return err("lib [list | open ID | edit ID | new | add NAME|TYPES[|FOLDERS] | save NAME|TYPES[|FOLDERS] | remove ID | restore]"),
         }
-        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "error": e.err}))}).to_string()
+        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "folders": e.paths, "error": e.err}))}).to_string()
     }
 }
 
 pub fn lib_json() -> serde_json::Value {
-    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts})).collect::<Vec<_>>())
+    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths})).collect::<Vec<_>>())
 }

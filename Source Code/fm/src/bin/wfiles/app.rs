@@ -97,6 +97,8 @@ pub enum Msg {
     Toast { text: String, undo: bool },
     /// an error for the user (red mark, short text)
     ToastErr(String),
+    /// a folder picked for the open library editor
+    LibFolder(PathBuf),
     Refresh,
     EvStatus { running: bool, total: u32 },
     KeyTest(Result<(), String>),
@@ -1719,6 +1721,7 @@ impl App {
         match m {
             Msg::Cleanup(id, update) => self.cleanup_updated(id, update),
             Msg::Upd(m) => self.upd_apply(m),
+            Msg::LibFolder(p) => self.lib_folder_add(p),
             Msg::Listed { tab, pane, seq, res, ms } => {
                 let Some((t, p)) = self.find_pane(tab, pane) else { return };
                 if self.tabs[t].panes[p].seq != seq {
@@ -2224,7 +2227,7 @@ impl App {
         // (one json! of everything goes past the macro's recursion limit)
         let more = json!({
             "libraries": crate::libs::lib_json(),
-            "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "focus": e.focus, "error": e.err})),
+            "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "folders": e.paths, "focus": e.focus, "error": e.err})),
             "confirm": self.confirm.as_ref().map(|c| c.0.clone()),
             "settings_category": SET_CATS[self.set_cat as usize % SET_CATS.len()].2,
             "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)],

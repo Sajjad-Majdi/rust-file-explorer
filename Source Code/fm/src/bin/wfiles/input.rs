@@ -4438,7 +4438,7 @@ impl App {
 
 /// "my.report.zip" -> "my.report"; "a.tar.gz" -> "a" (double archive extensions go together).
 /// Windows' folder picker (modal: call it off the UI thread). `owner` is the window it belongs to.
-fn pick_folder(owner: isize, title: &str) -> Option<PathBuf> {
+pub fn pick_folder(owner: isize, title: &str) -> Option<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     unsafe {

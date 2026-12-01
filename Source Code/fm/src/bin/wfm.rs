@@ -674,10 +674,10 @@ fn cmd_libs(a: &Args) -> R {
     let Some(name) = a.pos.get(1) else {
         let mut t = String::new();
         for l in &all {
-            t += &format!("{:<16} {}
-", l.name, libs::exts_text(&l.exts));
+            t += &format!("{:<16} {}{}
+", l.name, libs::exts_text(&l.exts), if l.paths.is_empty() { String::new() } else { format!("  in {}", l.paths.join("; ")) });
         }
-        return Ok(Out { v: json!({"ok": true, "libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts})).collect::<Vec<_>>()}), text: t });
+        return Ok(Out { v: json!({"ok": true, "libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths})).collect::<Vec<_>>()}), text: t });
     };
     let lib = all.iter().find(|l| l.id.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name)).ok_or_else(|| fail(format!("no library called {name}")))?;
     let r = libs::folders(lib, Duration::from_secs(6)).map_err(fail)?;
