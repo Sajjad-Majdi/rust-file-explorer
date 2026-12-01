@@ -11,6 +11,14 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Folder rows the editor shows at once (the list scrolls past them).
+pub const LIB_ROWS: usize = 6;
+
+/// Rows of the editor's folder list: the chosen folders (or the one "All drives" row) and the excluded ones.
+pub fn lib_rows(e: &LibEdit) -> usize {
+    e.paths.len().max(1) + e.excluded.len()
+}
+
 pub struct LibEdit {
     /// None: a new library
     pub id: Option<String>,
@@ -18,6 +26,13 @@ pub struct LibEdit {
     pub exts: Field,
     /// the folders it looks in (none = every drive)
     pub paths: Vec<String>,
+    /// the picked icon (one of libs::ICONS)
+    pub icon: String,
+    /// folders left out (shown under the chosen ones; x brings one back)
+    pub excluded: Vec<String>,
+    /// the first folder row shown (the list scrolls past 6 rows), and where the list was drawn (for the wheel)
+    pub first: usize,
+    pub list_r: Rect,
     /// 0 name, 1 file types
     pub focus: u8,
     pub err: Option<String>,
@@ -54,12 +69,14 @@ impl App {
     pub fn lib_edit_open(&mut self, id: Option<String>) {
         let lib = id.as_deref().and_then(libs::get);
         let (name, exts, paths) = lib.as_ref().map(|l| (l.name.clone(), libs::exts_text(&l.exts), l.paths.clone())).unwrap_or_default();
+        let excluded = lib.as_ref().map(|l| l.excluded.clone()).unwrap_or_default();
+        let icon = lib.as_ref().map(|l| l.look().to_string()).filter(|i| libs::ICONS.contains(&i.as_str())).unwrap_or_else(|| "library".into());
         let mut nf = Field::new(&name);
         nf.select_all();
         self.close_popups();
         self.search_focus = false;
         self.path_edit = None;
-        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), paths, focus: 0, err: None, at: Instant::now() });
+        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), paths, icon, excluded, first: 0, list_r: Rect::new(0.0, 0.0, 0.0, 0.0), focus: 0, err: None, at: Instant::now() });
         self.invalidate();
     }
 
@@ -77,10 +94,14 @@ impl App {
                         l.name = name.clone();
                         l.exts = exts;
                         l.paths = paths;
+                        l.excluded = e.excluded.clone();
+                        // the kind's own icon is kept as "" (it follows the kind)
+                        l.icon = if e.icon == l.kind || (l.kind.is_empty() && e.icon == "library") { String::new() } else { e.icon.clone() };
                     }
                     None => {
                         let id = libs::new_id(&name, &all);
-                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths });
+                        let icon = if e.icon == "library" { String::new() } else { e.icon.clone() };
+                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths, icon, excluded: e.excluded.clone() });
                     }
                 }
                 match libs::save_all(&all) {
@@ -181,17 +202,42 @@ impl App {
                     e.focus = k - 10;
                 }
             }
-            20.. => {
-                if let Some(e) = self.lib_edit.as_mut()
-                    && ((k - 20) as usize) < e.paths.len()
-                {
-                    e.paths.remove((k - 20) as usize);
+            // x on a row: a chosen folder goes, an excluded one comes back (rows: chosen first, then excluded)
+            60.. => {
+                if let Some(e) = self.lib_edit.as_mut() {
+                    let i = (k - 60) as usize;
+                    if i < e.paths.len() {
+                        e.paths.remove(i);
+                    } else if i - e.paths.len() < e.excluded.len() {
+                        let j = i - e.paths.len();
+                        e.excluded.remove(j);
+                    }
+                    e.first = e.first.min(lib_rows(e).saturating_sub(LIB_ROWS));
                     e.err = None;
+                }
+            }
+            40.. => {
+                if let Some(e) = self.lib_edit.as_mut()
+                    && let Some(i) = libs::ICONS.get((k - 40) as usize)
+                {
+                    e.icon = i.to_string();
                 }
             }
             _ => {}
         }
         self.invalidate();
+    }
+
+    /// The wheel over the folder list moves it one row per notch. True when the editor took the wheel.
+    pub fn lib_wheel(&mut self, x: f32, y: f32, d: f32) -> bool {
+        let Some(e) = self.lib_edit.as_mut() else { return false };
+        if e.list_r.has(x, y) && lib_rows(e) > LIB_ROWS {
+            let steps = (-d / 120.0).round() as i64;
+            let max = (lib_rows(e) - LIB_ROWS) as i64;
+            e.first = (e.first as i64 + if steps == 0 { -d.signum() as i64 } else { steps }).clamp(0, max) as usize;
+            self.invalidate();
+        }
+        true
     }
 
     /// A folder chosen in the picker joins the open editor (once; one inside a chosen folder is already covered).
@@ -202,6 +248,11 @@ impl App {
             match libs::clean_paths(&v) {
                 Ok(c) => {
                     e.paths = c;
+                    // the new folder comes into view
+                    e.first = e.paths.len().saturating_sub(LIB_ROWS);
+                    // and is no longer excluded (nor anything inside it)
+                    let added = vec![p.to_string_lossy().into_owned()];
+                    e.excluded.retain(|x| !libs::under_any(x, &added) && !libs::under_any(&added[0], std::slice::from_ref(x)));
                     e.err = None;
                 }
                 Err(m) => e.err = Some(m),
@@ -249,15 +300,18 @@ impl App {
     pub fn paint_lib_edit(&mut self, t: &Theme) {
         let Some(e) = self.lib_edit.as_ref() else { return };
         let k = crate::paint::prog(e.at, 180.0, self.shooting);
-        let (editing, name, exts, focus, err, paths) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone(), e.paths.clone());
+        let (editing, name, exts, focus, err, paths, icon, first, excluded) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone(), e.paths.clone(), e.icon.clone(), e.first, e.excluded.clone());
+        // the rows of the folder list: the chosen folders (or "All drives"), then the excluded ones
+        let total = paths.len().max(1) + excluded.len();
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim.a(t.scrim.3 * k));
         self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
         let w = 480.0f32.min(self.w - 40.0);
         let err_h = if err.is_some() { 28.0 } else { 0.0 };
         // the folders: one 36 px row each (or one "All drives" row), then Add folder
-        let rows = paths.len().max(1) as f32;
+        let rows = total.min(LIB_ROWS) as f32;
         let folders_h = 18.0 + 24.0 + rows * 36.0 + 8.0 + 32.0;
-        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + 14.0 + folders_h + err_h + 20.0 + 68.0;
+        let icons_h = 14.0 + 24.0 + 36.0;
+        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + icons_h + 14.0 + folders_h + err_h + 20.0 + 68.0;
         let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0 + (1.0 - k) * 8.0, w, h);
         self.gfx.opacity_layer(r.inset(-60.0, -60.0), k.clamp(0.05, 1.0));
         self.card(r, R_MENU, t, true);
@@ -276,25 +330,69 @@ impl App {
             self.hit(fr, Hit::LibDlg(10 + i as u8));
             y += 34.0 + if i == 0 { 14.0 } else { 0.0 };
         }
+        // Icon: one row of choices, the picked one marked
+        y += 14.0;
+        self.gfx.text("Icon", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
+        y += 24.0;
+        let n = libs::ICONS.len() as f32;
+        let step = ((fw + 4.0) / n).min(40.0);
+        for (i, key) in libs::ICONS.iter().enumerate() {
+            let br = Rect::new(fx + step * i as f32, y, step - 4.0, 36.0);
+            let hit = Hit::LibDlg(40 + i as u8);
+            let on = *key == icon;
+            if on {
+                self.gfx.fill_round(br, R_CTRL, t.accent.a(0.16));
+                self.gfx.stroke_round(br, R_CTRL, t.accent, 1.5);
+            } else if self.hov(hit) {
+                self.gfx.fill_round(br, R_CTRL, t.text.a(0.06));
+            }
+            self.gfx.glyph(lib_glyph(key).0, br, 17.0, lib_color(key, t));
+            self.hit(br, hit);
+        }
+        y += 36.0;
         // Folders: where it looks (none = every drive); system places stay out by themselves
         y += 18.0;
         self.gfx.text("Folders", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
         y += 24.0;
         let lr = Rect::new(fx, y, fw, rows * 36.0);
+        if let Some(e) = self.lib_edit.as_mut() {
+            e.list_r = lr;
+        }
+        let more = total > LIB_ROWS;
+        let sb = if more { 10.0 } else { 0.0 };
         self.gfx.fill_round(lr, R_CTRL, t.field);
         self.gfx.stroke_round(lr, R_CTRL, t.field_border, 1.0);
-        if paths.is_empty() {
-            self.gfx.glyph(0xE7F8, Rect::new(fx + 12.0, y, 16.0, 36.0), 14.0, t.text3);
-            self.gfx.text("All drives", Rect::new(fx + 38.0, y, fw - 50.0, 36.0), Font::Ui, 13.0, 400, Align::Left, t.text3);
-        }
-        for (i, p) in paths.iter().enumerate() {
-            let ry = y + 36.0 * i as f32;
-            if i > 0 {
+        let ex_w = self.gfx.measure("Excluded", Font::Ui, 12.0, 400);
+        for row in first..(first + LIB_ROWS).min(total) {
+            let ry = y + 36.0 * (row - first) as f32;
+            if row > first {
                 self.gfx.fill(Rect::new(fx + 1.0, ry, fw - 2.0, 1.0), t.divider);
             }
-            self.gfx.glyph(0xE8B7, Rect::new(fx + 12.0, ry, 16.0, 36.0), 14.0, t.text2);
-            self.gfx.text(p, Rect::new(fx + 38.0, ry, fw - 38.0 - 40.0, 36.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-            self.icon_btn(Rect::new(fx + fw - 34.0, ry + 4.0, 28.0, 28.0), 0xE711, 11.0, t.text2, Hit::LibDlg(20 + i as u8), R_CTRL, t);
+            // row -> (text, glyph, excluded?, index in the combined list for the x button)
+            let all_drives = paths.is_empty() && row == 0;
+            let ex = row >= paths.len().max(1);
+            let k = if ex { paths.len() + row - paths.len().max(1) } else { row };
+            if all_drives {
+                self.gfx.glyph(0xE7F8, Rect::new(fx + 12.0, ry, 16.0, 36.0), 14.0, t.text3);
+                self.gfx.text("All drives", Rect::new(fx + 38.0, ry, fw - 50.0, 36.0), Font::Ui, 13.0, 400, Align::Left, t.text3);
+                continue;
+            }
+            let p = if ex { &excluded[row - paths.len().max(1)] } else { &paths[row] };
+            let tag = if ex { ex_w + 12.0 } else { 0.0 };
+            self.gfx.glyph(if ex { 0xEA39 } else { 0xE8B7 }, Rect::new(fx + 12.0, ry, 16.0, 36.0), 14.0, if ex { t.text3 } else { t.text2 });
+            self.gfx.text(p, Rect::new(fx + 38.0, ry, fw - 38.0 - 40.0 - sb - tag, 36.0), Font::Ui, 13.0, 400, Align::Left, if ex { t.text2 } else { t.text });
+            if ex {
+                self.gfx.text("Excluded", Rect::new(fx + fw - 40.0 - sb - tag, ry, tag - 6.0, 36.0), Font::Ui, 12.0, 400, Align::Right, t.text3);
+            }
+            self.icon_btn(Rect::new(fx + fw - 34.0 - sb, ry + 4.0, 28.0, 28.0), 0xE711, 11.0, t.text2, Hit::LibDlg(60 + k as u8), R_CTRL, t);
+        }
+        // a thin scroll bar when the list holds more than it shows
+        if more {
+            let track = Rect::new(lr.r() - 8.0, lr.y + 4.0, 3.0, lr.h - 8.0);
+            let k = LIB_ROWS as f32 / total as f32;
+            let th = (track.h * k).max(18.0);
+            let ty = track.y + (track.h - th) * first as f32 / (total - LIB_ROWS) as f32;
+            self.gfx.fill_round(Rect::new(track.x, ty, track.w, th), 1.5, t.text3);
         }
         y += rows * 36.0 + 8.0;
         let al = "Add folder";
@@ -326,6 +424,82 @@ impl App {
         }
     }
 
+    /// "Add to library" > library i: the selected folders join it (a library on every drive has them already).
+    pub fn lib_add_folders(&mut self, i: usize, folders: Vec<PathBuf>) {
+        let mut all = libs::all();
+        let Some(mut lib) = all.get(i).cloned() else { return };
+        for f in &folders {
+            match libs::with_folder(lib.clone(), &f.to_string_lossy()) {
+                Ok(l) => lib = l,
+                Err(e) => return self.toast_err(&e),
+            }
+        }
+        let name = lib.name.clone();
+        all[i] = lib;
+        match libs::save_all(&all) {
+            Ok(()) => {
+                self.libs_changed();
+                self.toast("Added to library: ", &name, false);
+            }
+            Err(e) => self.toast_err(&e),
+        }
+    }
+
+    /// "Exclude from library" (inside a library): the selected folders leave it.
+    pub fn lib_exclude(&mut self, folders: Vec<PathBuf>) {
+        let Some(id) = (match &self.pane().loc {
+            Loc::Lib(id, _) => Some(id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let mut all = libs::all();
+        let Some(i) = all.iter().position(|l| l.id == id) else { return };
+        let list: Vec<String> = folders.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        match libs::without_folders(all[i].clone(), &list) {
+            Ok(l) => {
+                let name = l.name.clone();
+                all[i] = l;
+                match libs::save_all(&all) {
+                    Ok(()) => {
+                        self.libs_changed();
+                        self.toast("Excluded from library: ", &name, false);
+                    }
+                    Err(e) => self.toast_err(&e),
+                }
+            }
+            Err(e) => self.toast_err(&e),
+        }
+    }
+
+    /// The "Add to library" submenu: every library (ticked and dimmed when it has the folders already), then
+    /// "New library" with these folders.
+    pub fn lib_add_items(&self, folders: &[PathBuf]) -> Vec<MItem> {
+        let mut v: Vec<MItem> = vec![];
+        for (i, l) in libs::all().iter().enumerate() {
+            let has = !folders.is_empty() && folders.iter().all(|f| l.keeps(&f.to_string_lossy()));
+            let mut m = MItem::new(&l.name, lib_glyph(l.look()).0, Act::None);
+            m.value = i as i64;
+            m.checked = has;
+            m.enabled = !has;
+            v.push(m);
+        }
+        let mut n = MItem::new("New library", 0xE710, Act::None);
+        n.value = 999;
+        n.sep = !v.is_empty();
+        v.push(n);
+        v
+    }
+
+    /// "New library" from the context menu: the editor opens with the folders filled in.
+    pub fn lib_new_with(&mut self, folders: Vec<PathBuf>) {
+        self.lib_edit_open(None);
+        if let Some(e) = self.lib_edit.as_mut() {
+            e.paths = libs::clean_paths(&folders.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default();
+        }
+        self.invalidate();
+    }
+
     // ------------------------------------------------------------------ Settings
     /// Settings > Libraries: one row per library (icon, name, its types; Edit and Remove), then New library and,
     /// when a built-in one was removed, Restore. Returns the y below the card.
@@ -340,8 +514,8 @@ impl App {
             if i > 0 {
                 self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
             }
-            let (g, _) = lib_glyph(&l.kind);
-            self.gfx.glyph(g, Rect::new(r.x + 16.0, ry, 20.0, 60.0), 18.0, lib_color(&l.kind, t));
+            let (g, _) = lib_glyph(l.look());
+            self.gfx.glyph(g, Rect::new(r.x + 16.0, ry, 20.0, 60.0), 18.0, lib_color(l.look(), t));
             let bx = r.r() - 16.0 - 32.0 * 2.0 - 4.0;
             let tw = bx - 12.0 - (r.x + 50.0);
             self.gfx.text(&l.name, Rect::new(r.x + 50.0, ry + 11.0, tw, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
@@ -409,7 +583,7 @@ impl App {
     // ------------------------------------------------------------------ This PC
     /// One library tile of the This PC page: its icon, name and file types.
     pub fn paint_lib_tile(&mut self, r: Rect, it: &Item, t: &Theme) {
-        let kind = lib_tile_id(&it.path).and_then(|id| libs::get(&id)).map(|l| l.kind).unwrap_or_default();
+        let kind = lib_tile_id(&it.path).and_then(|id| libs::get(&id)).map(|l| l.look().to_string()).unwrap_or_default();
         let (g, _) = lib_glyph(&kind);
         self.gfx.glyph(g, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), 26.0, lib_color(&kind, t));
         let (fs, fs2) = (self.look.text(), self.look.small_text());
@@ -461,10 +635,10 @@ impl App {
             "restore" => self.lib_restore(),
             _ => return err("lib [list | open ID | edit ID | new | add NAME|TYPES[|FOLDERS] | save NAME|TYPES[|FOLDERS] | remove ID | restore]"),
         }
-        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "folders": e.paths, "error": e.err}))}).to_string()
+        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "folders": e.paths, "excluded": e.excluded, "icon": e.icon, "error": e.err}))}).to_string()
     }
 }
 
 pub fn lib_json() -> serde_json::Value {
-    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths})).collect::<Vec<_>>())
+    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded})).collect::<Vec<_>>())
 }

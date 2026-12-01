@@ -97,6 +97,7 @@ impl App {
             Hit::TabClose(_) => "Close tab (Ctrl+W)".to_string(),
             Hit::ViewBtn => "View".to_string(),
             Hit::QuickBtn => "Quick settings".to_string(),
+            Hit::LibEditBtn => "Library settings".to_string(),
             Hit::SortBtn => "Sort".to_string(),
             Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)"][k.min(7) as usize].to_string(),
             Hit::Dp(_) => "Close (Alt+Shift+P)".to_string(),
@@ -666,6 +667,14 @@ impl App {
                         let _ = std::process::Command::new("powershell.exe").current_dir(&d).spawn();
                     }
                 }
+            }
+            Act::AddToLibMenu => {
+                let r = Rect::new(self.mx, self.my, 1.0, 1.0);
+                self.open_drop(DropKind::AddToLib, r, 240.0);
+            }
+            Act::LibExclude => {
+                let dirs: Vec<PathBuf> = sel.iter().filter(|i| i.is_dir).map(|i| i.path.clone()).collect();
+                self.lib_exclude(dirs);
             }
             Act::CopyToMenu | Act::MoveToMenu => {
                 let r = Rect::new(self.mx, self.my, 1.0, 1.0);
@@ -1456,6 +1465,10 @@ impl App {
 
     pub fn wheel(&mut self, x: f32, y: f32, d: f32) {
         self.tip = None;
+        // the library editor is modal: the wheel moves its folder list, nothing behind it
+        if self.menu.is_none() && self.lib_wheel(x, y, d) {
+            return;
+        }
         // the wheel over a tab strip that does not fit moves the tabs
         if self.tab_max > 0.0 && self.tab_strip.has(x, y) && self.menu.is_none() && self.drop.is_none() {
             self.scroll_tabs(-d / 120.0 * 72.0);
@@ -1761,6 +1774,11 @@ impl App {
             Hit::Sug(i) => self.sug_take(i, true),
             Hit::ViewBtn if !matches!(self.pane().loc, Loc::Settings | Loc::Cleanup) => self.act(Act::ViewMenu),
             Hit::QuickBtn => self.qs_toggle(),
+            Hit::LibEditBtn => {
+                if let Loc::Lib(id, _) = self.pane().loc.clone() {
+                    self.lib_edit_open(Some(id));
+                }
+            }
             Hit::Qs(k @ (crate::quick::Q_SIZE | crate::quick::Q_GAP)) => {
                 // the size and spacing sliders: the items follow the pointer until the button comes up
                 self.qs_drag = Some(k);
@@ -2468,7 +2486,7 @@ impl App {
 
     /// The open text box whose text lies under (x, y), where `h` is what the pointer hits there: the place it was
     /// drawn at in the last frame. A menu or dialog over the box hits something else, so the box is not found.
-    fn field_under(&self, x: f32, y: f32, h: Hit) -> Option<FieldGeo> {
+    pub(crate) fn field_under(&self, x: f32, y: f32, h: Hit) -> Option<FieldGeo> {
         // (the text area, and the few pixels between it and the border)
         let g = *self.field_geo.iter().rev().find(|g| g.r.inset(-6.0, 0.0).has(x, y))?;
         let ok = match (g.id, h) {
@@ -3336,6 +3354,15 @@ impl App {
         if one && sel[0].is_dir {
             items.push(pin_item(Some(&sel[0].path)));
         }
+        // folders: into a library, or (inside one) out of it
+        if sel.iter().all(|i| i.is_dir) {
+            let mut al = MItem::new("Add to library", 0xE8F1, Act::AddToLibMenu);
+            al.sub = true;
+            items.push(al);
+            if matches!(self.pane().loc, Loc::Lib(_, None)) {
+                items.push(MItem::new("Exclude from library", 0xEA39, Act::LibExclude));
+            }
+        }
         // the shell's other verbs and Send to, in their own submenu (the menu keeps one fixed height)
         let mut mo = MItem::new("More options", 0xE712, Act::MoreMenu).sep();
         mo.sub = true;
@@ -3361,6 +3388,7 @@ impl App {
             Act::SortMenu => (DropKind::Sort, self.drop_items(DropKind::Sort)),
             Act::NewMenu => (DropKind::New, self.drop_items(DropKind::New)),
             Act::CopyToMenu => (DropKind::CopyTo, self.drop_items(DropKind::CopyTo)),
+            Act::AddToLibMenu => (DropKind::AddToLib, self.drop_items(DropKind::AddToLib)),
             Act::MoveToMenu => (DropKind::MoveTo, self.drop_items(DropKind::MoveTo)),
             Act::OpenWith => (DropKind::OpenWith, open_with_items(m)),
             Act::MoreMenu => (DropKind::More, more_items(m)),
@@ -3541,6 +3569,10 @@ impl App {
                     m.checked = self.rename.as_ref().map(|r| r.digits == d as usize).unwrap_or(false);
                     v.push(m);
                 }
+            }
+            DropKind::AddToLib => {
+                let dirs: Vec<PathBuf> = self.sel_items().iter().filter(|i| i.is_dir).map(|i| i.path.clone()).collect();
+                v = self.lib_add_items(&dirs);
             }
             DropKind::CopyTo | DropKind::MoveTo => {
                 let tab = self.tab();
@@ -3743,6 +3775,14 @@ impl App {
                         }
                         Msg::Refresh
                     });
+                }
+            }
+            DropKind::AddToLib => {
+                let dirs: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_dir()).collect();
+                if it.value == 999 {
+                    self.lib_new_with(dirs);
+                } else {
+                    self.lib_add_folders(it.value as usize, dirs);
                 }
             }
             DropKind::CopyTo | DropKind::MoveTo => {

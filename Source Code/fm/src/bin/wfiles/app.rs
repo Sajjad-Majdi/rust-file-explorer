@@ -154,8 +154,10 @@ pub enum Hit {
     SideGroup(u8),
     /// Settings > Libraries: 0 edit / 1 remove library i, 2 new, 3 restore the built-in ones
     LibSet(u8, usize),
-    /// the library editor: 0 cancel, 1 save, 2 remove, 10 name box, 11 types box
+    /// the library editor: 0 cancel, 1 save, 2 remove, 3 add folder, 10 name box, 11 types box, 40+ icon, 60+ row x
     LibDlg(u8),
+    /// the toolbar button inside a library: its settings (the editor)
+    LibEditBtn,
     /// Settings: category i of the list on the left
     SetCat(u8),
     SideThisPc,
@@ -238,6 +240,10 @@ pub enum Act {
     SelectAll,
     Terminal,
     CopyToMenu,
+    /// "Add to library" submenu (folders)
+    AddToLibMenu,
+    /// "Exclude from library" (folders inside a library)
+    LibExclude,
     MoveToMenu,
     CopyOther,
     MoveOther,
@@ -340,6 +346,7 @@ pub enum DropKind {
     Digits,
     CopyTo,
     MoveTo,
+    AddToLib,
     More,
     /// the command bar's "..." menu
     CmdMore,
@@ -904,6 +911,20 @@ impl App {
         self.inline_rect.has(pt.x as f32 / s, pt.y as f32 / s)
     }
 
+    /// Is the pointer over a text box (any of them, also the masked key box and the colour code box)? Then it is the
+    /// I-beam, as over every Windows text box. Read from the last frame's hits, not the last mouse move.
+    pub fn over_text_box(&self) -> bool {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let s = self.scale();
+        let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+        let h = self.hit_at(x, y);
+        self.field_under(x, y, h).is_some() || matches!(h, Hit::Set(15) | Hit::Set(50)) || matches!(h, Hit::LibDlg(10 | 11) if self.lib_edit.is_some())
+    }
+
     pub fn dark(&self) -> bool {
         self.t.dark
     }
@@ -1331,7 +1352,7 @@ impl App {
                         items.retain(|i| i.attrs & 0x6 != 0x6);
                         // inside a library: only its kind of file
                         if let Some(l) = &lib {
-                            items.retain(|i| !i.is_dir && l.matches(&i.name));
+                            items.retain(|i| !i.is_dir && l.matches_file(&i.name, i.size));
                         }
                         items
                     });
@@ -2227,7 +2248,7 @@ impl App {
         // (one json! of everything goes past the macro's recursion limit)
         let more = json!({
             "libraries": crate::libs::lib_json(),
-            "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "folders": e.paths, "focus": e.focus, "error": e.err})),
+            "lib_editor": self.lib_edit.as_ref().map(|e| json!({"id": e.id, "name": e.name.text, "types": e.exts.text, "folders": e.paths, "excluded": e.excluded, "icon": e.icon, "first": e.first, "focus": e.focus, "error": e.err})),
             "confirm": self.confirm.as_ref().map(|c| c.0.clone()),
             "settings_category": SET_CATS[self.set_cat as usize % SET_CATS.len()].2,
             "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)],
@@ -2675,6 +2696,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         _ if app.col_drag.is_some() => IDC_SIZEWE,
                         Hit::SideEdge | Hit::ColEdge(..) => IDC_SIZEWE,
                         _ if app.text_drag.is_some() => IDC_IBEAM,
+                        _ if app.over_text_box() => IDC_IBEAM,
                         Hit::Omni => IDC_IBEAM,
                         _ if app.path_edit.is_some() && matches!(app.hover, Hit::OmniSearch) => IDC_IBEAM,
                         // the box a name is renamed in is a text field; the rest of its row keeps the arrow (Explorer)
@@ -2684,6 +2706,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         | Hit::Crumb(_) | Hit::Ask | Hit::AiOffer | Hit::Scope(_) | Hit::Filter(_) | Hit::Toast(_) | Hit::Dlg(_) | Hit::Set(_) | Hit::WhatIs(_)
                         | Hit::PlaceChk(_) | Hit::PlaceExp(_) | Hit::Xfer | Hit::XferHead(_) | Hit::Job(..) | Hit::Clash(..) | Hit::SameChoice(_)
                         | Hit::Pv(_) | Hit::Cleanup(_) => IDC_HAND,
+                        Hit::LibDlg(k) if k != 10 && k != 11 => IDC_HAND,
+                        Hit::LibEditBtn => IDC_HAND,
                         _ => IDC_ARROW,
                     };
                     SetCursor(LoadCursorW(None, cur).ok());

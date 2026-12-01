@@ -21,6 +21,10 @@ pub struct Library {
     pub exts: Vec<String>,
     /// the folders it looks in (with their sub-folders); empty = every drive
     pub paths: Vec<String>,
+    /// the icon the user picked (one of [`ICONS`]); "" = the one of its kind
+    pub icon: String,
+    /// folders left out (with their sub-folders), e.g. by "Exclude from library"
+    pub excluded: Vec<String>,
 }
 
 impl Library {
@@ -53,7 +57,16 @@ impl Library {
     }
     /// The Everything query for every file of this library outside system and junk places.
     pub fn query(&self) -> String {
-        query_in(&self.exts, &self.paths)
+        let mut q = query_in(&self.exts, &self.paths);
+        for x in &self.excluded {
+            let x = x.trim_end_matches('\\');
+            q += &format!(" !\"{x}\\\"");
+        }
+        q
+    }
+    /// Which icon it shows: the picked one, else its kind's.
+    pub fn look(&self) -> &str {
+        if self.icon.is_empty() { &self.kind } else { &self.icon }
     }
     /// Every file type (`*`)?
     pub fn any_type(&self) -> bool {
@@ -61,7 +74,12 @@ impl Library {
     }
     /// Is a folder of the Everything reply one this library shows (inside its folders, not a system or junk place)?
     pub fn keeps(&self, folder: &str) -> bool {
-        !skipped_in(folder, &self.paths)
+        !skipped_in(folder, &self.paths) && !under_any(folder, &self.excluded)
+    }
+    /// A file of a folder opened inside this library: its type, and a `.ts` must be a real video stream (over 1 MB),
+    /// not a TypeScript source file.
+    pub fn matches_file(&self, name: &str, size: Option<u64>) -> bool {
+        self.matches(name) && (self.any_type() || !name.to_ascii_lowercase().ends_with(".ts") || size.unwrap_or(0) >= TS_MIN)
     }
 }
 
@@ -71,7 +89,7 @@ pub const PICTURE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic",
 
 /// The three built-in libraries, in sidebar order.
 pub fn defaults() -> Vec<Library> {
-    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![] };
+    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![], icon: String::new(), excluded: vec![] };
     vec![mk("videos", "Videos", VIDEO_EXTS), mk("music", "Music", MUSIC_EXTS), mk("pictures", "Pictures", PICTURE_EXTS)]
 }
 
@@ -110,6 +128,15 @@ fn norm_dir(p: &str) -> String {
     s
 }
 
+/// Smallest `.ts` file taken as a video (TypeScript sources share the extension).
+pub const TS_MIN: u64 = 1 << 20;
+
+/// Is a folder one of `dirs` or inside one?
+pub fn under_any(folder: &str, dirs: &[String]) -> bool {
+    let s = norm_dir(folder);
+    dirs.iter().any(|d| s.starts_with(&norm_dir(d)))
+}
+
 /// Is a folder skipped when the library looks only in `roots` (empty = every drive)? Outside every root: yes. Inside
 /// one: the usual [`skipped`] places, except those the chosen root itself is in (the user picked that place on purpose).
 pub fn skipped_in(folder: &str, roots: &[String]) -> bool {
@@ -131,7 +158,15 @@ pub fn query_for(exts: &[String]) -> String {
 /// left out when a chosen folder is itself inside that place.
 pub fn query_in(exts: &[String], roots: &[String]) -> String {
     let list: Vec<&str> = exts.iter().map(|e| e.as_str()).filter(|e| !e.is_empty()).collect();
-    let mut q = if list.contains(&"*") || list.is_empty() { "file:".to_string() } else { format!("file: ext:{}", list.join(";")) };
+    let mut q = if list.contains(&"*") || list.is_empty() {
+        "file:".to_string()
+    } else if list.contains(&"ts") {
+        // .ts is also TypeScript: only files over 1 MB count
+        let rest: Vec<&str> = list.iter().copied().filter(|e| *e != "ts").collect();
+        if rest.is_empty() { "file: ext:ts size:>1mb".to_string() } else { format!("file: <ext:{}|<ext:ts size:>1mb>>", rest.join(";")) }
+    } else {
+        format!("file: ext:{}", list.join(";"))
+    };
     let rs: Vec<String> = roots.iter().map(|r| norm_dir(r)).collect();
     if !rs.is_empty() {
         let any: Vec<String> = roots
@@ -202,7 +237,49 @@ pub fn exts_short(exts: &[String], max: usize) -> String {
 }
 
 /// Most folders one library may look in.
-pub const MAX_PATHS: usize = 8;
+pub const MAX_PATHS: usize = 15;
+/// Most folders one library may leave out.
+pub const MAX_EXCLUDED: usize = 100;
+
+/// Add a folder to a library: it leaves the excluded list and joins the folders. A library that looks in every drive
+/// has it already (unless it is a system place).
+pub fn with_folder(mut lib: Library, folder: &str) -> Result<Library, String> {
+    let n = norm_dir(folder);
+    lib.excluded.retain(|x| !norm_dir(x).starts_with(&n) && !n.starts_with(&norm_dir(x)));
+    if lib.paths.is_empty() {
+        return if skipped(folder) { Err(format!("{} looks in every drive, but not in system folders", lib.name)) } else { Ok(lib) };
+    }
+    let mut v = lib.paths.clone();
+    v.push(folder.to_string());
+    lib.paths = clean_paths(&v)?;
+    Ok(lib)
+}
+
+/// Leave folders out of a library: a chosen folder itself is removed from its folders, any other one is excluded.
+/// The library's last chosen folder cannot go (it would then look in every drive).
+pub fn without_folders(mut lib: Library, folders: &[String]) -> Result<Library, String> {
+    for f in folders {
+        let n = norm_dir(f);
+        if let Some(i) = lib.paths.iter().position(|p| norm_dir(p) == n) {
+            if lib.paths.len() == 1 {
+                return Err(format!("{} is the only folder of {}: add another folder first, or remove the library", f, lib.name));
+            }
+            lib.paths.remove(i);
+            continue;
+        }
+        if !under_any(f, &lib.excluded) {
+            lib.excluded.retain(|x| !norm_dir(x).starts_with(&n));
+            lib.excluded.push(f.trim_end_matches('\\').to_string());
+        }
+    }
+    if lib.excluded.len() > MAX_EXCLUDED {
+        return Err(format!("Up to {MAX_EXCLUDED} excluded folders"));
+    }
+    Ok(lib)
+}
+
+/// The icons a library can have ("" or "library" = the plain library icon).
+pub const ICONS: &[&str] = &["library", "videos", "music", "pictures", "documents", "downloads", "books", "code", "archive", "work", "games", "star"];
 
 /// The chosen folders, cleaned: full paths only, each once, none inside another one.
 pub fn clean_paths(paths: &[String]) -> Result<Vec<String>, String> {
@@ -277,7 +354,7 @@ pub fn new_id(name: &str, all: &[Library]) -> String {
 }
 
 pub fn to_json(all: &[Library]) -> Value {
-    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths})).collect::<Vec<_>>()})
+    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded})).collect::<Vec<_>>()})
 }
 
 /// Libraries from saved JSON (bad entries dropped); None when it holds no list at all.
@@ -295,7 +372,9 @@ pub fn from_json(v: &Value) -> Option<Vec<Library>> {
         if exts.iter().any(|e| e == "*") && paths.is_empty() {
             continue;
         }
-        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths });
+        let icon = x["icon"].as_str().filter(|i| ICONS.contains(i)).unwrap_or("").to_string();
+        let excluded: Vec<String> = x["excluded"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()).unwrap_or_default();
+        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths, icon, excluded });
     }
     Some(out)
 }
@@ -433,7 +512,8 @@ pub fn folders(lib: &Library, timeout: Duration) -> Res<Folders> {
         add(&mut groups, &mut index, &last_s, e.size, e.modified);
     })
     .ok_or("bad reply from Everything")?;
-    let folders = finish_in(groups, &lib.paths);
+    let mut folders = finish_in(groups, &lib.paths);
+    folders.retain(|f| !under_any(&f.path, &lib.excluded));
     let kept: u64 = folders.iter().map(|f| f.files as u64).sum();
     let _ = files;
     Ok(Folders { folders, files: kept, cut: total > num, ms: t0.elapsed().as_secs_f64() * 1000.0 })
@@ -484,7 +564,7 @@ mod tests {
     fn saved_list_round_trips_and_bad_entries_drop() {
         let mut all = defaults();
         all.remove(0);
-        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()] });
+        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()], icon: "star".into(), excluded: vec![r"D:\Music\Old".into()] });
         let back = from_json(&to_json(&all)).unwrap();
         assert_eq!(back, all);
         // an empty saved list stays empty (not the defaults)
@@ -589,7 +669,7 @@ mod tests {
         assert_eq!(e, vec!["*"]);
         assert_eq!(p, vec![r"E:\Docs".to_string(), r"D:\X".into(), r"F:\".into()]);
         assert!(validate_in(&all, None, "Work", "pdf", &["Docs".into()]).is_err());
-        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()] };
+        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()], icon: String::new(), excluded: vec![] };
         assert!(l.matches("anything.xyz") && l.matches("README"));
         let q = l.query();
         assert!(q.starts_with(r#"file: <"E:\Docs\">"#), "{q}");
@@ -606,6 +686,24 @@ mod tests {
         assert!(a.keeps(r"C:\Users\S\Documents"));
         let q = a.query();
         assert!(!q.contains(r"!\appdata\") && q.contains(r"!c:\windows\"), "{q}");
+        // add and exclude folders
+        let b = without_folders(l.clone(), &[r"E:\Docs\Old".into(), r"E:\Docs\Old\x".into()]).unwrap();
+        assert_eq!(b.excluded, vec![r"E:\Docs\Old".to_string()]);
+        assert!(!b.keeps(r"E:\Docs\Old\2020") && b.keeps(r"E:\Docs\New"));
+        assert!(b.query().contains(r#"!"E:\Docs\Old\""#), "{}", b.query());
+        assert!(without_folders(l.clone(), &[r"E:\Docs".into()]).unwrap_err().contains("only folder"));
+        let c = with_folder(b.clone(), r"E:\Docs\Old").unwrap();
+        assert!(c.excluded.is_empty());
+        let c = with_folder(c, r"D:\More").unwrap();
+        assert_eq!(c.paths.len(), 2);
+        let d = without_folders(c, &[r"d:\more\".into()]).unwrap();
+        assert_eq!(d.paths, vec![r"E:\Docs".to_string()]);
+        let v = defaults()[0].clone();
+        assert!(with_folder(v.clone(), r"D:\Films").unwrap().paths.is_empty());
+        assert!(with_folder(v.clone(), r"C:\Users\S\AppData\x").is_err());
+        // .ts: only big files are videos
+        assert!(v.matches_file("clip.TS", Some(5 << 20)) && !v.matches_file("index.ts", Some(900)) && v.matches_file("a.mp4", Some(1)));
+        assert!(v.query().contains("|<ext:ts size:>1mb>>"), "{}", v.query());
         // a saved "*" library without folders is dropped
         assert!(from_json(&json!({"libraries": [{"id": "x", "name": "X", "exts": ["*"]}]})).unwrap().is_empty());
     }

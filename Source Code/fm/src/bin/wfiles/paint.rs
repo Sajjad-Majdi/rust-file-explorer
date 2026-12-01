@@ -632,7 +632,7 @@ impl App {
                 Loc::RecycleBin => self.gfx.glyph(0xE74D, ir, 15.0, t.text2),
                 Loc::ThisPc => self.gfx.glyph(0xE7F8, ir, 15.0, t.text2),
                 Loc::Lib(ref id, None) => {
-                    let k = fmcore::libraries::get(id).map(|l| l.kind).unwrap_or_default();
+                    let k = fmcore::libraries::get(id).map(|l| l.look().to_string()).unwrap_or_default();
                     self.gfx.glyph(lib_glyph(&k).0, ir, 15.0, crate::libs::lib_color(&k, t));
                 }
                 Loc::Folder(ref p) if p.parent().is_none() && self.is_disc(p) => ficons::disc(&self.gfx, t, ir),
@@ -739,7 +739,9 @@ impl App {
         let cleanup = if this_pc { self.toolbar_action_width("Clean up") } else { 0.0 };
         let new = if this_pc || self.w >= 560.0 { self.toolbar_action_width("New") } else { 0.0 };
         let view = if self.toolbar_compact() { 34.0 } else { 53.0 };
-        (cleanup, new, 0.0, view)
+        // inside a library: its settings, next to Quick settings
+        let lib = if matches!(self.pane().loc, Loc::Lib(..)) { 34.0 } else { 0.0 };
+        (cleanup, new, lib, view)
     }
 
     pub fn omni_rect(&mut self) -> Rect {
@@ -958,7 +960,11 @@ impl App {
         }
         // Quick settings (sliders): layout, sort, Details pane, hidden items, extensions, All settings. It works on
         // every page (the parts that do not apply there are greyed inside the panel).
-        let _ = (sw, cleanup);
+        let _ = cleanup;
+        if sw > 0.0 {
+            self.icon_btn(Rect::new(nx, y, sw, 32.0), 0xE70F, 15.0, t.text, Hit::LibEditBtn, R_CTRL, t);
+            nx += sw + 4.0;
+        }
         if vw > 0.0 && !self.cmd_bar() {
             let vr = Rect::new(nx, y, vw, 32.0);
             let open = self.qs.is_some();
@@ -1069,7 +1075,7 @@ impl App {
                 Loc::RecycleBin => self.gfx.glyph(0xE74D, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, t.text2),
                 Loc::ThisPc => self.gfx.glyph(0xE7F8, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, t.text2),
                 Loc::Lib(ref id, _) => {
-                    let k = fmcore::libraries::get(id).map(|l| l.kind).unwrap_or_default();
+                    let k = fmcore::libraries::get(id).map(|l| l.look().to_string()).unwrap_or_default();
                     self.gfx.glyph(lib_glyph(&k).0, Rect::new(ir.x, o.y, 16.0, o.h), 15.0, crate::libs::lib_color(&k, t));
                 }
                 _ => ficons::draw(&self.gfx, t, Kind::Folder, ir),

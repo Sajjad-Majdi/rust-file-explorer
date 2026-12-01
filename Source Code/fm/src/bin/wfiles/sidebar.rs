@@ -632,7 +632,7 @@ impl App {
                 let Some(l) = fmcore::libraries::all().get(i).cloned() else { return false };
                 let sel = matches!(&self.pane().loc, Loc::Lib(id, _) if *id == l.id);
                 self.nav_bg(r, sel, h, t);
-                let (g, _) = lib_glyph(&l.kind);
+                let (g, _) = lib_glyph(l.look());
                 self.gfx.glyph(g, Rect::new(r.x + 10.0, r.y, 16.0, r.h), 16.0, lib_color(&l.kind, t));
                 self.gfx.text(&l.name, Rect::new(r.x + 38.0, r.y, r.w - 46.0, r.h), Font::Ui, fs, 400, Align::Left, t.text);
                 sel
@@ -671,7 +671,7 @@ impl App {
                 let Some(l) = fmcore::libraries::all().get(i).cloned() else { return };
                 let sel = matches!(&self.pane().loc, Loc::Lib(id, _) if *id == l.id);
                 self.nav_bg(r, sel, h, t);
-                self.gfx.glyph(lib_glyph(&l.kind).0, r, 16.0, lib_color(&l.kind, t));
+                self.gfx.glyph(lib_glyph(l.look()).0, r, 16.0, lib_color(l.look(), t));
             }
             _ => {}
         }
