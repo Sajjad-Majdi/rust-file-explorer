@@ -1382,7 +1382,7 @@ impl App {
                     })
                     .collect::<Vec<Item>>();
                 let mut items = items;
-                items.extend(fmcore::libraries::all().iter().map(crate::libs::lib_tile));
+                items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
                 if self.look.show_pinned {
                     let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
                     for (name, dir) in pins {

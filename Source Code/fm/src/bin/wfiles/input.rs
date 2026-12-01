@@ -116,6 +116,7 @@ impl App {
             Hit::SideLib(i) if self.rail() => fmcore::libraries::all().get(i)?.name.clone(),
             Hit::LibSet(0, _) => "Edit".to_string(),
             Hit::LibSet(1, _) => "Remove".to_string(),
+            Hit::LibSet(4, _) => "Show in the sidebar and on This PC".to_string(),
             Hit::Side(usize::MAX) => if self.rail() && !self.side_open { "Expand sidebar".to_string() } else { "Collapse sidebar".to_string() },
             Hit::Side(i) if self.rail() => {
                 let n = self.side.len();

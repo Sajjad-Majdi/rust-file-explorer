@@ -25,6 +25,8 @@ pub struct Library {
     pub icon: String,
     /// folders left out (with their sub-folders), e.g. by "Exclude from library"
     pub excluded: Vec<String>,
+    /// turned off: not in the sidebar or on This PC (only the built-in ones; the user's own are removed instead)
+    pub hidden: bool,
 }
 
 impl Library {
@@ -64,6 +66,10 @@ impl Library {
         }
         q
     }
+    /// Videos, Music or Pictures: these can be turned off, never removed.
+    pub fn built_in(&self) -> bool {
+        matches!(self.kind.as_str(), "videos" | "music" | "pictures")
+    }
     /// Which icon it shows: the picked one, else its kind's.
     pub fn look(&self) -> &str {
         if self.icon.is_empty() { &self.kind } else { &self.icon }
@@ -89,7 +95,7 @@ pub const PICTURE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic",
 
 /// The three built-in libraries, in sidebar order.
 pub fn defaults() -> Vec<Library> {
-    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![], icon: String::new(), excluded: vec![] };
+    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![], icon: String::new(), excluded: vec![], hidden: false };
     vec![mk("videos", "Videos", VIDEO_EXTS), mk("music", "Music", MUSIC_EXTS), mk("pictures", "Pictures", PICTURE_EXTS)]
 }
 
@@ -354,7 +360,7 @@ pub fn new_id(name: &str, all: &[Library]) -> String {
 }
 
 pub fn to_json(all: &[Library]) -> Value {
-    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded})).collect::<Vec<_>>()})
+    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden})).collect::<Vec<_>>()})
 }
 
 /// Libraries from saved JSON (bad entries dropped); None when it holds no list at all.
@@ -374,7 +380,8 @@ pub fn from_json(v: &Value) -> Option<Vec<Library>> {
         }
         let icon = x["icon"].as_str().filter(|i| ICONS.contains(i)).unwrap_or("").to_string();
         let excluded: Vec<String> = x["excluded"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()).unwrap_or_default();
-        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths, icon, excluded });
+        let hidden = x["hidden"].as_bool().unwrap_or(false);
+        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths, icon, excluded, hidden });
     }
     Some(out)
 }
@@ -385,12 +392,22 @@ fn file() -> std::path::PathBuf {
 
 static ALL: Mutex<Option<Vec<Library>>> = Mutex::new(None);
 
+/// The saved list with every built-in library present: one removed by an older version comes back turned off.
+pub fn with_defaults(mut list: Vec<Library>) -> Vec<Library> {
+    for (k, d) in defaults().into_iter().enumerate() {
+        if !list.iter().any(|l| l.id == d.id) {
+            list.insert(k.min(list.len()), Library { hidden: true, ..d });
+        }
+    }
+    list
+}
+
 /// Every library (read once from `libraries.json`; the defaults while that file does not exist).
 pub fn all() -> Vec<Library> {
     let mut g = ALL.lock().unwrap();
     if g.is_none() {
         let saved = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| from_json(&v));
-        *g = Some(saved.unwrap_or_else(defaults));
+        *g = Some(saved.map(with_defaults).unwrap_or_else(defaults));
     }
     g.clone().unwrap_or_default()
 }
@@ -564,7 +581,7 @@ mod tests {
     fn saved_list_round_trips_and_bad_entries_drop() {
         let mut all = defaults();
         all.remove(0);
-        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()], icon: "star".into(), excluded: vec![r"D:\Music\Old".into()] });
+        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()], icon: "star".into(), excluded: vec![r"D:\Music\Old".into()], hidden: false });
         let back = from_json(&to_json(&all)).unwrap();
         assert_eq!(back, all);
         // an empty saved list stays empty (not the defaults)
@@ -575,6 +592,13 @@ mod tests {
         assert_eq!(got[0].exts, vec!["a"]);
         assert!(from_json(&json!({})).is_none());
         assert_eq!(missing_defaults(&all).iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec!["videos"]);
+        // a built-in one removed by an older version comes back, turned off, in its place
+        let back = with_defaults(all.clone());
+        assert_eq!(back.iter().map(|l| (l.id.as_str(), l.hidden)).collect::<Vec<_>>(), vec![("videos", true), ("music", false), ("pictures", false), ("mp3", false)]);
+        assert!(back[0].built_in() && !back[3].built_in());
+        let mut h = defaults();
+        h[1].hidden = true;
+        assert!(from_json(&to_json(&h)).unwrap()[1].hidden);
     }
 
     #[test]
@@ -669,7 +693,7 @@ mod tests {
         assert_eq!(e, vec!["*"]);
         assert_eq!(p, vec![r"E:\Docs".to_string(), r"D:\X".into(), r"F:\".into()]);
         assert!(validate_in(&all, None, "Work", "pdf", &["Docs".into()]).is_err());
-        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()], icon: String::new(), excluded: vec![] };
+        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()], icon: String::new(), excluded: vec![], hidden: false };
         assert!(l.matches("anything.xyz") && l.matches("README"));
         let q = l.query();
         assert!(q.starts_with(r#"file: <"E:\Docs\">"#), "{q}");

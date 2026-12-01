@@ -199,7 +199,7 @@ impl App {
             let Some(g) = Grp::from_name(name) else { continue };
             let rows: Vec<Row> = match g {
                 Grp::Drives if self.look.show_drives => self.drives.iter().enumerate().map(|(i, d)| Row { key: so::drive_key(&d.root), hit: Hit::Side(sn + i), h: rh(46.0) }).collect(),
-                Grp::Libs if self.look.show_libs => fmcore::libraries::all().iter().enumerate().map(|(i, l)| Row { key: l.id.clone(), hit: Hit::SideLib(i), h: rh(32.0) }).collect(),
+                Grp::Libs if self.look.show_libs => fmcore::libraries::all().iter().enumerate().filter(|(_, l)| !l.hidden).map(|(i, l)| Row { key: l.id.clone(), hit: Hit::SideLib(i), h: rh(32.0) }).collect(),
                 Grp::Pinned if self.look.show_pinned => self
                     .side
                     .iter()

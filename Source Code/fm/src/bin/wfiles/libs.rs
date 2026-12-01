@@ -14,6 +14,11 @@ use std::time::Instant;
 /// Folder rows the editor shows at once (the list scrolls past them).
 pub const LIB_ROWS: usize = 6;
 
+/// Is the library in the editor the user's own (it may be removed)? A new one counts as own.
+fn e_id_own(e: Option<&LibEdit>) -> bool {
+    e.and_then(|e| e.id.as_deref()).and_then(libs::get).is_none_or(|l| !l.built_in())
+}
+
 /// Rows of the editor's folder list: the chosen folders (or the one "All drives" row) and the excluded ones.
 pub fn lib_rows(e: &LibEdit) -> usize {
     e.paths.len().max(1) + e.excluded.len()
@@ -101,7 +106,7 @@ impl App {
                     None => {
                         let id = libs::new_id(&name, &all);
                         let icon = if e.icon == "library" { String::new() } else { e.icon.clone() };
-                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths, icon, excluded: e.excluded.clone() });
+                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths, icon, excluded: e.excluded.clone(), hidden: false });
                     }
                 }
                 match libs::save_all(&all) {
@@ -120,8 +125,26 @@ impl App {
         self.invalidate();
     }
 
-    /// Ask before a library goes (its files stay where they are).
+    /// Turn a library off or on (off: not in the sidebar or on This PC; its tabs stay open).
+    pub fn lib_set_hidden(&mut self, id: &str, hidden: bool) {
+        let mut all = libs::all();
+        let Some(l) = all.iter_mut().find(|l| l.id == id) else { return };
+        l.hidden = hidden;
+        let name = l.name.clone();
+        match libs::save_all(&all) {
+            Ok(()) => {
+                self.libs_changed();
+                self.toast(if hidden { "Library turned off: " } else { "Library turned on: " }, &name, false);
+            }
+            Err(e) => self.toast_err(&e),
+        }
+    }
+
+    /// Ask before a library goes (its files stay where they are). The built-in ones are only turned off.
     pub fn lib_remove_ask(&mut self, id: String) {
+        if libs::get(&id).is_some_and(|l| l.built_in()) {
+            return self.lib_set_hidden(&id, true);
+        }
         let name = lib_name(&id);
         self.lib_remove = Some(id);
         self.confirm = Some((format!("Remove the library {name}? Its files stay where they are."), Act::LibRemove));
@@ -414,7 +437,8 @@ impl App {
         let ok = !name.text.trim().is_empty() && !exts.text.trim().is_empty();
         self.button(Rect::new(fr.r() - 24.0 - bw, fr.y + 18.0, bw, 32.0), "Save", 0, if ok { Btn::Accent } else { Btn::Disabled }, Hit::LibDlg(1), t);
         self.button(Rect::new(fr.r() - 24.0 - 2.0 * bw - 8.0, fr.y + 18.0, bw, 32.0), "Cancel", 0, Btn::Std, Hit::LibDlg(0), t);
-        if editing {
+        let own = e_id_own(self.lib_edit.as_ref());
+        if editing && own {
             let rw = self.gfx.measure("Remove", Font::Ui, 13.0, 400) + 14.0 + 8.0 + 28.0;
             self.button(Rect::new(fr.x + 24.0, fr.y + 18.0, rw, 32.0), "Remove", 0xE74D, Btn::Std, Hit::LibDlg(2), t);
         }
@@ -526,8 +550,17 @@ impl App {
                 n => sub = format!("{sub}  \u{00B7}  {n} folders"),
             }
             self.gfx.text(&sub, Rect::new(r.x + 50.0, ry + 31.0, tw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
-            self.icon_btn(Rect::new(bx, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
-            self.icon_btn(Rect::new(bx + 36.0, ry + 14.0, 32.0, 32.0), 0xE74D, 14.0, t.text2, Hit::LibSet(1, i), R_CTRL, t);
+            // built-in: Edit + an on/off switch; the user's own: Edit + Remove
+            if l.built_in() {
+                self.icon_btn(Rect::new(bx - 12.0, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
+                let sr = Rect::new(bx + 28.0, ry + 14.0, 40.0, 32.0);
+                self.toggle(sr, !l.hidden, Hit::LibSet(4, i), t);
+                self.hit(sr, Hit::LibSet(4, i));
+            } else {
+                // same columns as the built-in rows: pencil, then the bin centred under the switch
+                self.icon_btn(Rect::new(bx - 12.0, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
+                self.icon_btn(Rect::new(bx + 32.0, ry + 14.0, 32.0, 32.0), 0xE74D, 14.0, t.text2, Hit::LibSet(1, i), R_CTRL, t);
+            }
         }
         let by = r.y + rows_h;
         if !all.is_empty() {
@@ -558,6 +591,11 @@ impl App {
                 }
             }
             2 => self.lib_edit_open(None),
+            4 => {
+                if let Some(l) = all.get(i) {
+                    self.lib_set_hidden(&l.id, !l.hidden);
+                }
+            }
             _ => self.lib_restore(),
         }
     }
@@ -575,7 +613,8 @@ impl App {
         self.menu_gen += 1;
         let mut o = MItem::new("Open", 0xE8E5, Act::SideOpen);
         o.bold = true;
-        let items = vec![o, MItem::new("Open in new tab", 0xE8A7, Act::SideNewTab), MItem::new("Edit library", 0xE70F, Act::LibEdit).sep(), MItem::new("Remove library", 0xE74D, Act::LibRemove)];
+        let last = if libs::get(id).is_some_and(|l| l.built_in()) { MItem::new("Turn off library", 0xE7E8, Act::LibRemove) } else { MItem::new("Remove library", 0xE74D, Act::LibRemove) };
+        let items = vec![o, MItem::new("Open in new tab", 0xE8A7, Act::SideNewTab), MItem::new("Edit library", 0xE70F, Act::LibEdit).sep(), last];
         self.menu_side = Some(Loc::Lib(id.to_string(), None));
         self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
     }
@@ -626,10 +665,15 @@ impl App {
                 self.lib_save();
             }
             "remove" => match id_of(rest) {
+                Some(id) if libs::get(&id).is_some_and(|l| l.built_in()) => return err("a built-in library can be turned off (lib hide ID), not removed"),
                 Some(id) => {
                     self.lib_remove = Some(id);
                     self.lib_remove_now();
                 }
+                None => return err("no such library"),
+            },
+            "hide" | "show" => match id_of(rest) {
+                Some(id) => self.lib_set_hidden(&id, cmd == "hide"),
                 None => return err("no such library"),
             },
             "restore" => self.lib_restore(),
@@ -640,5 +684,5 @@ impl App {
 }
 
 pub fn lib_json() -> serde_json::Value {
-    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded})).collect::<Vec<_>>())
+    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden})).collect::<Vec<_>>())
 }
