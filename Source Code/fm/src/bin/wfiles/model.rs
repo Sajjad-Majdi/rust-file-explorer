@@ -71,8 +71,9 @@ pub fn lib_glyph(kind: &str) -> (u32, u32) {
         "videos" => (0xE714, 0x9B4FD6),
         "music" => (0xEC4F, 0xE3562F),
         "pictures" => (0xE91B, 0x2B8FD9),
-        "documents" => (0xE8A5, 0x3A7BD5),
-        "downloads" => (0xE896, 0x2E9E5B),
+        "notes" => (0xE70B, 0x3A7BD5),
+        "saved" => (0xEBD3, 0x2E9E5B),
+        "devices" => (0xE772, 0x2E7DD1),
         "books" => (0xE736, 0xD98A2B),
         "code" => (0xE943, 0x6A6FD8),
         "archive" => (0xE7B8, 0xB0793A),
@@ -91,6 +92,8 @@ pub fn lib_glyph(kind: &str) -> (u32, u32) {
         "flag" => (0xE7C1, 0xD94A4A),
         "design" => (0xE790, 0xC54FB5),
         "mic" => (0xE720, 0x5C8A3A),
+        "idea" => (0xEA80, 0xD9A400),
+        "health" => (0xE95E, 0xD94A6A),
         _ => (0xE8F1, 0x2E9E8E),
     }
 }

@@ -285,8 +285,9 @@ pub fn without_folders(mut lib: Library, folders: &[String]) -> Result<Library, 
 }
 
 /// The icons a library can have ("" or "library" = the plain library icon).
-pub const ICONS: &[&str] = &["library", "videos", "music", "pictures", "documents", "downloads", "books", "code", "archive", "work", "games", "star",
-    "heart", "camera", "cloud", "home", "people", "mail", "globe", "school", "shop", "flag", "design", "mic"];
+pub const ICONS: &[&str] = &["library", "videos", "music", "pictures", "notes", "saved", "devices", "books", "code", "archive", "work", "games", "star",
+    "heart", "camera", "cloud", "home", "people", "mail", "globe", "school", "shop", "flag", "design", "mic", "idea", "health"];
+// (notes / saved / devices are near Documents / Downloads / Desktop in meaning, but not the sidebar's own icons)
 
 /// The chosen folders, cleaned: full paths only, each once, none inside another one.
 pub fn clean_paths(paths: &[String]) -> Result<Vec<String>, String> {

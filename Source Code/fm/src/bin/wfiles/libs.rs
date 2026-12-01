@@ -357,11 +357,14 @@ impl App {
         y += 14.0;
         self.gfx.text("Icon", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
         y += 24.0;
-        // two rows of 12
+        // two rows of 12; an icon another library shows already is left out (the plain library icon stays)
         let per = libs::ICONS.len().div_ceil(2);
         let step = ((fw + 4.0) / per as f32).min(40.0);
-        for (i, key) in libs::ICONS.iter().enumerate() {
-            let br = Rect::new(fx + step * (i % per) as f32, y + 40.0 * (i / per) as f32, step - 4.0, 36.0);
+        let me = self.lib_edit.as_ref().and_then(|e| e.id.clone());
+        let taken: Vec<String> = libs::all().iter().filter(|l| Some(&l.id) != me.as_ref()).map(|l| l.look().to_string()).collect();
+        let free: Vec<(usize, &&str)> = libs::ICONS.iter().enumerate().filter(|(_, k)| **k == "library" || **k == icon || !taken.iter().any(|x| x == **k)).collect();
+        for (n, (i, key)) in free.into_iter().enumerate() {
+            let br = Rect::new(fx + step * (n % per) as f32, y + 40.0 * (n / per) as f32, step - 4.0, 36.0);
             let hit = Hit::LibDlg(40 + i as u8);
             let on = *key == icon;
             if on {
