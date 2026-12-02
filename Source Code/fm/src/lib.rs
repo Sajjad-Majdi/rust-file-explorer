@@ -46,6 +46,7 @@ pub mod mistral;
 pub mod defaultfm;
 pub mod dialog;
 pub mod dnd;
+pub mod evindex;
 pub mod evipc;
 pub mod explorer;
 pub mod info;

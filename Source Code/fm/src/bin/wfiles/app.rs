@@ -1650,6 +1650,9 @@ impl App {
         let mut q = s.query_with(&here, &sp);
         // a whole-PC search follows Settings > Search (a ticked-out folder's own row is dropped after the query)
         let whole = s.pc || here.is_empty();
+        // the folders ticked in Settings under an unticked parent: the query cannot return their own rows, they are
+        // put into the answer below (only when a folder passes the type / size / date filters)
+        let own_rows = if whole && s.folder_rows_ok(&sp) && plain_words(&words.replace(' ', "")) { sp.own_rows(&words) } else { vec![] };
         // hidden items stay out of search unless "Show hidden files" is on (also everything inside hidden folders,
         // filtered below: Everything cannot ask about parents)
         if !show_hidden {
@@ -1692,7 +1695,7 @@ impl App {
                     let n = r.items.len();
                     // folders read once per run of the app (each keystroke searches again)
                     let mut cache = HIDDEN_DIRS.lock().unwrap();
-                    let items: Vec<Item> = r
+                    let mut items: Vec<Item> = r
                         .items
                         .into_iter()
                         .filter(|i| !whole || sp.keeps(Path::new(&i.full())))
@@ -1700,7 +1703,27 @@ impl App {
                         .map(|i| item(i.name.clone(), PathBuf::from(i.full()), i.path.clone(), i.is_dir, i.size, i.modified, i.attrs))
                         .collect();
                     let gone = (n - items.len()) as u32;
-                    Ok((r.total.saturating_sub(gone), items))
+                    // a ticked folder's own row (see `own_rows`): only when it exists, is a folder, is not hidden
+                    // and is not in the answer already
+                    let mut added = 0u32;
+                    for p in &own_rows {
+                        use std::os::windows::fs::MetadataExt;
+                        let (Some(name), Some(parent)) = (p.file_name().map(|n| n.to_string_lossy().to_string()), p.parent()) else { continue };
+                        if items.iter().any(|i| fmcore::util::path_eq(&i.path, p)) {
+                            continue;
+                        }
+                        let Ok(md) = std::fs::metadata(p) else { continue };
+                        if !md.is_dir() {
+                            continue;
+                        }
+                        let attrs = md.file_attributes();
+                        if !show_hidden && (attrs & 0x2 != 0 || name.starts_with('.') || p.to_string_lossy().contains("\\.") || in_hidden_folder(parent, &mut cache)) {
+                            continue;
+                        }
+                        items.push(item(name, p.clone(), parent.to_string_lossy().to_string(), true, None, md.last_write_time(), attrs));
+                        added += 1;
+                    }
+                    Ok((r.total.saturating_sub(gone) + added, items))
                 }
                 // Everything not running, or a place it does not index: the folder walk from fmcore (slower, this
                 // place only: every real folder; stopped by a newer search)
@@ -3130,6 +3153,17 @@ pub fn run(o: Opts) -> i32 {
         // registered right after the first frame (the shell registration costs a few ms)
         app.spawn(|| Msg::Recent(fmcore::pins::recent(4).unwrap_or_default()));
         app.refresh_bin();
+        // Everything's index after a crash: a drive's USN journal id changed since the last start -> one rebuild (a
+        // few ioctls on a worker, a moment after the first frame; the first run only saves the ids)
+        {
+            let (bg, hw) = (app.bg.clone(), app.hwnd.0 as isize);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if let Some(text) = fmcore::evindex::startup() {
+                    post_bg(&bg, hw, Msg::Toast { text, undo: false });
+                }
+            });
+        }
         app.upd_schedule();
         // Follow desktop: the cached wallpaper grid at once (one small file), else read it off the UI thread
         if app.look.desktop {

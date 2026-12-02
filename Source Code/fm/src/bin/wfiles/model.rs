@@ -411,6 +411,30 @@ impl SearchPrefs {
         self.places.is_empty() || self.searched(p)
     }
 
+    /// The ticked places whose own row Everything's query cannot return: a folder ticked ON under an unticked parent
+    /// (`!<"E:\" !<"E:\CodeBase\">>` only lets back what is INSIDE E:\CodeBase, never the folder itself). Those whose
+    /// name holds every word of the search (case-insensitive substrings, as Everything matches names). The caller
+    /// adds them to the answer without another Everything call (a path term for it costs ~45 ms per rule).
+    pub fn own_rows(&self, words: &str) -> Vec<PathBuf> {
+        let ws: Vec<String> = words.split_whitespace().map(|w| w.to_lowercase()).collect();
+        if ws.is_empty() {
+            return vec![];
+        }
+        self.places
+            .iter()
+            .filter(|(_, on)| *on)
+            .filter_map(|(p, _)| {
+                // a drive has no parent (and no row of its own)
+                let parent = p.parent().filter(|pp| !pp.as_os_str().is_empty())?;
+                if self.searched(parent) {
+                    return None;
+                }
+                let name = p.file_name()?.to_string_lossy().to_lowercase();
+                ws.iter().all(|w| name.contains(w.as_str())).then(|| p.clone())
+            })
+            .collect()
+    }
+
     /// Some folder below this one is ticked the other way (the tree shows a part tick).
     pub fn mixed(&self, p: &std::path::Path) -> bool {
         let on = self.searched(p);
@@ -507,6 +531,12 @@ impl Search {
         let (new, old) = (self.pending_words.to_lowercase(), self.done_words.to_lowercase());
         let shorter = new.len() < old.len() && old.starts_with(&new);
         self.busy && self.was_empty && self.note.is_empty() && self.ai.is_none() && !shorter
+    }
+
+    /// May a ticked place's own folder row be added to a whole-PC answer? Folders kind on, type Any or Folders, and no
+    /// size or date filter (a folder passes neither the way Everything checks them here).
+    pub fn folder_rows_ok(&self, sp: &SearchPrefs) -> bool {
+        sp.kind_on(0) && self.ftype <= 1 && self.fsize == 0 && self.fdate == 0
     }
 
     /// Rank `all` into the rows shown (after a toggle or an opened "N more" row).
@@ -1086,6 +1116,36 @@ mod search_tests {
         // ticking C: again clears everything below
         sp.toggle(&c);
         assert!(sp.places.is_empty());
+        // E: unticked, E:\CodeBase ticked: the query never returns the folder's own row, own_rows brings it back
+        let pl = |v: &[(&str, bool)]| SearchPrefs { places: v.iter().map(|(p, on)| (PathBuf::from(p), *on)).collect(), ..Default::default() };
+        let sp = pl(&[(r"E:\", false), (r"E:\CodeBase", true), (r"C:\", false), (r"C:\Users\Sajjad\Documents", true)]);
+        assert_eq!(sp.own_rows("codebase"), vec![PathBuf::from(r"E:\CodeBase")]);
+        assert_eq!(sp.own_rows("CODE base"), vec![PathBuf::from(r"E:\CodeBase")]);
+        assert_eq!(sp.own_rows("doc"), vec![PathBuf::from(r"C:\Users\Sajjad\Documents")]);
+        assert!(sp.own_rows("xyz").is_empty() && sp.own_rows("  ").is_empty());
+        // a ticked folder under a ticked parent, or a drive, has nothing to add
+        assert!(pl(&[(r"E:\", true)]).own_rows("e").is_empty() && SearchPrefs::default().own_rows("e").is_empty());
+        // nested: E:\ off, E:\A on, E:\A\B off, E:\A\B\C on: A and C come back, B (off) does not
+        let n = pl(&[(r"E:\", false), (r"E:\A", true), (r"E:\A\B", false), (r"E:\A\B\C", true)]);
+        assert_eq!(n.own_rows("a"), vec![PathBuf::from(r"E:\A")]);
+        assert_eq!(n.own_rows("c"), vec![PathBuf::from(r"E:\A\B\C")]);
+        assert!(n.own_rows("b").is_empty());
+        // the folder row is allowed only when a folder passes every filter
+        let mut s = Search::new("codebase", true);
+        let base = SearchPrefs::default();
+        assert!(s.folder_rows_ok(&base));
+        s.ftype = 1;
+        assert!(s.folder_rows_ok(&base));
+        s.ftype = 2;
+        assert!(!s.folder_rows_ok(&base));
+        s.ftype = 0;
+        s.fsize = 1;
+        assert!(!s.folder_rows_ok(&base));
+        s.fsize = 0;
+        s.fdate = 1;
+        assert!(!s.folder_rows_ok(&base));
+        s.fdate = 0;
+        assert!(!s.folder_rows_ok(&SearchPrefs { kinds_off: 1, ..Default::default() }));
         // only folders and images
         let sp = SearchPrefs { kinds_off: 0xFF & !(1 | 4), ..Default::default() };
         assert_eq!(pc.query_with(&[], &sp), "gears <folder:|ext:png;jpg;jpeg;gif;webp;bmp;heic;svg;ico>");
@@ -1121,6 +1181,24 @@ mod search_live {
         assert_eq!(tree, all - c + mine);
         println!("all {all} d {d} d|c {d2} skip {skip} kinds {kinds} none {none}");
         assert!(all > 0 && d > 0 && d < all && d2 >= d && skip < all && kinds > 0 && none == 0);
+    }
+}
+
+#[cfg(test)]
+mod own_row_live {
+    /// cargo test own_row_live -- --ignored --nocapture: Everything's answer to the rules `E:\ off, E:\CodeBase on`
+    /// holds what is inside E:\CodeBase but not the folder itself (so `own_rows` has to add it).
+    #[test]
+    #[ignore]
+    fn own_row_is_missing_from_the_query() {
+        use fmcore::evipc::*;
+        let sp = super::SearchPrefs { places: vec![(r"E:\".into(), false), (r"E:\CodeBase".into(), true)], ..Default::default() };
+        let q = format!("codebase {}", sp.place_terms());
+        let r = query(&q, 500, REQ_NAME | REQ_PATH, SORT_NAME, false, std::time::Duration::from_secs(5)).expect("Everything must be running");
+        let has = r.items.iter().any(|i| i.full().eq_ignore_ascii_case(r"E:\CodeBase"));
+        println!("query {q}: {} results, folder itself returned: {has}; own_rows: {:?}", r.total, sp.own_rows("codebase"));
+        assert!(!has && r.total > 0);
+        assert_eq!(sp.own_rows("codebase"), vec![std::path::PathBuf::from(r"E:\CodeBase")]);
     }
 }
 
