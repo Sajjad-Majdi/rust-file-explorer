@@ -756,7 +756,14 @@ impl App {
                 };
                 let width = self.gfx.measure(verdict, Font::Ui, 12.0, 600) + 2.0;
                 self.cleanup_label(verdict, Rect::new(x, r.y + 46.0 + detail_line, width, 17.0), 12.0, 600, color.a(k));
-                self.cleanup_label(&advice.reason, Rect::new(x + width + 6.0, r.y + 46.0 + detail_line, (rw - width - 6.0).max(0.0), 17.0), 12.0, 400, t.text2.a(k));
+                let mut x2 = x + width + 6.0;
+                if !advice.what.is_empty() {
+                    let what = format!("{} ·", advice.what);
+                    let ww = (self.gfx.measure(&what, Font::Ui, 12.0, 500) + 2.0).min((rw - width - 6.0).max(0.0) * 0.6);
+                    self.cleanup_label(&what, Rect::new(x2, r.y + 46.0 + detail_line, ww, 17.0), 12.0, 500, t.text.a(k));
+                    x2 += ww + 5.0;
+                }
+                self.cleanup_label(&advice.reason, Rect::new(x2, r.y + 46.0 + detail_line, (x + rw - x2).max(0.0), 17.0), 12.0, 400, t.text2.a(k));
             } else if self.cleanup.phase == Phase::Review {
                 self.cleanup_shimmer(Rect::new(x, r.y + 50.0 + detail_line, rw * 0.8, 9.0), t);
             }

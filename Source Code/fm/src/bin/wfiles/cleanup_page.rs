@@ -273,6 +273,30 @@ impl Page {
         self.progress.to(self.tiles.iter().filter(|g| g.at.is_some()).count() as f32 / 6.0);
     }
 
+    /// After a scan: the AI notes saved from earlier reviews show at once, with no AI call and no tick changes.
+    fn show_saved_notes(&mut self) {
+        let mut any = false;
+        let now = Instant::now();
+        for tile in &mut self.tiles {
+            let mut hit = false;
+            for row in &mut tile.rows {
+                if let Some(advice) = cleanup::cached(&row.item) {
+                    row.advice = Some(advice);
+                    row.advice_at = Some(now);
+                    hit = true;
+                }
+            }
+            if hit {
+                tile.recalc();
+                any = true;
+            }
+        }
+        if any {
+            self.show_notes = true;
+            self.sort_panel();
+        }
+    }
+
     fn has_notes(&self) -> bool {
         self.tiles.iter().any(|tile| tile.verdicts != [0; 3])
     }
@@ -718,8 +742,8 @@ impl App {
         let mut cached = vec![];
         for (g, tile) in self.cleanup.tiles.iter().enumerate() {
             for (i, row) in tile.rows.iter().enumerate() {
-                if let Some(advice) = self.cleanup.cache.get(&cache_key(&row.item)) {
-                    cached.push((g, i, advice.clone()));
+                if let Some(advice) = self.cleanup.cache.get(&cache_key(&row.item)).cloned().or_else(|| cleanup::cached(&row.item)) {
+                    cached.push((g, i, advice));
                 } else {
                     positions.push((g, i));
                     items.push(row.item.clone());
@@ -846,6 +870,8 @@ impl App {
                     self.cleanup.focus = self.cleanup.visible().first().copied().unwrap_or(0);
                     if std::mem::take(&mut self.cleanup.review_after_scan) {
                         self.start_cleanup_review();
+                    } else if self.ai_on {
+                        self.cleanup.show_saved_notes();
                     }
                 }
                 Err(e) => {
@@ -1387,7 +1413,7 @@ mod tests {
         let (started, attempts) = mpsc::channel();
         let (posted, updates) = mpsc::channel();
         let timeout = Duration::from_secs(3);
-        let advice = Classification { verdict: Verdict::Safe, reason: "Test reason".into() };
+        let advice = Classification { verdict: Verdict::Safe, reason: "Test reason".into(), what: String::new() };
         std::thread::scope(|scope| {
             scope.spawn(|| review_batches(4, &cancel, Duration::from_millis(40), |batch| {
                 let (answer, reply) = mpsc::channel::<Result<(), String>>();
@@ -1461,7 +1487,7 @@ mod tests {
         let mut page = Page::default();
         page.receive_group(candidate(GroupId::LargeFiles, &[(8, r"C:\large.zip"), (9, r"D:\backup.zip"), (6, r"D:\old video.mp4")]));
         assert_eq!(page.by_drive(), BTreeMap::from([('C', Total::default()), ('D', Total::default())]));
-        let advice = |verdict| Classification { verdict, reason: "Test reason".into() };
+        let advice = |verdict| Classification { verdict, reason: "Test reason".into(), what: String::new() };
         page.rate(vec![(5, 0, advice(Verdict::Safe)), (5, 1, advice(Verdict::Keep)), (5, 2, advice(Verdict::CheckFirst))]);
         assert_eq!(page.totals(true), Total { bytes: 8, count: 1 });
         assert_eq!(page.cache.len(), 3);
