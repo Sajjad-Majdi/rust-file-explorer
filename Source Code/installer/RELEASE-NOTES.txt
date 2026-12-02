@@ -1,4 +1,4 @@
-Rust File Explorer 0.2.12 and Rust Task Manager 0.2.11: a fast file manager and a fast Task Manager for Windows 10/11.
+Rust File Explorer 0.2.12: a fast file manager for Windows 10/11.
 
 New in 0.2.12
 - Rust File Explorer: Libraries. Videos, Music and Pictures gather one kind of file from the whole PC; make,
@@ -91,9 +91,7 @@ New in 0.2.4
 - Rust File Explorer: AI features try again, and then another Gemini model, when a model is busy.
 
 Downloads
-- RustTaskManager-<version>-setup.exe    install for the current user (no admin), Start menu shortcut, uninstaller
-- RustTaskManager-<version>-portable.exe  run without installing
-- RustFileExplorer-<version>-setup.exe   install for the current user, Start menu shortcut, uninstaller
+- RustFileExplorer-<version>-setup.exe   install for the current user (no admin), Start menu shortcut, uninstaller
 - RustFileExplorer-<version>-portable.exe run without installing
 
 These files are not code-signed yet, so Windows SmartScreen may warn on first start ("More info" > "Run anyway").

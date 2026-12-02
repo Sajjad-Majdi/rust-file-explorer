@@ -1,4 +1,4 @@
-; Installer for Rust Task Manager / Rust File Explorer (one per app): per-user, no admin, Start menu shortcut, uninstaller.
+; Installer for Rust File Explorer: per-user, no admin, Start menu shortcut, uninstaller.
 ; OLDEXE / OLDNAME: the 0.1.0 names (Win Tools ...). An upgrade removes that copy; files still in use go at the next restart.
 ; "Set as default" is NOT done here: it stays a button inside the app that the user clicks.
 ; Built by tools\release.ps1, which passes: APPID, APPNAME, EXE, CLI, ICON, VERSION, STAGE, OUTFILE.

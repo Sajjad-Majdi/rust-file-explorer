@@ -17,7 +17,7 @@ jobs:
       - name: Use crates.io directly (the local mirror config is for the developer's network)
         shell: pwsh
         run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue "Source Code/app/.cargo/config.toml", "Source Code/fm/.cargo/config.toml"
+          Remove-Item -Force -ErrorAction SilentlyContinue "Source Code/fm/.cargo/config.toml"
 
       - name: Rust toolchain (GNU, same as local builds; windres adds the icon and version info)
         shell: pwsh
@@ -44,7 +44,7 @@ jobs:
           $h = (Get-FileHash $f -Algorithm SHA256).Hash
           if ($h -ne "C42EFAD041D4C0BB4D4AC97AE7CBE89F153EC1FE078772392E749C7F5D5282D3") { throw "Everything setup hash mismatch: $h" }
 
-      - name: Build both apps and installers
+      - name: Build Rust File Explorer and its installer
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
@@ -60,12 +60,12 @@ jobs:
           $files = Get-ChildItem "Executables" -Filter *.exe | ForEach-Object { $_.FullName }
           gh release view "${{ github.ref_name }}" 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "${{ github.ref_name }}" $files --title "Rust Task Manager and Rust File Explorer ${{ github.ref_name }}" --notes-file "Source Code/installer/RELEASE-NOTES.txt"
+            gh release create "${{ github.ref_name }}" $files --title "Rust File Explorer ${{ github.ref_name }}" --notes-file "Source Code/installer/RELEASE-NOTES.txt"
           } else {
             gh release upload "${{ github.ref_name }}" $files --clobber
           }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rust-tools
+          name: rust-file-explorer
           path: Executables/*.exe
