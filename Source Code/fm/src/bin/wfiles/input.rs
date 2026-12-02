@@ -98,6 +98,8 @@ impl App {
             Hit::ViewBtn => "View".to_string(),
             Hit::QuickBtn => "Quick settings".to_string(),
             Hit::LibEditBtn => "Library settings".to_string(),
+            Hit::SideBinEmpty => "Empty Recycle Bin".to_string(),
+            Hit::Shelf(p, k) => self.tab().panes.get(p)?.shelves.get(k)?.path.clone(),
             Hit::SortBtn => "Sort".to_string(),
             Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)"][k.min(7) as usize].to_string(),
             Hit::Dp(_) => "Close (Alt+Shift+P)".to_string(),
@@ -975,6 +977,7 @@ impl App {
         }
         self.refresh_all();
         self.drives_changed();
+        self.refresh_bin();
     }
 
     fn purge_selected(&mut self) {
@@ -1825,6 +1828,9 @@ impl App {
             Hit::SideGroup(_) => {
                 self.side_press(h, x, y);
             }
+            // its own place first: the button sits inside the Recycle Bin row (the row itself would open the bin)
+            Hit::SideBinEmpty => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
+            Hit::Shelf(p, k) => self.shelf_fold(p, k),
             Hit::LibSet(k, i) => self.lib_settings_click(k, i),
             Hit::LibDlg(k) => self.lib_dlg_click(k),
             Hit::SetCat(k) => self.set_category(k),
@@ -3457,6 +3463,17 @@ impl App {
                     m.keys = if m.checked { String::new() } else { m.keys };
                     v.push(m);
                 }
+                // a library: its folders, or only its files (in one run or on shelves)
+                if let Some(l) = self.lib_here() {
+                    let now = if !l.files { 0 } else if l.shelves { 2 } else { 1 };
+                    for (i, (label, g)) in [("Folders", 0xE8B7u32), ("Files", 0xE8A5), ("Files on shelves", 0xE8F1)].into_iter().enumerate() {
+                        let mut m = MItem::new(label, g, Act::None);
+                        m.value = 100 + i as i64;
+                        m.checked = now == i;
+                        m.sep = i == 0;
+                        v.push(m);
+                    }
+                }
                 let mut s = MItem::new("Split view", 0xE89A, Act::Split).keys("F3").sep();
                 s.checked = self.tab().split();
                 if s.checked {
@@ -3682,7 +3699,11 @@ impl App {
             DropKind::CleanupHidden => self.cleanup_apply_drop(it),
             DropKind::New | DropKind::CmdMore => self.act(it.act),
             DropKind::View => {
-                if it.act == Act::None {
+                if it.act == Act::None && it.value >= 100 {
+                    if let Some(l) = self.lib_here() {
+                        self.lib_set_view(&l.id, (it.value - 100) as u8);
+                    }
+                } else if it.act == Act::None {
                     self.set_view([View::Details, View::Grid][it.value as usize]);
                 } else {
                     self.act(it.act);

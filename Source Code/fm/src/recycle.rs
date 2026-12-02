@@ -125,6 +125,15 @@ pub fn empty_all() -> Res<()> {
     }
 }
 
+/// How many items this user's Recycle Bin holds on every drive (None when Windows cannot say).
+pub fn count() -> Option<u64> {
+    use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+    let _c = com();
+    let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.ok()?;
+    Some(info.i64NumItems.max(0) as u64)
+}
+
 /// Every restorable item of this user on the drive of `p` (newest first).
 pub fn list_bin(p: &Path) -> Vec<Recycled> {
     let Some(dir) = bin_dir(p) else { return vec![] };

@@ -27,6 +27,10 @@ pub struct Library {
     pub excluded: Vec<String>,
     /// turned off: not in the sidebar or on This PC (only the built-in ones; the user's own are removed instead)
     pub hidden: bool,
+    /// File view: the files themselves (no folder list); saved as "view": "files" | "folders" (old files: folders)
+    pub files: bool,
+    /// File view laid out on shelves (one titled section per folder) instead of one plain run; "layout": "shelves" | "plain"
+    pub shelves: bool,
 }
 
 impl Library {
@@ -95,7 +99,7 @@ pub const PICTURE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic",
 
 /// The three built-in libraries, in sidebar order.
 pub fn defaults() -> Vec<Library> {
-    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![], icon: String::new(), excluded: vec![], hidden: false };
+    let mk = |id: &str, name: &str, exts: &[&str]| Library { id: id.into(), name: name.into(), kind: id.into(), exts: exts.iter().map(|e| e.to_string()).collect(), paths: vec![], icon: String::new(), excluded: vec![], hidden: false, files: false, shelves: false };
     vec![mk("videos", "Videos", VIDEO_EXTS), mk("music", "Music", MUSIC_EXTS), mk("pictures", "Pictures", PICTURE_EXTS)]
 }
 
@@ -362,7 +366,8 @@ pub fn new_id(name: &str, all: &[Library]) -> String {
 }
 
 pub fn to_json(all: &[Library]) -> Value {
-    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden})).collect::<Vec<_>>()})
+    json!({"libraries": all.iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden,
+        "view": if l.files { "files" } else { "folders" }, "layout": if l.shelves { "shelves" } else { "plain" }})).collect::<Vec<_>>()})
 }
 
 /// Libraries from saved JSON (bad entries dropped); None when it holds no list at all.
@@ -383,7 +388,10 @@ pub fn from_json(v: &Value) -> Option<Vec<Library>> {
         let icon = x["icon"].as_str().filter(|i| ICONS.contains(i)).unwrap_or("").to_string();
         let excluded: Vec<String> = x["excluded"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()).unwrap_or_default();
         let hidden = x["hidden"].as_bool().unwrap_or(false);
-        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths, icon, excluded, hidden });
+        // older files have no view: they keep the folder list
+        let files = x["view"].as_str() == Some("files");
+        let shelves = x["layout"].as_str() == Some("shelves");
+        out.push(Library { id: id.into(), name: name.into(), kind, exts, paths, icon, excluded, hidden, files, shelves });
     }
     Some(out)
 }
@@ -538,6 +546,116 @@ pub fn folders(lib: &Library, timeout: Duration) -> Res<Folders> {
     Ok(Folders { folders, files: kept, cut: total > num, ms: t0.elapsed().as_secs_f64() * 1000.0 })
 }
 
+/// One file of a library's File view: its folder, name, size, time (FILETIME) and attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibFile {
+    pub folder: String,
+    pub name: String,
+    pub size: Option<u64>,
+    pub modified: u64,
+    pub attrs: u32,
+}
+
+/// Most files the File view lists at once.
+pub const MAX_LIST: u32 = 200_000;
+
+/// Every file of a library (its File view), from one Everything query; system, junk and excluded places left out.
+/// The flag says the reply stopped at [`MAX_LIST`].
+pub fn files(lib: &Library, timeout: Duration) -> Res<(Vec<LibFile>, bool)> {
+    use crate::evipc::*;
+    let r = query(&lib.query(), MAX_LIST, REQ_NAME | REQ_PATH | REQ_SIZE | REQ_MODIFIED | REQ_ATTRS, SORT_PATH_ASC, false, timeout)?;
+    let cut = r.total as usize > r.items.len();
+    let mut out = vec![];
+    let (mut last, mut keep) = (String::new(), false);
+    for it in r.items {
+        if it.is_dir {
+            continue;
+        }
+        if it.path != last {
+            keep = lib.keeps(&it.path);
+            last = it.path.clone();
+        }
+        if keep && lib.matches_file(&it.name, it.size) {
+            out.push(LibFile { folder: it.path, name: it.name, size: it.size, modified: it.modified, attrs: it.attrs });
+        }
+    }
+    Ok((out, cut))
+}
+
+/// The shelf a file sits on in the File view: the first folder under the library's chosen folder that holds it
+/// (`eBook\Programming\Python\x.pdf` -> `eBook\Programming`; a file right in the chosen folder: that folder). A
+/// library with no chosen folders: the file's own folder.
+pub fn shelf_of(roots: &[String], folder: &str) -> String {
+    let mut f = folder.trim().replace('/', "\\");
+    if !f.ends_with('\\') {
+        f.push('\\');
+    }
+    // ASCII lower case keeps every byte where it was, so a matched root's length cuts the original text
+    let lf = f.to_ascii_lowercase();
+    let root = roots
+        .iter()
+        .map(|r| {
+            let mut r = r.trim().replace('/', "\\").to_ascii_lowercase();
+            if !r.ends_with('\\') {
+                r.push('\\');
+            }
+            r
+        })
+        .filter(|r| lf.starts_with(r.as_str()))
+        .max_by_key(|r| r.len());
+    let cut = match root {
+        Some(r) => match f[r.len()..].split('\\').next().filter(|c| !c.is_empty()) {
+            Some(c) => r.len() + c.len(),
+            None => r.len(),
+        },
+        None => f.len(),
+    };
+    let s = &f[..cut];
+    // "D:\" stays as it is, "D:\Books\" -> "D:\Books"
+    if s.len() > 3 { s.trim_end_matches('\\').to_string() } else { s.to_string() }
+}
+
+/// A shelf's title: the last part of its folder ("D:" for a drive root).
+pub fn shelf_name(shelf: &str) -> String {
+    let t = shelf.trim_end_matches('\\');
+    t.rsplit('\\').next().filter(|x| !x.is_empty()).unwrap_or(t).to_string()
+}
+
+/// One shelf of the File view: its folder, title, and its files' run in the shelved list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfRange {
+    pub path: String,
+    pub name: String,
+    pub start: usize,
+    pub count: usize,
+}
+
+/// Put files on shelves: shelves A-Z by title (then by folder), files A-Z by name inside each (natural order, as
+/// Explorer sorts). Returns the files in that order and each shelf's run.
+pub fn shelve<T>(items: Vec<T>, roots: &[String], folder: impl Fn(&T) -> String, name: impl Fn(&T) -> String) -> (Vec<T>, Vec<ShelfRange>) {
+    use crate::list::natural_cmp;
+    let mut keyed: Vec<(String, String, String, String, T)> = items
+        .into_iter()
+        .map(|it| {
+            let s = shelf_of(roots, &folder(&it));
+            (shelf_name(&s), s.to_lowercase(), s, name(&it), it)
+        })
+        .collect();
+    keyed.sort_by(|a, b| natural_cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| natural_cmp(&a.3, &b.3)));
+    let mut out = Vec::with_capacity(keyed.len());
+    let mut shelves: Vec<ShelfRange> = vec![];
+    let mut last_key = String::new();
+    for (title, key, path, _, it) in keyed {
+        if shelves.is_empty() || key != last_key {
+            shelves.push(ShelfRange { path, name: title, start: out.len(), count: 0 });
+            last_key = key;
+        }
+        shelves.last_mut().unwrap().count += 1;
+        out.push(it);
+    }
+    (out, shelves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,7 +701,7 @@ mod tests {
     fn saved_list_round_trips_and_bad_entries_drop() {
         let mut all = defaults();
         all.remove(0);
-        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()], icon: "star".into(), excluded: vec![r"D:\Music\Old".into()], hidden: false });
+        all.push(Library { id: "mp3".into(), name: "MP3".into(), kind: String::new(), exts: vec!["mp3".into()], paths: vec![r"D:\Music".into()], icon: "star".into(), excluded: vec![r"D:\Music\Old".into()], hidden: false, files: true, shelves: true });
         let back = from_json(&to_json(&all)).unwrap();
         assert_eq!(back, all);
         // an empty saved list stays empty (not the defaults)
@@ -695,7 +813,7 @@ mod tests {
         assert_eq!(e, vec!["*"]);
         assert_eq!(p, vec![r"E:\Docs".to_string(), r"D:\X".into(), r"F:\".into()]);
         assert!(validate_in(&all, None, "Work", "pdf", &["Docs".into()]).is_err());
-        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()], icon: String::new(), excluded: vec![], hidden: false };
+        let l = Library { id: "w".into(), name: "Work".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"E:\Docs".into()], icon: String::new(), excluded: vec![], hidden: false, files: false, shelves: false };
         assert!(l.matches("anything.xyz") && l.matches("README"));
         let q = l.query();
         assert!(q.starts_with(r#"file: <"E:\Docs\">"#), "{q}");
@@ -732,6 +850,75 @@ mod tests {
         assert!(v.query().contains("|<ext:ts size:>1mb>>"), "{}", v.query());
         // a saved "*" library without folders is dropped
         assert!(from_json(&json!({"libraries": [{"id": "x", "name": "X", "exts": ["*"]}]})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn view_is_saved_and_old_files_load_as_folders() {
+        // a file from before the File view: no "view" / "layout" keys
+        let old = json!({"libraries": [{"id": "books", "name": "Books", "exts": ["pdf"], "paths": [r"D:\eBook"]}]});
+        let l = &from_json(&old).unwrap()[0];
+        assert!(!l.files && !l.shelves);
+        assert!(defaults().iter().all(|d| !d.files));
+        let mut all = defaults();
+        all[0].files = true;
+        all[1].files = true;
+        all[1].shelves = true;
+        let v = to_json(&all);
+        assert_eq!(v["libraries"][0]["view"], "files");
+        assert_eq!(v["libraries"][0]["layout"], "plain");
+        assert_eq!(v["libraries"][2]["view"], "folders");
+        assert_eq!(from_json(&v).unwrap(), all);
+        // a stray value reads as the default
+        let odd = json!({"libraries": [{"id": "x", "name": "X", "exts": ["a"], "view": "tiles", "layout": 3}]});
+        let x = &from_json(&odd).unwrap()[0];
+        assert!(!x.files && !x.shelves);
+    }
+
+    #[test]
+    fn shelf_is_the_first_folder_under_the_chosen_one() {
+        let roots = vec![r"D:\eBook".to_string(), r"E:\Docs\".to_string()];
+        assert_eq!(shelf_of(&roots, r"D:\eBook\Programming\Python"), r"D:\eBook\Programming");
+        assert_eq!(shelf_of(&roots, r"d:\EBOOK\Programming"), r"d:\EBOOK\Programming");
+        // a file right in the chosen folder: that folder is its shelf
+        assert_eq!(shelf_of(&roots, r"D:\eBook"), r"D:\eBook");
+        assert_eq!(shelf_of(&roots, r"D:\eBook\"), r"D:\eBook");
+        assert_eq!(shelf_of(&roots, r"E:\Docs\کتاب ها\فصل ۱"), r"E:\Docs\کتاب ها");
+        // the deepest chosen folder wins
+        let nested = vec![r"D:\eBook".to_string(), r"D:\eBook\Novels".to_string()];
+        assert_eq!(shelf_of(&nested, r"D:\eBook\Novels\Tolstoy\War"), r"D:\eBook\Novels\Tolstoy");
+        // a drive as the chosen folder
+        assert_eq!(shelf_of(&[r"F:\".to_string()], r"F:\Comics\2024"), r"F:\Comics");
+        assert_eq!(shelf_of(&[r"F:".to_string()], r"F:\"), r"F:\");
+        // no chosen folders: the file's own folder
+        assert_eq!(shelf_of(&[], r"C:\Users\S\Music\Album\CD1"), r"C:\Users\S\Music\Album\CD1");
+        assert_eq!(shelf_name(r"D:\eBook\Programming"), "Programming");
+        assert_eq!(shelf_name(r"F:\"), "F:");
+    }
+
+    #[test]
+    fn shelves_and_their_files_go_a_to_z() {
+        let roots = vec![r"D:\eBook".to_string()];
+        let files = [
+            (r"D:\eBook\Programming\Python", "b.pdf"),
+            (r"D:\eBook\history", "Rome.pdf"),
+            (r"D:\eBook", "loose.pdf"),
+            (r"D:\eBook\Programming", "a10.pdf"),
+            (r"D:\eBook\Programming", "a9.pdf"),
+            (r"D:\eBook\Art", "x.pdf"),
+            (r"D:\eBook\history\old", "Athens.pdf"),
+        ];
+        let items: Vec<(String, String)> = files.iter().map(|(f, n)| (f.to_string(), n.to_string())).collect();
+        let (out, shelves) = shelve(items, &roots, |x| x.0.clone(), |x| x.1.clone());
+        let names: Vec<&str> = shelves.iter().map(|s| s.name.as_str()).collect();
+        // A-Z by title, case aside ("history" between "eBook" and "Programming")
+        assert_eq!(names, vec!["Art", "eBook", "history", "Programming"]);
+        assert_eq!(shelves.iter().map(|s| (s.start, s.count)).collect::<Vec<_>>(), vec![(0, 1), (1, 1), (2, 2), (4, 3)]);
+        assert_eq!(shelves[3].path, r"D:\eBook\Programming");
+        // inside a shelf: by name, numbers in natural order, sub-folders mixed in
+        let order: Vec<&str> = out.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(order, vec!["x.pdf", "loose.pdf", "Athens.pdf", "Rome.pdf", "a9.pdf", "a10.pdf", "b.pdf"]);
+        let (none, s) = shelve(Vec::<(String, String)>::new(), &roots, |x| x.0.clone(), |x| x.1.clone());
+        assert!(none.is_empty() && s.is_empty());
     }
 
     /// Live: the real index on this PC (`cargo test libraries_live -- --ignored --nocapture`).

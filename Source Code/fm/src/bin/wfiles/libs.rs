@@ -40,6 +40,8 @@ pub struct LibEdit {
     pub list_r: Rect,
     /// 0 name, 1 file types
     pub focus: u8,
+    /// its view: 0 Folders, 1 Files (one run), 2 Files on shelves
+    pub view: u8,
     pub err: Option<String>,
     pub at: Instant,
 }
@@ -76,12 +78,13 @@ impl App {
         let (name, exts, paths) = lib.as_ref().map(|l| (l.name.clone(), libs::exts_text(&l.exts), l.paths.clone())).unwrap_or_default();
         let excluded = lib.as_ref().map(|l| l.excluded.clone()).unwrap_or_default();
         let icon = lib.as_ref().map(|l| l.look().to_string()).filter(|i| libs::ICONS.contains(&i.as_str())).unwrap_or_else(|| "library".into());
+        let view = lib.as_ref().map(|l| if !l.files { 0 } else if l.shelves { 2 } else { 1 }).unwrap_or(0);
         let mut nf = Field::new(&name);
         nf.select_all();
         self.close_popups();
         self.search_focus = false;
         self.path_edit = None;
-        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), paths, icon, excluded, first: 0, list_r: Rect::new(0.0, 0.0, 0.0, 0.0), focus: 0, err: None, at: Instant::now() });
+        self.lib_edit = Some(LibEdit { id: lib.map(|l| l.id), name: nf, exts: Field::new(&exts), paths, icon, excluded, first: 0, list_r: Rect::new(0.0, 0.0, 0.0, 0.0), focus: 0, view, err: None, at: Instant::now() });
         self.invalidate();
     }
 
@@ -100,13 +103,17 @@ impl App {
                         l.exts = exts;
                         l.paths = paths;
                         l.excluded = e.excluded.clone();
+                        l.files = e.view > 0;
+                        if e.view > 0 {
+                            l.shelves = e.view == 2;
+                        }
                         // the kind's own icon is kept as "" (it follows the kind)
                         l.icon = if e.icon == l.kind || (l.kind.is_empty() && e.icon == "library") { String::new() } else { e.icon.clone() };
                     }
                     None => {
                         let id = libs::new_id(&name, &all);
                         let icon = if e.icon == "library" { String::new() } else { e.icon.clone() };
-                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths, icon, excluded: e.excluded.clone(), hidden: false });
+                        all.push(Library { id, name: name.clone(), kind: String::new(), exts, paths, icon, excluded: e.excluded.clone(), hidden: false, files: e.view > 0, shelves: e.view == 2 });
                     }
                 }
                 match libs::save_all(&all) {
@@ -225,6 +232,12 @@ impl App {
                     e.focus = k - 10;
                 }
             }
+            // View: Folders / Files / Shelves
+            20..=22 => {
+                if let Some(e) = self.lib_edit.as_mut() {
+                    e.view = k - 20;
+                }
+            }
             // x on a row: a chosen folder goes, an excluded one comes back (rows: chosen first, then excluded)
             60.. => {
                 if let Some(e) = self.lib_edit.as_mut() {
@@ -323,7 +336,7 @@ impl App {
     pub fn paint_lib_edit(&mut self, t: &Theme) {
         let Some(e) = self.lib_edit.as_ref() else { return };
         let k = crate::paint::prog(e.at, 180.0, self.shooting);
-        let (editing, name, exts, focus, err, paths, icon, first, excluded) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone(), e.paths.clone(), e.icon.clone(), e.first, e.excluded.clone());
+        let (editing, name, exts, focus, err, paths, icon, first, excluded, view) = (e.id.is_some(), e.name.clone(), e.exts.clone(), e.focus, e.err.clone(), e.paths.clone(), e.icon.clone(), e.first, e.excluded.clone(), e.view);
         // the rows of the folder list: the chosen folders (or "All drives"), then the excluded ones
         let total = paths.len().max(1) + excluded.len();
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim.a(t.scrim.3 * k));
@@ -334,7 +347,8 @@ impl App {
         let rows = total.min(LIB_ROWS) as f32;
         let folders_h = 18.0 + 24.0 + rows * 36.0 + 8.0 + 32.0;
         let icons_h = 14.0 + 24.0 + 36.0 * 2.0 + 4.0;
-        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + icons_h + 14.0 + folders_h + err_h + 20.0 + 68.0;
+        let view_h = 14.0 + 24.0 + 32.0;
+        let h = 20.0 + 28.0 + 20.0 + (24.0 + 34.0) * 2.0 + icons_h + view_h + 14.0 + folders_h + err_h + 20.0 + 68.0;
         let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0 + (1.0 - k) * 8.0, w, h);
         self.gfx.opacity_layer(r.inset(-60.0, -60.0), k.clamp(0.05, 1.0));
         self.card(r, R_MENU, t, true);
@@ -377,6 +391,27 @@ impl App {
             self.hit(br, hit);
         }
         y += 36.0 * 2.0 + 4.0;
+        // View: its folders, or only its files (in one run, or on shelves: one titled section per folder)
+        y += 14.0;
+        self.gfx.text("View", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
+        y += 24.0;
+        let seg = Rect::new(fx, y, fw, 32.0);
+        self.gfx.fill_round(seg, R_CTRL, t.field);
+        self.gfx.stroke_round(seg, R_CTRL, t.field_border, 1.0);
+        let sw = seg.w / 3.0;
+        for (i, label) in ["Folders", "Files", "Files on shelves"].into_iter().enumerate() {
+            let sr = Rect::new(seg.x + i as f32 * sw, y, sw, 32.0).inset(3.0, 3.0);
+            let h = Hit::LibDlg(20 + i as u8);
+            let on = view as usize == i;
+            if on {
+                self.gfx.fill_round(sr, R_CTRL - 2.0, t.accent.a(0.16));
+            } else if self.hov(h) {
+                self.gfx.fill_round(sr, R_CTRL - 2.0, t.text.a(0.06));
+            }
+            self.gfx.text(label, sr, Font::Ui, 13.0, if on { 600 } else { 400 }, Align::Center, if on { t.accent_text } else { t.text });
+            self.hit(sr, h);
+        }
+        y += 32.0;
         // Folders: where it looks (none = every drive); system places stay out by themselves
         y += 18.0;
         self.gfx.text("Folders", Rect::new(fx, y, fw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
@@ -604,6 +639,64 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ File view
+    /// The library shown in the active pane (its page or one of its folders).
+    pub fn lib_here(&self) -> Option<Library> {
+        self.pane().loc.lib()
+    }
+
+    /// Set a library's view (0 Folders, 1 Files in one run, 2 Files on shelves), saved with the library; every pane
+    /// showing it follows, and one inside its folder goes to the library's page.
+    pub fn lib_set_view(&mut self, id: &str, view: u8) {
+        let mut all = libs::all();
+        let Some(l) = all.iter_mut().find(|l| l.id == id) else { return };
+        let (files, shelves) = (view > 0, if view > 0 { view == 2 } else { l.shelves });
+        let changed = l.files != files || l.shelves != shelves;
+        l.files = files;
+        l.shelves = shelves;
+        if changed && let Err(e) = libs::save_all(&all) {
+            return self.toast_err(&e);
+        }
+        if let Loc::Lib(here, Some(_)) = self.pane().loc.clone()
+            && here == id
+        {
+            self.go(Loc::Lib(here, None));
+        }
+        for t in 0..self.tabs.len() {
+            for p in 0..self.tabs[t].panes.len() {
+                if matches!(&self.tabs[t].panes[p].loc, Loc::Lib(x, None) if x == id) {
+                    self.tabs[t].panes[p].shown_at = Instant::now();
+                    self.load(t, p, false);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Fold or open shelf k of pane p (its title was clicked); the selection leaves a folded shelf.
+    pub fn shelf_fold(&mut self, p: usize, k: usize) {
+        let t = self.cur;
+        let Some(pn) = self.tabs[t].panes.get_mut(p) else { return };
+        let Some(s) = pn.shelves.get(k) else { return };
+        let key = s.path.to_lowercase();
+        if !pn.shelf_closed.remove(&key) {
+            pn.shelf_closed.insert(key);
+        }
+        let roots = pn.loc.lib().map(|l| l.paths).unwrap_or_default();
+        pn.reshelve(&roots);
+        let shown: std::collections::HashSet<PathBuf> = pn.items.iter().map(|i| i.path.clone()).collect();
+        pn.sel.retain(|x| shown.contains(x));
+        pn.focus = pn.focus.filter(|f| *f < pn.items.len());
+        pn.anchor = pn.anchor.filter(|f| *f < pn.items.len());
+        self.invalidate();
+    }
+
+    // ------------------------------------------------------------------ Recycle Bin
+    /// Count the Recycle Bin's items again, off the UI thread (the sidebar's Empty button shows only when it holds some).
+    pub fn refresh_bin(&mut self) {
+        self.spawn(|| Msg::BinCount(fmcore::recycle::count()));
+    }
+
     // ------------------------------------------------------------------ sidebar
     pub fn lib_side_click(&mut self, i: usize) {
         self.side_open = false;
@@ -681,12 +774,31 @@ impl App {
                 None => return err("no such library"),
             },
             "restore" => self.lib_restore(),
+            // view ID folders|files|shelves: the library's view (as Quick settings sets it)
+            "view" => {
+                let (who, v) = rest.rsplit_once(' ').unwrap_or((rest, ""));
+                let Some(id) = id_of(who.trim()) else { return err("no such library") };
+                let Some(k) = ["folders", "files", "shelves"].iter().position(|x| *x == v) else { return err("lib view ID folders|files|shelves") };
+                self.lib_set_view(&id, k as u8);
+            }
+            // shelf K: fold or open shelf K of the active pane (as a click on its title)
+            "shelf" => {
+                let p = self.tab().active;
+                match rest.parse::<usize>() {
+                    Ok(k) if k < self.pane().shelves.len() => self.shelf_fold(p, k),
+                    _ => return err("no such shelf"),
+                }
+            }
             _ => return err("lib [list | open ID | edit ID | new | add NAME|TYPES[|FOLDERS] | save NAME|TYPES[|FOLDERS] | remove ID | restore]"),
         }
-        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "folders": e.paths, "excluded": e.excluded, "icon": e.icon, "error": e.err}))}).to_string()
+        let pn = self.pane();
+        let shelves: Vec<_> = pn.shelves.iter().map(|s| json!({"name": s.name, "path": s.path, "files": s.total, "folded": s.closed})).collect();
+        json!({"ok": true, "libraries": lib_json(), "editor": self.lib_edit.as_ref().map(|e| json!({"name": e.name.text, "types": e.exts.text, "folders": e.paths, "excluded": e.excluded, "icon": e.icon, "view": e.view, "error": e.err})),
+            "pane": {"lib_view": pn.lib_view, "rows": pn.rows().len(), "shelves": shelves}}).to_string()
     }
 }
 
 pub fn lib_json() -> serde_json::Value {
-    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden})).collect::<Vec<_>>())
+    json!(libs::all().iter().map(|l| json!({"id": l.id, "name": l.name, "kind": l.kind, "exts": l.exts, "paths": l.paths, "icon": l.icon, "excluded": l.excluded, "hidden": l.hidden,
+        "view": if l.files { if l.shelves { "shelves" } else { "files" } } else { "folders" }})).collect::<Vec<_>>())
 }

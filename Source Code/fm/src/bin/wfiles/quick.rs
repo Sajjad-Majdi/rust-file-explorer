@@ -30,7 +30,9 @@ pub const Q_PANE: u8 = 20;
 pub const Q_HIDDEN: u8 = 21;
 pub const Q_EXT: u8 = 22;
 pub const Q_ALL: u8 = 30;
-const ORDER: [u8; 13] = [Q_DETAILS, Q_GRID, Q_SIZE, Q_GAP, Q_SORT, Q_SORT + 1, Q_SORT + 2, Q_SORT + 3, Q_DIR, Q_PANE, Q_HIDDEN, Q_EXT, Q_ALL];
+/// 40..=42: a library's view (Folders, Files, Shelves); shown only in a library
+pub const Q_LIB: u8 = 40;
+const ORDER: [u8; 16] = [Q_LIB, Q_LIB + 1, Q_LIB + 2, Q_DETAILS, Q_GRID, Q_SIZE, Q_GAP, Q_SORT, Q_SORT + 1, Q_SORT + 2, Q_SORT + 3, Q_DIR, Q_PANE, Q_HIDDEN, Q_EXT, Q_ALL];
 const SORTS: [(&str, SortCol); 4] = [("Name", SortCol::Name), ("Date", SortCol::Date), ("Type", SortCol::Type), ("Size", SortCol::Size)];
 const W: f32 = 300.0;
 /// the size slider's row
@@ -146,6 +148,7 @@ impl App {
             Q_DETAILS | Q_GRID => self.qs_layout_on(),
             Q_SIZE | Q_GAP => self.qs_size_on(),
             Q_SORT..=Q_DIR => self.qs_sort_on(),
+            Q_LIB..=42 => self.lib_here().is_some(),
             _ => true,
         }
     }
@@ -176,7 +179,8 @@ impl App {
         let sort = PAD + 18.0 + 32.0 + PAD;
         let switches = 6.0 + 3.0 * 36.0 + 6.0;
         let footer = 4.0 + 36.0 + 4.0;
-        layout + 1.0 + sort + 1.0 + switches + 1.0 + footer
+        let lib = if self.lib_here().is_some() { PAD + 18.0 + 32.0 + PAD + 1.0 } else { 0.0 };
+        lib + layout + 1.0 + sort + 1.0 + switches + 1.0 + footer
     }
 
     /// Use a control (click, Enter or Space). The panel stays open, except for "All settings".
@@ -188,6 +192,11 @@ impl App {
             q.focus = id;
         }
         match id {
+            k if (Q_LIB..Q_LIB + 3).contains(&k) => {
+                if let Some(l) = self.lib_here() {
+                    self.lib_set_view(&l.id, k - Q_LIB);
+                }
+            }
             Q_DETAILS => self.set_view(View::Details),
             Q_GRID => self.set_view(View::Grid),
             Q_DIR => {
@@ -287,6 +296,34 @@ impl App {
         self.hit(r, Hit::Block);
         let (x0, w0) = (r.x + PAD, r.w - 2.0 * PAD);
         let mut y = r.y + PAD;
+
+        // a library: its view (its folders, or only its files in one run or on shelves), saved with the library
+        if let Some(l) = self.lib_here() {
+            self.qs_title("Library view", x0, y, w0, t);
+            y += 18.0;
+            let now = if !l.files { 0 } else if l.shelves { 2 } else { 1 };
+            let seg = Rect::new(x0, y, w0, 32.0);
+            self.gfx.fill_round(seg, R_CTRL, neutral(t));
+            let sw = seg.w / 3.0;
+            for (i, label) in ["Folders", "Files", "Shelves"].into_iter().enumerate() {
+                let id = Q_LIB + i as u8;
+                let sr = Rect::new(seg.x + i as f32 * sw, y, sw, 32.0).inset(2.0, 2.0);
+                let cur = now == i;
+                let h = Hit::Qs(id);
+                let (hk, pk) = (self.hk(h), self.pk(h));
+                if cur {
+                    self.gfx.fill_round(sr, R_CTRL - 2.0, t.sel);
+                }
+                self.gfx.fill_round(sr, R_CTRL - 2.0, t.hover.a(t.hover.3 * hk));
+                self.gfx.fill_round(sr, R_CTRL - 2.0, t.press.a(t.press.3 * pk * 0.6));
+                self.gfx.text(label, sr, Font::Ui, 12.5, if cur { 600 } else { 400 }, Align::Center, if cur { t.accent_text } else { t.text });
+                self.qs_ring(id, sr, R_CTRL - 2.0, t);
+                self.hit(sr, h);
+            }
+            y += 32.0 + PAD;
+            self.gfx.fill(Rect::new(r.x, y, r.w, 1.0), t.divider);
+            y += 1.0 + PAD;
+        }
 
         // Layout: two equal tiles, icon over a small label; the current one in the accent tint
         let lay_on = self.qs_layout_on();
@@ -421,7 +458,7 @@ mod tests {
         for id in ORDER {
             assert!(seen.insert(id));
         }
-        assert_eq!(ORDER.len(), 2 + 2 + 4 + 1 + 3 + 1);
+        assert_eq!(ORDER.len(), 3 + 2 + 2 + 4 + 1 + 3 + 1);
         assert_eq!(SORTS.len(), 4);
     }
 }

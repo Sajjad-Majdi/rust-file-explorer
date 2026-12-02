@@ -99,6 +99,8 @@ pub enum Msg {
     ToastErr(String),
     /// a folder picked for the open library editor
     LibFolder(PathBuf),
+    /// the Recycle Bin's item count (fmcore::recycle::count)
+    BinCount(Option<u64>),
     Refresh,
     EvStatus { running: bool, total: u32 },
     KeyTest(Result<(), String>),
@@ -158,6 +160,10 @@ pub enum Hit {
     LibDlg(u8),
     /// the toolbar button inside a library: its settings (the editor)
     LibEditBtn,
+    /// the title of shelf k in pane p (a library's File view on shelves): a click folds or opens it
+    Shelf(usize, usize),
+    /// the small Empty button at the right end of the sidebar's Recycle Bin row
+    SideBinEmpty,
     /// Settings: category i of the list on the left
     SetCat(u8),
     SideThisPc,
@@ -615,6 +621,8 @@ pub struct App {
     pub pop_scroll: [(Option<Instant>, f32, f32); 3],
     pub menu_gen: u64,
     pub recycle: Vec<fmcore::recycle::Recycled>,
+    /// items in the Recycle Bin (None until counted): the sidebar's Empty button shows only when it holds some
+    pub bin_items: Option<u64>,
     pub set: SetState,
     pub ai_on: bool,
     pub open_with: Option<(PathBuf, Vec<fmcore::shell::Handler>)>,
@@ -1308,14 +1316,28 @@ impl App {
         match &loc {
             Loc::Lib(id, None) => {
                 let lib = fmcore::libraries::get(id);
+                // the library's own view: its folders, or its files in one run or on shelves
+                let view = lib.as_ref().map(|l| if !l.files { 0 } else if l.shelves { 2 } else { 1 }).unwrap_or(0);
+                if pane.lib_view != view {
+                    pane.lib_view = view;
+                    pane.items.clear();
+                    pane.shelf_all.clear();
+                    pane.shelves.clear();
+                    pane.sel.clear();
+                    pane.focus = None;
+                    pane.anchor = None;
+                    pane.scroll = 0.0;
+                    pane.sf = crate::motion::Follow::default();
+                    pane.loading = true;
+                }
                 self.spawn(move || {
                     let s = Instant::now();
                     let res = match lib {
                         None => Err("This library was removed".to_string()),
-                        Some(lib) => fmcore::libraries::folders(&lib, Duration::from_secs(6))
-                            .map(|r| r.folders.into_iter().map(lib_folder_item).collect())
-                            .map_err(|e| if e.contains("not running") { "Libraries need Everything (voidtools), and it is not running".to_string() } else { e }),
+                        Some(lib) if view > 0 => fmcore::libraries::files(&lib, Duration::from_secs(8)).map(|(v, _)| v.into_iter().map(lib_file_item).filter(|i| i.attrs & 0x6 != 0x6 && (hidden || i.attrs & 0x2 == 0)).collect()),
+                        Some(lib) => fmcore::libraries::folders(&lib, Duration::from_secs(6)).map(|r| r.folders.into_iter().map(lib_folder_item).collect()),
                     };
+                    let res = res.map_err(|e| if e.contains("not running") { "Libraries need Everything (voidtools), and it is not running".to_string() } else { e });
                     Msg::Listed { tab: tab_id, pane: p, seq, res, ms: s.elapsed().as_secs_f64() * 1000.0 }
                 });
             }
@@ -1410,6 +1432,7 @@ impl App {
             Loc::RecycleBin => {
                 let (items, recs) = recycle_items();
                 self.recycle = recs;
+                self.refresh_bin();
                 self.post(Msg::Listed { tab: tab_id, pane: p, seq, res: Ok(items), ms: 0.0 });
             }
             Loc::Settings => {
@@ -1743,6 +1766,12 @@ impl App {
             Msg::Cleanup(id, update) => self.cleanup_updated(id, update),
             Msg::Upd(m) => self.upd_apply(m),
             Msg::LibFolder(p) => self.lib_folder_add(p),
+            Msg::BinCount(n) => {
+                if n != self.bin_items {
+                    self.bin_items = n;
+                    self.invalidate();
+                }
+            }
             Msg::Listed { tab, pane, seq, res, ms } => {
                 let Some((t, p)) = self.find_pane(tab, pane) else { return };
                 if self.tabs[t].panes[p].seq != seq {
@@ -1761,8 +1790,17 @@ impl App {
                                 it.size = v.map(|x| if x == EMPTY_DIR { 0 } else { x });
                             }
                         }
-                        pn.items = items;
-                        pn.sort_items();
+                        if pn.lib_view == 2 && pn.loc.is_lib_list() {
+                            // File view on shelves: shelves A-Z, files A-Z on each, folded ones kept folded
+                            let roots = pn.loc.lib().map(|l| l.paths).unwrap_or_default();
+                            pn.shelf_all = items;
+                            pn.reshelve(&roots);
+                        } else {
+                            pn.items = items;
+                            pn.shelves.clear();
+                            pn.shelf_all.clear();
+                            pn.sort_items();
+                        }
                         pn.error = None;
                         let searching = pn.searching();
                         if !searching {
@@ -1796,6 +1834,8 @@ impl App {
                     }
                     Err(e) => {
                         pn.items.clear();
+                        pn.shelves.clear();
+                        pn.shelf_all.clear();
                         pn.error = Some(e);
                         // its drive was ejected or unplugged (or the folder deleted): up to what still exists, no error page
                         self.left_gone_folder(t, p);
@@ -1936,7 +1976,11 @@ impl App {
                     crate::input::rename_preview(self);
                 }
             }
-            Msg::Toast { text, undo } => self.toast(&text, "", undo),
+            Msg::Toast { text, undo } => {
+                self.toast(&text, "", undo);
+                // a delete, an undo or a restore may have filled or emptied the Recycle Bin
+                self.refresh_bin();
+            }
             Msg::ToastErr(e) => self.toast_err(&e),
             Msg::Refresh => self.refresh_all(),
             Msg::ViewerReveal(p) => self.reveal_picture(&p),
@@ -2252,7 +2296,9 @@ impl App {
             "confirm": self.confirm.as_ref().map(|c| c.0.clone()),
             "settings_category": SET_CATS[self.set_cat as usize % SET_CATS.len()].2,
             "caption_hover": format!("{:?}", self.nc_hover), "caption_fade": [self.hov_f.get(Hit::Min), self.hov_f.get(Hit::Max), self.hov_f.get(Hit::Close)],
-            "sidebar": self.side_json()
+            "sidebar": self.side_json(),
+            "bin_items": self.bin_items,
+            "lib_view": self.pane().lib_view, "shelves": self.pane().shelves.iter().map(|s| json!({"name": s.name, "files": s.total, "folded": s.closed})).collect::<Vec<_>>()
         });
         if let (Some(o), Some(m)) = (v.as_object_mut(), more.as_object()) {
             o.extend(m.clone());
@@ -2686,6 +2732,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     // a drive may have come or gone while another window was in front
                     app.drives_on_activate();
+                    // and the Recycle Bin may have been filled or emptied elsewhere
+                    app.refresh_bin();
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -2705,7 +2753,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Hit::ViewQuick(_) | Hit::ViewBtn | Hit::QuickBtn | Hit::Qs(_) | Hit::New | Hit::Back | Hit::Fwd | Hit::Up | Hit::TabAdd | Hit::TabScroll(_) | Hit::TabClose(_) | Hit::OmniClear
                         | Hit::Crumb(_) | Hit::Ask | Hit::AiOffer | Hit::Scope(_) | Hit::Filter(_) | Hit::Toast(_) | Hit::Dlg(_) | Hit::Set(_) | Hit::WhatIs(_)
                         | Hit::PlaceChk(_) | Hit::PlaceExp(_) | Hit::Xfer | Hit::XferHead(_) | Hit::Job(..) | Hit::Clash(..) | Hit::SameChoice(_)
-                        | Hit::Pv(_) | Hit::Cleanup(_) => IDC_HAND,
+                        | Hit::Pv(_) | Hit::Cleanup(_) | Hit::SideBinEmpty => IDC_HAND,
                         Hit::LibDlg(k) if k != 10 && k != 11 => IDC_HAND,
                         Hit::LibEditBtn => IDC_HAND,
                         _ => IDC_ARROW,
@@ -2967,6 +3015,7 @@ pub fn run(o: Opts) -> i32 {
             pop_scroll: [(None, 0.0, 0.0); 3],
             menu_gen: 0,
             recycle: vec![],
+            bin_items: None,
             set: SetState { ev_running: None, ev_total: 0, msg: None, msg_ok: false },
             ai_on: false,
             open_with: None,
@@ -3080,6 +3129,7 @@ pub fn run(o: Opts) -> i32 {
         // and from now on every drive that comes or goes (ISO mounted, USB plugged, disc in, network drive mapped ...):
         // registered right after the first frame (the shell registration costs a few ms)
         app.spawn(|| Msg::Recent(fmcore::pins::recent(4).unwrap_or_default()));
+        app.refresh_bin();
         app.upd_schedule();
         // Follow desktop: the cached wallpaper grid at once (one small file), else read it off the UI thread
         if app.look.desktop {
@@ -3323,6 +3373,25 @@ pub fn lib_folder_item(f: fmcore::libraries::Folder) -> Item {
         recycled: None,
         empty: false,
         count: f.files,
+    }
+}
+
+/// One file of a library's File view as a row: its name, and its folder under the name.
+pub fn lib_file_item(f: fmcore::libraries::LibFile) -> Item {
+    let path = PathBuf::from(&f.folder).join(&f.name);
+    Item {
+        kind: crate::ficons::kind_of(&f.name, false),
+        name: f.name,
+        folder: f.folder,
+        path,
+        is_dir: false,
+        size: f.size,
+        modified: f.modified,
+        attrs: f.attrs,
+        hl: vec![],
+        recycled: None,
+        empty: false,
+        count: 0,
     }
 }
 

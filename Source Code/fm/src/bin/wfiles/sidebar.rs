@@ -505,6 +505,10 @@ impl App {
                 }
                 if vis(r) {
                     self.hit(r, row.hit);
+                    // after the row's own hit, so a press on the button is the button's (never opens the bin)
+                    if !dragging {
+                        self.side_bin_btn(r, row.hit, t);
+                    }
                 }
             }
         }
@@ -639,6 +643,16 @@ impl App {
             }
             _ => false,
         }
+    }
+
+    /// The small Empty button at the right end of the Recycle Bin row (only while the bin holds something).
+    fn side_bin_btn(&mut self, r: Rect, h: Hit, t: &Theme) {
+        let Hit::Side(i) = h else { return };
+        if self.side.get(i).is_none_or(|s| s.3 != Loc::RecycleBin) || self.bin_items.unwrap_or(0) == 0 || r.w < 120.0 {
+            return;
+        }
+        let br = Rect::new(r.r() - 4.0 - 26.0, r.cy() - 13.0, 26.0, 26.0);
+        self.icon_btn(br, crate::cleanup_page::BROOM, 13.0, t.text2, Hit::SideBinEmpty, R_CTRL, t);
     }
 
     /// One icon of the rail.

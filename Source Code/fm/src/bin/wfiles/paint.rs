@@ -96,7 +96,31 @@ pub fn pane_geoms(a: &App, t: usize) -> Vec<PG> {
 
 pub fn row_h(a: &App, t: usize, p: usize) -> f32 {
     let pane = &a.tabs[t].panes[p];
-    if pane.searching() || pane.loc.is_lib_list() { ROW2_H } else { a.look.row_h() }
+    // two lines (name, folder): search results, a library's folders, and its files in one run
+    if pane.searching() || (pane.loc.is_lib_list() && pane.lib_view < 2) { ROW2_H } else { a.look.row_h() }
+}
+
+/// Height of a shelf's title row (File view on shelves).
+pub const SHELF_H: f32 = 40.0;
+
+/// The shelves are drawn in this pane.
+pub fn shelved(a: &App, t: usize, p: usize) -> bool {
+    let pn = &a.tabs[t].panes[p];
+    pn.shelved() && !pn.shelves.is_empty()
+}
+
+/// Top of shelf `k` (its title row) in content coordinates.
+pub fn shelf_top(a: &App, t: usize, p: usize, k: usize) -> f32 {
+    let pn = &a.tabs[t].panes[p];
+    let start = pn.shelves.get(k).map(|s| s.start).unwrap_or(pn.items.len());
+    if tiled(a, t, p) {
+        let g = pane_geoms(a, t)[p.min(a.tabs[t].panes.len() - 1)];
+        let (z, gp) = (a.look.grid, a.look.grid_gap);
+        let cols = grid_cols(g.list, z, gp);
+        let rows = pn.shelf_rows_before(k, cols);
+        return 14.0 + k as f32 * SHELF_H + rows as f32 * (grid_tile(z, gp).1 + grid_step(gp).1);
+    }
+    4.0 + k as f32 * SHELF_H + start as f32 * row_h(a, t, p)
 }
 
 /// Height the size slider adds to the View menu.
@@ -186,15 +210,25 @@ pub fn item_rect(a: &App, t: usize, p: usize, i: usize) -> Rect {
         };
         return Rect::new(list.x + 20.0 + (k % l.cols) as f32 * (l.tw + 12.0), y0 + (k / l.cols) as f32 * (th + 8.0), l.tw, th);
     }
+    // on shelves: each shelf starts below its title (in Grid, on a new row of tiles)
+    let (k, j) = if shelved(a, t, p) {
+        let pn = &a.tabs[t].panes[p];
+        let k = pn.shelf_at(i);
+        (Some(k), i - pn.shelves[k].start.min(i))
+    } else {
+        (None, i)
+    };
     if tiled(a, t, p) {
         let (z, gp) = (a.look.grid, a.look.grid_gap);
         let (tw, th) = grid_tile(z, gp);
         let (sx, sy) = grid_step(gp);
         let cols = grid_cols(list, z, gp);
-        return Rect::new(list.x + 20.0 + (i % cols) as f32 * (tw + sx), 14.0 + (i / cols) as f32 * (th + sy), tw, th);
+        let y0 = k.map(|k| shelf_top(a, t, p, k) + SHELF_H).unwrap_or(14.0);
+        return Rect::new(list.x + 20.0 + (j % cols) as f32 * (tw + sx), y0 + (j / cols) as f32 * (th + sy), tw, th);
     }
     let h = row_h(a, t, p);
-    Rect::new(list.x + 6.0, 4.0 + i as f32 * h, list.w - 12.0, h)
+    let y = k.map(|k| shelf_top(a, t, p, k) + SHELF_H + j as f32 * h).unwrap_or(4.0 + i as f32 * h);
+    Rect::new(list.x + 6.0, y, list.w - 12.0, h)
 }
 
 /// (y of row i inside the scrolled content, its height, visible height)
@@ -209,6 +243,11 @@ pub fn content_h(a: &App, t: usize, p: usize) -> f32 {
     let g = pane_geoms(a, t)[p];
     if is_pc(a, t, p) {
         return pc_lay(a, t, p, g.list).h;
+    }
+    if shelved(a, t, p) {
+        // below the last shelf
+        let k = a.tabs[t].panes[p].shelves.len();
+        return shelf_top(a, t, p, k) + if tiled(a, t, p) { 14.0 } else { 4.0 };
     }
     if tiled(a, t, p) {
         let (z, gp) = (a.look.grid, a.look.grid_gap);
@@ -233,7 +272,7 @@ pub fn col_pos(a: &App, r: Rect, name_x: f32) -> ColPos {
     let right = r.r() - 10.0;
     // the Recycle Bin always shows where each item came from (in the Type column's place)
     let bin = a.pane().loc == Loc::RecycleBin;
-    let lib_list = a.pane().loc.is_lib_list() && !a.pane().searching();
+    let lib_list = a.pane().lib_list() && !a.pane().searching();
     let mut want = [(lk.col_date, lk.w_date), (lk.col_type || bin || lib_list, if bin { lk.w_type.max(220.0) } else { lk.w_type }), (lk.col_size, lk.w_size)];
     let total = |w: &[(bool, f32)]| w.iter().filter(|c| c.0).map(|c| c.1 + 12.0).sum::<f32>();
     for drop in [1usize, 0, 2] {
@@ -1326,7 +1365,10 @@ impl App {
     fn paint_list(&mut self, g: PG, p: usize, t: &Theme) {
         let cur = self.cur;
         let pane_searching = self.tabs[cur].panes[p].searching();
-        let lib_list = self.tabs[cur].panes[p].loc.is_lib_list() && !pane_searching;
+        let lib_list = self.tabs[cur].panes[p].lib_list() && !pane_searching;
+        // a library's files in one run: each with its folder under the name (as search results)
+        let lib_run = self.tabs[cur].panes[p].lib_view == 1 && self.tabs[cur].panes[p].loc.is_lib_list() && !pane_searching;
+        let shelves: Vec<crate::model::Shelf> = if shelved(self, cur, p) { self.tabs[cur].panes[p].shelves.clone() } else { vec![] };
         let lib = self.tabs[cur].panes[p].loc.lib();
         let pc = is_pc(self, cur, p);
         let grid = tiled(self, cur, p) && !pc;
@@ -1543,6 +1585,12 @@ impl App {
         // which items can be on screen
         let (first, last) = if grid || pc {
             (0, n)
+        } else if !shelves.is_empty() {
+            // the titles above a row push it down by up to all of them
+            let rh = row_h(self, cur, p);
+            let titles = shelves.len() as f32 * SHELF_H;
+            let f = ((scroll - 4.0 - dy.abs() - titles) / rh).floor().max(0.0) as usize;
+            (f.min(n), (((scroll + list.h + dy.abs()) / rh).ceil() as usize + 1).min(n))
         } else {
             let rh = row_h(self, cur, p);
             let f = ((scroll - 4.0 - dy.abs()) / rh).floor().max(0.0) as usize;
@@ -1561,6 +1609,25 @@ impl App {
                 let hy = list.y + l.head_p - scroll + dy;
                 self.gfx.text("Pinned", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
             }
+        }
+        // the shelves' titles (File view on shelves): fold arrow, folder name, how many files; a click folds it
+        for (k, s) in shelves.iter().enumerate() {
+            let hy = list.y + shelf_top(self, cur, p, k) - scroll + dy;
+            if hy + SHELF_H < list.y || hy > list.b() {
+                continue;
+            }
+            let hr = Rect::new(list.x + 6.0, hy + 4.0, list.w - 12.0 - 8.0, SHELF_H - 6.0);
+            let h = Hit::Shelf(p, k);
+            self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * self.hk(h)));
+            self.gfx.fill_round(hr, R_CTRL, t.press.a(t.press.3 * self.pk(h) * 0.7));
+            let x0 = hr.x + if grid { 14.0 } else { 6.0 };
+            self.gfx.glyph(if s.closed { 0xE76C } else { 0xE70D }, Rect::new(x0, hr.y, 16.0, hr.h), 10.0, t.text2);
+            let cnt = lib.as_ref().map(|l| l.count_text(s.total as u32)).unwrap_or_else(|| format!("{} files", s.total));
+            let cw = self.gfx.measure(&cnt, Font::Ui, 12.0, 400) + 4.0;
+            let nw = self.gfx.measure(&s.name, Font::Ui, 14.0, 600).min((hr.r() - x0 - 26.0 - cw - 12.0).max(0.0));
+            self.gfx.text(&s.name, Rect::new(x0 + 26.0, hr.y, nw + 2.0, hr.h), Font::Ui, 14.0, 600, Align::Left, t.text);
+            self.gfx.text(&cnt, Rect::new(x0 + 26.0 + nw + 10.0, hr.y, cw, hr.h), Font::Ui, 12.0, 400, Align::Left, t.text3);
+            self.hit(Rect::new(hr.x, hr.y.max(list.y), hr.w, (hr.b().min(list.b()) - hr.y.max(list.y)).max(0.0)), h);
         }
         for i in first..last {
             let it = &rows[i];
@@ -1652,7 +1719,7 @@ impl App {
                     self.inline_rect = fr;
                     self.field_box(fr, true, t);
                     self.field_text(FieldId::Inline, f, Rect::new(fr.x + 6.0, fr.y, fr.w - 12.0, fr.h), 13.0, true, t, &[]);
-                } else if pane_searching || lib_list {
+                } else if pane_searching || lib_list || lib_run {
                     let spans: Vec<Span> = it.hl.iter().map(|(s, l)| Span { start: *s, len: *l, color: t.accent_text, weight: 600, italic: false }).collect();
                     self.gfx.text_spans(&name, Rect::new(nx, r.y + 5.0, nw, 20.0), Font::Ui, fs, 400, t.text, &spans);
                     self.gfx.text(&it.folder, Rect::new(nx, r.y + 25.0, nw, 16.0), Font::Ui, fs2, 400, Align::Left, t.text3);

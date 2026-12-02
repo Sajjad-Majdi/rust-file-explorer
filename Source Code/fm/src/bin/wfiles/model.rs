@@ -596,6 +596,26 @@ pub struct Pane {
     pub sel_seen: HashSet<PathBuf>,
     pub sel_fade: std::collections::HashMap<PathBuf, Instant>,
     pub slide: Option<(crate::gfx::Rect, Instant)>,
+    /// a library's page (Loc::Lib(_, None)): 0 its folder list, 1 File view in one run, 2 File view on shelves
+    pub lib_view: u8,
+    /// File view on shelves: every file (folded shelves too), the shelves of `items`, the folded ones (lower-case
+    /// paths), and the Grid's tile rows before each shelf for a column count (filled when first asked)
+    pub shelf_all: Vec<Item>,
+    pub shelves: Vec<Shelf>,
+    pub shelf_closed: HashSet<String>,
+    pub shelf_grid: std::cell::RefCell<(usize, Vec<usize>)>,
+}
+
+/// One shelf of a library's File view (a folder's files under its title); `start` / `count` index `Pane::items`
+/// (a folded shelf has count 0 and keeps its `total`).
+#[derive(Clone, Debug)]
+pub struct Shelf {
+    pub path: String,
+    pub name: String,
+    pub start: usize,
+    pub count: usize,
+    pub total: usize,
+    pub closed: bool,
 }
 
 impl Pane {
@@ -625,7 +645,58 @@ impl Pane {
             sel_seen: HashSet::new(),
             sel_fade: std::collections::HashMap::new(),
             slide: None,
+            lib_view: 0,
+            shelf_all: vec![],
+            shelves: vec![],
+            shelf_closed: HashSet::new(),
+            shelf_grid: std::cell::RefCell::new((0, vec![])),
         }
+    }
+    /// A library's folder list (not its File view, not a search in it).
+    pub fn lib_list(&self) -> bool {
+        self.loc.is_lib_list() && self.lib_view == 0
+    }
+    /// The shelves are shown (File view on shelves, not searching).
+    pub fn shelved(&self) -> bool {
+        self.lib_view == 2 && self.loc.is_lib_list() && !self.searching()
+    }
+    /// Shelf of row `i` (the last shelf starting at or before it; folded ones before it hold no rows).
+    pub fn shelf_at(&self, i: usize) -> usize {
+        self.shelves.partition_point(|s| s.start <= i).saturating_sub(1)
+    }
+    /// Grid tile rows above shelf `k` at `cols` columns (k = shelves.len(): all of them).
+    pub fn shelf_rows_before(&self, k: usize, cols: usize) -> usize {
+        let mut c = self.shelf_grid.borrow_mut();
+        if c.0 != cols || c.1.len() != self.shelves.len() + 1 {
+            let mut v = Vec::with_capacity(self.shelves.len() + 1);
+            let mut n = 0;
+            for s in &self.shelves {
+                v.push(n);
+                n += s.count.div_ceil(cols.max(1));
+            }
+            v.push(n);
+            *c = (cols, v);
+        }
+        c.1[k.min(self.shelves.len())]
+    }
+    /// Put the files on shelves again (after a listing or a fold): A-Z shelves, A-Z files, folded shelves empty.
+    pub fn reshelve(&mut self, roots: &[String]) {
+        let all = std::mem::take(&mut self.shelf_all);
+        let (all, ranges) = fmcore::libraries::shelve(all, roots, |i: &Item| i.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), |i: &Item| i.name.clone());
+        self.items.clear();
+        self.shelves.clear();
+        for r in ranges {
+            let closed = self.shelf_closed.contains(&r.path.to_lowercase());
+            let start = self.items.len();
+            if !closed {
+                self.items.extend(all[r.start..r.start + r.count].iter().cloned());
+            }
+            // a drive root reads as its name ("Local Disk (D:)")
+            let name = if r.path.len() <= 3 { folder_title(Path::new(&r.path)) } else { r.name };
+            self.shelves.push(Shelf { path: r.path, name, start, count: if closed { 0 } else { r.count }, total: r.count, closed });
+        }
+        self.shelf_all = all;
+        *self.shelf_grid.borrow_mut() = (0, vec![]);
     }
     fn history_entry(&mut self) -> HistoryEntry {
         let search = if self.searching() {
@@ -679,6 +750,10 @@ impl Pane {
     pub fn sort_items(&mut self) {
         // This PC keeps its own order: drives by letter, then the pinned folders as in the sidebar
         if self.loc == Loc::ThisPc {
+            return;
+        }
+        // a library's shelves keep their own order (shelves A-Z, files A-Z on each)
+        if self.lib_view == 2 && self.loc.is_lib_list() {
             return;
         }
         let (col, desc) = self.sort;
@@ -1250,5 +1325,39 @@ mod lib_tests {
         p.sort = (SortCol::Type, true);
         p.sort_items();
         assert_eq!(p.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn files_go_on_shelves_and_a_folded_shelf_keeps_its_place() {
+        let mk = |p: &str| {
+            let path = PathBuf::from(p);
+            Item { name: path.file_name().unwrap().to_string_lossy().into_owned(), path, is_dir: false, size: Some(1), modified: 9, attrs: 0, kind: Kind::Pdf, folder: String::new(), hl: vec![], recycled: None, empty: false, count: 0 }
+        };
+        let roots = vec![r"D:\eBook".to_string()];
+        let mut p = Pane::new(Loc::Lib("books".into(), None));
+        p.lib_view = 2;
+        p.shelf_all = vec![mk(r"D:\eBook\Programming\Python\b.pdf"), mk(r"D:\eBook\Art\x.pdf"), mk(r"D:\eBook\Programming\a.pdf"), mk(r"D:\eBook\Art\c.pdf"), mk(r"D:\eBook\top.pdf")];
+        p.reshelve(&roots);
+        assert!(p.shelved());
+        assert_eq!(p.shelves.iter().map(|s| (s.name.as_str(), s.start, s.count)).collect::<Vec<_>>(), vec![("Art", 0, 2), ("eBook", 2, 1), ("Programming", 3, 2)]);
+        assert_eq!(p.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["c.pdf", "x.pdf", "top.pdf", "a.pdf", "b.pdf"]);
+        // the shelf sort is fixed: a sort column does not move the files
+        p.sort = (SortCol::Date, true);
+        p.sort_items();
+        assert_eq!(p.items[0].name, "c.pdf");
+        assert_eq!((p.shelf_at(0), p.shelf_at(2), p.shelf_at(4)), (0, 1, 2));
+        // Grid at 2 columns: Art takes one row, eBook one, Programming one
+        assert_eq!((p.shelf_rows_before(1, 2), p.shelf_rows_before(2, 2), p.shelf_rows_before(3, 2)), (1, 2, 3));
+        // fold eBook: its file leaves the rows, its title stays with its count
+        p.shelf_closed.insert(r"d:\ebook".into());
+        p.reshelve(&roots);
+        assert_eq!(p.items.len(), 4);
+        assert!(p.shelves[1].closed && p.shelves[1].count == 0 && p.shelves[1].total == 1);
+        assert_eq!(p.shelf_at(2), 2);
+        assert_eq!(p.shelf_rows_before(3, 2), 2);
+        assert_eq!(p.shelf_all.len(), 5);
+        // a search in the library shows no shelves
+        p.lib_view = 1;
+        assert!(!p.shelved() && !p.lib_list());
     }
 }
