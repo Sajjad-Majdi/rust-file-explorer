@@ -3230,6 +3230,8 @@ pub fn run(o: Opts) -> i32 {
         // copy queue worker
         {
             let hw = hwnd.0 as isize;
+            // the administrator prompt for a protected folder (C:\ root) opens over this window, in front
+            fmcore::ops::set_owner_window(hw);
             jobs::start(queue, move || {
                 let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_JOB, WPARAM(0), LPARAM(0));
             });

@@ -129,3 +129,19 @@ fn search_query_args() {
     }
     assert!(a.windows(2).any(|w| w[0] == "-n" && w[1] == "5"));
 }
+
+#[test]
+fn access_denied_is_kept_for_the_administrator_prompt() {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_FILE_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD};
+    assert!(ops::is_denied(E_ACCESSDENIED));
+    assert!(ops::is_denied(ERROR_PRIVILEGE_NOT_HELD.to_hresult()));
+    assert!(!ops::is_denied(ERROR_FILE_NOT_FOUND.to_hresult()));
+    // nothing to do: no prompt, no error
+    assert!(ops::shell_transfer(&[], false).unwrap().is_empty());
+    // a normal copy reports nothing as denied
+    setup();
+    let d = tdir("libdenied");
+    write(&d.join("a.txt"), b"a");
+    let rep = ops::copy(&[d.join("a.txt")], &d.join("b.txt"), Conflict::Fail, &Control::default(), &mut |_| {}).unwrap();
+    assert!(rep.denied.is_empty() && rep.errors.is_empty());
+}

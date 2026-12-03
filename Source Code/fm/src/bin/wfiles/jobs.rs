@@ -325,6 +325,7 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
     let mut errors = vec![];
     let mut results = vec![];
     let mut cancelled = false;
+    let mut denied: Vec<(PathBuf, PathBuf)> = vec![];
     let mut take = |r: Result<ops::Report, String>, journal: &mut Vec<u64>, errors: &mut Vec<String>, results: &mut Vec<PathBuf>| -> bool {
         match r {
             Ok(rep) => {
@@ -332,6 +333,7 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
                     journal.push(rep.journal_id);
                 }
                 errors.extend(rep.errors);
+                denied.extend(rep.denied);
                 results.extend(rep.done.into_iter().map(|d| d.1));
                 rep.cancelled
             }
@@ -374,6 +376,34 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
                     cancelled |= take(run_part(&srcs, policy), &mut journal, &mut errors, &mut results);
                 }
             }
+        }
+    }
+    // 4. what Windows refused for lack of permission (a file straight into C:\, Program Files): again through
+    // Windows' own file operation, which asks for administrator permission the way File Explorer does
+    if !cancelled && !job.ctl.cancelled() && !denied.is_empty() {
+        let is_move = job.kind == Kind::Move;
+        match ops::shell_transfer(&denied, is_move) {
+            Ok(done) => {
+                if !done.is_empty() {
+                    let mut op = fmcore::journal::Op::new(if is_move { "move" } else { "copy" });
+                    if is_move {
+                        op.moved = done.clone();
+                    } else {
+                        op.created = done.iter().map(|d| d.1.clone()).collect();
+                    }
+                    let jid = fmcore::journal::record_quiet(op);
+                    if jid != 0 {
+                        journal.push(jid);
+                    }
+                }
+                for (s, d) in &denied {
+                    if !done.iter().any(|x| fmcore::util::path_eq(&x.1, d)) {
+                        errors.push(format!("cannot {} {}: administrator permission is needed for {}", if is_move { "move" } else { "copy" }, s.display(), d.parent().unwrap_or(d).display()));
+                    }
+                }
+                results.extend(done.into_iter().map(|d| d.1));
+            }
+            Err(e) => errors.push(e),
         }
     }
     set(q, id, |j| {
