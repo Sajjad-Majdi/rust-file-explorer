@@ -67,6 +67,7 @@ pub mod recycle;
 pub mod rx;
 pub mod search;
 pub mod shell;
+pub mod startmenu;
 pub mod sideorder;
 pub mod thumb;
 pub mod update;

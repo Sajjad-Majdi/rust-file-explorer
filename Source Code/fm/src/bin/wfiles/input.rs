@@ -713,6 +713,47 @@ impl App {
             Act::Split => self.toggle_split(),
             Act::Settings => self.open_settings(),
             Act::Undo => self.undo(),
+            Act::CreateShortcut => {
+                let Some(it) = sel.first().cloned() else { return };
+                match fmcore::startmenu::create_shortcut_next_to(&it.path) {
+                    Ok(lnk) => {
+                        let place = lnk.parent().map(folder_title).unwrap_or_default();
+                        self.toast(&format!("Shortcut made in {place}: "), &lnk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), true);
+                        if dir.as_deref().is_some_and(|d| lnk.parent().is_some_and(|p| fmcore::util::path_eq(p, d))) {
+                            self.pane_mut().want = Some(lnk);
+                            let (t, pi) = (self.cur, self.tab().active);
+                            self.load(t, pi, true);
+                        }
+                    }
+                    Err(e) => self.toast_err(&e),
+                }
+            }
+            Act::StartMenu => {
+                let Some(it) = sel.first().cloned() else { return };
+                let name = fmcore::startmenu::entry_name(&it.path);
+                if let Some(lnk) = fmcore::startmenu::find(&it.path) {
+                    // off Start's pinned grid first (while the shortcut is still there), then the shortcut itself
+                    let target = it.path.clone();
+                    self.spawn(move || {
+                        let _ = crate::outproc::invoke(&[lnk], "unpinfromstartscreen");
+                        match fmcore::startmenu::remove(&target) {
+                            Ok(_) => Msg::Toast { text: format!("Removed from the Start menu: {name}"), undo: false },
+                            Err(e) => Msg::ToastErr(e),
+                        }
+                    });
+                } else {
+                    match fmcore::startmenu::add(&it.path) {
+                        Ok(lnk) => {
+                            self.toast("Added to the Start menu (All apps and search): ", &name, true);
+                            // and to Start's pinned grid where Windows allows it (best effort, out of process)
+                            std::thread::spawn(move || {
+                                let _ = crate::outproc::invoke(&[lnk], "pintostartscreen");
+                            });
+                        }
+                        Err(e) => self.toast_err(&e),
+                    }
+                }
+            }
             Act::Pin => {
                 let p = if sel.len() == 1 && sel[0].is_dir { Some(sel[0].path.clone()) } else { dir };
                 if let Some(p) = p {
@@ -3377,6 +3418,12 @@ impl App {
         }
         if one && sel[0].is_dir {
             items.push(pin_item(Some(&sel[0].path)));
+        }
+        // Windows' own "Create shortcut" / "Pin to Start" only half work outside File Explorer: our own entries
+        if one && lib_tile_id(&sel[0].path).is_none() {
+            items.push(MItem::new("Create shortcut", 0xE71B, Act::CreateShortcut));
+            let on_start = fmcore::startmenu::find(&sel[0].path).is_some();
+            items.push(MItem::new(if on_start { "Remove from Start menu" } else { "Add to Start menu" }, 0xECA5, Act::StartMenu));
         }
         // folders: into a library, or (inside one) out of it
         if sel.iter().all(|i| i.is_dir) {

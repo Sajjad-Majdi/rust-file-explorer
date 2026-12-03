@@ -258,6 +258,10 @@ pub enum Act {
     Settings,
     Undo,
     Pin,
+    /// "name - Shortcut.lnk" next to the item (or on the desktop where the folder cannot take it)
+    CreateShortcut,
+    /// put the item on the Start menu (All apps and search), or take it off
+    StartMenu,
     Restore,
     ViewMenu,
     SortMenu,
