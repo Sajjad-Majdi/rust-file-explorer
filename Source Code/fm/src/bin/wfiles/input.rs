@@ -502,7 +502,7 @@ impl App {
         let dir = self.the_dir();
         // a DVD, a mounted ISO or a write-protected card: nothing is cut, renamed, deleted, made or pasted there
         // (the menus and the toolbar do not offer it; a key press says why)
-        let into_dir = matches!(a, Act::Paste | Act::NewFolder | Act::NewDocument(..) | Act::NewMenu | Act::Zip | Act::ExtractHere | Act::ExtractTo)
+        let into_dir = matches!(a, Act::Paste | Act::NewFolder | Act::NewDocument(..) | Act::NewMenu | Act::Zip)
             || (a == Act::PasteInto && sel.len() != 1);
         let on_sel = matches!(a, Act::Cut | Act::Rename | Act::BatchRename | Act::Delete | Act::DeleteForGood | Act::MoveToMenu | Act::PasteInto);
         let ro = if into_dir { dir.as_deref().filter(|d| self.read_only_at(d)) } else if on_sel { paths.iter().map(|p| p.as_path()).find(|p| self.read_only_at(p)) } else { None };
@@ -542,8 +542,14 @@ impl App {
             }
             Act::Paste | Act::PasteInto => {
                 let (files, cut) = crate::dnd::clipboard_files();
-                let dest = if a == Act::PasteInto && sel.len() == 1 && sel[0].is_dir { Some(sel[0].path.clone()) } else { dir };
+                // on This PC (no folder of its own) Ctrl+V goes into the one selected drive or folder, as in Explorer
+                let one_dir = (sel.len() == 1 && sel[0].is_dir && lib_tile_id(&sel[0].path).is_none()).then(|| sel[0].path.clone());
+                let dest = if a == Act::PasteInto { one_dir.or(dir) } else { dir.or(one_dir) };
                 match dest {
+                    Some(d) if self.read_only_at(&d) => {
+                        let name = crate::drives::cached_name(&d.to_string_lossy()).unwrap_or_else(|| d.display().to_string());
+                        self.toast_err(&format!("{name} is read-only: nothing can be changed there"));
+                    }
                     Some(d) if !files.is_empty() => {
                         jobs::add(&self.jobs, if cut { jobs::Kind::Move } else { jobs::Kind::Copy }, files, d);
                     }
@@ -576,12 +582,16 @@ impl App {
                 }
             }
             Act::Zip => {
-                let Some(d) = dir else { return };
                 if paths.is_empty() {
                     return;
                 }
                 if sel.len() == 1 && sel[0].is_archive() {
                     return self.act(Act::ExtractTo);
+                }
+                // a library view has no folder of its own: the zip goes next to the first item
+                let Some(d) = dir.or_else(|| paths[0].parent().map(|p| p.to_path_buf())) else { return };
+                if self.read_only_at(&d) {
+                    return self.toast_err("This place is read-only: nothing can be changed there");
                 }
                 let stem = if paths.len() == 1 { sel[0].name.rsplit_once('.').filter(|_| !sel[0].is_dir).map(|x| x.0.to_string()).unwrap_or(sel[0].name.clone()) } else { folder_title(&d) };
                 let mut out = d.join(format!("{stem}.zip"));
@@ -595,7 +605,14 @@ impl App {
                 });
             }
             Act::ExtractTo | Act::ExtractHere => {
-                let (Some(d), Some(it)) = (dir, sel.first().cloned()) else { return };
+                // next to the archive itself: a library or a search lists files from many folders (and a library
+                // view has no folder of its own, so this did nothing there)
+                let Some(it) = sel.first().cloned() else { return };
+                let Some(d) = it.path.parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).or(dir) else { return };
+                if self.read_only_at(&d) {
+                    let name = crate::drives::cached_name(&d.to_string_lossy()).unwrap_or_else(|| d.display().to_string());
+                    return self.toast_err(&format!("{name} is read-only: nothing can be changed there"));
+                }
                 // never overwrites: a taken name gets "name (2)", and one undo removes only what this run made
                 let here = a == Act::ExtractHere;
                 let stem = archive_stem(&it.name);

@@ -45,3 +45,23 @@ fn extract_never_overwrites() {
     assert_eq!(last.created, vec![play.join("z (3)")]);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn extract_persian_names_and_leave_nothing_on_failure() {
+    let d = tdir("extract-fa");
+    unsafe { std::env::set_var("WFM_DATA_DIR", d.join("_data")) };
+    // a Persian name inside and on the archive: tar.exe is skipped, the next way does it
+    write(&d.join("src").join("سند").join("متن.txt"), b"salam");
+    let zip = fmcore::zip::zip(&[d.join("src").join("سند")], &d.join("بایگانی.zip")).unwrap();
+    let play = d.join("play");
+    std::fs::create_dir_all(&play).unwrap();
+    let (p, _) = fmcore::zip::extract_safe(&zip, &play, "بایگانی", false).unwrap();
+    assert_eq!(std::fs::read(p.join("سند").join("متن.txt")).unwrap(), b"salam");
+    // not an archive at all: every way fails, and no half-made folder is left
+    write(&d.join("broken.zip"), b"PK\x03\x04 this is not really a zip");
+    assert!(fmcore::zip::extract_safe(&d.join("broken.zip"), &play, "broken", false).is_err());
+    assert!(!play.join("broken").exists());
+    assert!(fmcore::zip::extract_safe(&d.join("broken.zip"), &play, "broken", true).is_err());
+    assert!(std::fs::read_dir(&play).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".rfe-extract")));
+    let _ = std::fs::remove_dir_all(&d);
+}
