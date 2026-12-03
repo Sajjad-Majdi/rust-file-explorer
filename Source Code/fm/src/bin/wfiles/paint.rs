@@ -2486,7 +2486,16 @@ impl App {
         self.button(Rect::new(tx, r.y + by, b1w, 32.0), b1l, 0, if all { Btn::Disabled } else { Btn::Accent }, Hit::Set(1), t);
         let (b2x, b2y) = if two_rows { (tx, r.y + by + 40.0) } else { (tx + b1w + 8.0, r.y + by) };
         self.button(Rect::new(b2x, b2y, b2w, 32.0), "Restore Explorer", 0, if any { Btn::Std } else { Btn::Disabled }, Hit::Set(2), t);
-        y = r.b() + 24.0;
+        y = r.b() + 8.0;
+        // while we are the default: File Explorer windows opened any other way (taskbar, Start, other apps) come here
+        if any {
+            let r = Rect::new(lx, y, colw, 52.0);
+            self.set_card(r, t);
+            self.set_row(r.x, r.y, r.w, 52.0, 0xE8A7, "Catch File Explorer windows", "Taskbar, Start and \"Show in folder\" open here too", true, t);
+            self.toggle(Rect::new(r.r() - 16.0 - 40.0, r.y, 40.0, 52.0), fmcore::defaultfm::catch_explorer(), Hit::Set(58), t);
+            y = r.b() + 8.0;
+        }
+        y += 16.0;
         // start page
         y = self.set_section(lx, y, colw, "Start", t);
         let dw = 168.0f32.min(colw * 0.45);

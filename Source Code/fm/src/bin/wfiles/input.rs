@@ -4158,9 +4158,13 @@ impl App {
             1 => {
                 let exe = std::env::current_exe().unwrap_or_default();
                 match fmcore::defaultfm::set(&exe) {
-                    // one short hint: the taskbar's File Explorer button cannot be redirected, a pin of ours can
-                    Ok(()) => self.toast("Set as default. Tip: pin Rust File Explorer to the taskbar in place of File Explorer", "", false),
+                    Ok(()) => self.toast("Set as default. File Explorer windows open here from now on", "", false),
                     Err(e) => self.toast_err(&e),
+                }
+            }
+            58 => {
+                if let Err(e) = fmcore::defaultfm::set_catch_explorer(!fmcore::defaultfm::catch_explorer()) {
+                    self.toast_err(&e);
                 }
             }
             2 => match fmcore::defaultfm::restore() {

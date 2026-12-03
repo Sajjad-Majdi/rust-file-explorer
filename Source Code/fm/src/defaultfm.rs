@@ -26,6 +26,20 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 use windows::core::PCWSTR;
 
+/// This app's own per-user switches (not a Classes key, so `restore` keeps them).
+const PREFS: &str = r"Software\RustFileExplorer";
+
+/// "Catch File Explorer windows": while we are the default, the Win+E helper closes every new File Explorer window
+/// that shows a folder, This PC, Home or the Recycle Bin and opens it here (the taskbar button, Start's File Explorer,
+/// apps running explorer.exe, "Show in folder"). On unless turned off in Settings.
+pub fn catch_explorer() -> bool {
+    get_value(PREFS, "CatchExplorer").is_none_or(|v| v.trim() != "0")
+}
+
+pub fn set_catch_explorer(on: bool) -> Res<()> {
+    set_value(PREFS, "CatchExplorer", if on { "1" } else { "0" })
+}
+
 /// The real per-user classes root.
 pub const CLASSES: &str = r"Software\Classes";
 /// This PC and Recycle Bin (desktop icons, "shell:" names).
