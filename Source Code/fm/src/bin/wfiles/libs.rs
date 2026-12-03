@@ -580,7 +580,8 @@ impl App {
             let (g, _) = lib_glyph(l.look());
             self.gfx.glyph(g, Rect::new(r.x + 16.0, ry, 20.0, 60.0), 18.0, lib_color(l.look(), t));
             let bx = r.r() - 16.0 - 32.0 * 2.0 - 4.0;
-            let tw = bx - 12.0 - (r.x + 50.0);
+            // the user's own libraries have one more button (Remove) left of the pencil
+            let tw = bx - if l.built_in() { 12.0 } else { 56.0 } - (r.x + 50.0);
             self.gfx.text(&l.name, Rect::new(r.x + 50.0, ry + 11.0, tw, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
             let mut sub = libs::exts_short(&l.exts, 12);
             match l.paths.len() {
@@ -589,17 +590,14 @@ impl App {
                 n => sub = format!("{sub}  \u{00B7}  {n} folders"),
             }
             self.gfx.text(&sub, Rect::new(r.x + 50.0, ry + 31.0, tw, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
-            // built-in: Edit + an on/off switch; the user's own: Edit + Remove
-            if l.built_in() {
-                self.icon_btn(Rect::new(bx - 12.0, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
-                let sr = Rect::new(bx + 28.0, ry + 14.0, 40.0, 32.0);
-                self.toggle(sr, !l.hidden, Hit::LibSet(4, i), t);
-                self.hit(sr, Hit::LibSet(4, i));
-            } else {
-                // same columns as the built-in rows: pencil, then the bin centred under the switch
-                self.icon_btn(Rect::new(bx - 12.0, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
-                self.icon_btn(Rect::new(bx + 32.0, ry + 14.0, 32.0, 32.0), 0xE74D, 14.0, t.text2, Hit::LibSet(1, i), R_CTRL, t);
+            // every library: Edit + an on/off switch (off: kept, not shown); the user's own also have Remove
+            if !l.built_in() {
+                self.icon_btn(Rect::new(bx - 52.0, ry + 14.0, 32.0, 32.0), 0xE74D, 14.0, t.text2, Hit::LibSet(1, i), R_CTRL, t);
             }
+            self.icon_btn(Rect::new(bx - 12.0, ry + 14.0, 32.0, 32.0), 0xE70F, 14.0, t.text2, Hit::LibSet(0, i), R_CTRL, t);
+            let sr = Rect::new(bx + 28.0, ry + 14.0, 40.0, 32.0);
+            self.toggle(sr, !l.hidden, Hit::LibSet(4, i), t);
+            self.hit(sr, Hit::LibSet(4, i));
         }
         let by = r.y + rows_h;
         if !all.is_empty() {
@@ -705,13 +703,16 @@ impl App {
         }
     }
 
-    /// The menu of a library (sidebar row or This PC tile): Open, Open in new tab, Edit, Remove.
+    /// The menu of a library (sidebar row or This PC tile): Open, Open in new tab, Edit, Turn off, Remove.
     pub fn lib_menu(&mut self, id: &str, x: f32, y: f32) {
         self.menu_gen += 1;
         let mut o = MItem::new("Open", 0xE8E5, Act::SideOpen);
         o.bold = true;
-        let last = if libs::get(id).is_some_and(|l| l.built_in()) { MItem::new("Turn off library", 0xE7E8, Act::LibRemove) } else { MItem::new("Remove library", 0xE74D, Act::LibRemove) };
-        let items = vec![o, MItem::new("Open in new tab", 0xE8A7, Act::SideNewTab), MItem::new("Edit library", 0xE70F, Act::LibEdit).sep(), last];
+        let mut items = vec![o, MItem::new("Open in new tab", 0xE8A7, Act::SideNewTab), MItem::new("Edit library", 0xE70F, Act::LibEdit).sep(), MItem::new("Turn off library", 0xE7E8, Act::LibHide)];
+        // the user's own libraries can also be removed (a built-in one is only turned off)
+        if !libs::get(id).is_some_and(|l| l.built_in()) {
+            items.push(MItem::new("Remove library", 0xE74D, Act::LibRemove));
+        }
         self.menu_side = Some(Loc::Lib(id.to_string(), None));
         self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
     }
