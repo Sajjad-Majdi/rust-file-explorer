@@ -155,7 +155,8 @@ pub fn grid_cols(list: Rect, z: f32, g: f32) -> usize {
     (((list.w - 40.0 + sx) / (grid_tile(z, g).0 + sx)).floor() as usize).max(1)
 }
 
-/// This PC page: drive tiles, then the pinned folders, both in a wrapping grid.
+/// This PC page: its sections (Drives, Libraries, Pinned, Recent; each can be turned off in Settings), one after
+/// the other, their tiles in a wrapping grid. A section with no tiles takes no room.
 #[derive(Clone, Copy, Debug)]
 pub struct PcLay {
     pub tw: f32,
@@ -163,13 +164,31 @@ pub struct PcLay {
     pub n_d: usize,
     /// library tiles (after the drives)
     pub n_l: usize,
+    /// pinned folders (after the libraries); the rest are recent items
+    pub n_p: usize,
     pub head_l: f32,
     pub y_l: f32,
     pub head_d: f32,
     pub y_d: f32,
     pub head_p: f32,
     pub y_p: f32,
+    pub head_r: f32,
+    pub y_r: f32,
     pub h: f32,
+}
+
+/// The This PC sections stacked from the top: for (tile count, tile height) of each, its (title y, first tile y),
+/// and the content's height. `cols` tiles to a row.
+pub fn pc_sections(counts: [(usize, f32); 4], cols: usize) -> ([(f32, f32); 4], f32) {
+    let mut y = 10.0;
+    let mut out = [(0.0, 0.0); 4];
+    for (k, (n, th)) in counts.into_iter().enumerate() {
+        out[k] = (y, y + 34.0);
+        if n > 0 {
+            y += 34.0 + n.div_ceil(cols.max(1)) as f32 * (th + 8.0) + 14.0;
+        }
+    }
+    (out, y - 2.0)
 }
 pub const PC_TILE_D: f32 = 68.0;
 pub const PC_TILE_P: f32 = 56.0;
@@ -178,21 +197,16 @@ pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let rows = a.tabs[t].panes[p].rows();
     let n_d = rows.iter().take_while(|i| i.kind == crate::ficons::Kind::Drive).count();
     let n_l = rows.iter().skip(n_d).take_while(|i| lib_tile_id(&i.path).is_some()).count();
-    let n_p = rows.len() - n_d - n_l;
+    // the pinned folders come before the recent items (which never repeat a pinned folder)
+    let pinned = |p: &std::path::Path| a.side.iter().any(|(_, _, _, l)| matches!(l, Loc::Folder(d) if d.as_path() == p));
+    let n_p = if a.look.pc_pinned { rows.iter().skip(n_d + n_l).take_while(|i| pinned(&i.path)).count() } else { 0 };
+    let n_r = rows.len() - n_d - n_l - n_p;
     let avail = (list.w - 40.0).max(120.0);
     // the tiles share the whole width (no empty band on the right)
     let cols = (((avail + 12.0) / (260.0 + 12.0)).floor() as usize).max(1);
     let tw = (avail + 12.0) / cols as f32 - 12.0;
-    let head_d = 10.0;
-    let y_d = head_d + 34.0;
-    let rows_d = n_d.div_ceil(cols);
-    let head_l = y_d + rows_d as f32 * (PC_TILE_D + 8.0) + 14.0;
-    let y_l = head_l + 34.0;
-    let head_p = if n_l == 0 { head_l } else { y_l + n_l.div_ceil(cols) as f32 * (PC_TILE_P + 8.0) + 14.0 };
-    let y_p = head_p + 34.0;
-    let rows_p = n_p.div_ceil(cols);
-    let h = if n_p == 0 { head_p } else { y_p + rows_p as f32 * (PC_TILE_P + 8.0) + 12.0 };
-    PcLay { tw, cols, n_d, n_l, head_l, y_l, head_d, y_d, head_p, y_p, h }
+    let ([(head_d, y_d), (head_l, y_l), (head_p, y_p), (head_r, y_r)], h) = pc_sections([(n_d, PC_TILE_D), (n_l, PC_TILE_P), (n_p, PC_TILE_P), (n_r, PC_TILE_P)], cols);
+    PcLay { tw, cols, n_d, n_l, n_p, head_l, y_l, head_d, y_d, head_p, y_p, head_r, y_r, h }
 }
 
 /// Rect of item `i` in content coordinates: window x, y from the top of the list content (scroll not applied).
@@ -205,8 +219,10 @@ pub fn item_rect(a: &App, t: usize, p: usize, i: usize) -> Rect {
             (i, l.y_d, PC_TILE_D)
         } else if i < l.n_d + l.n_l {
             (i - l.n_d, l.y_l, PC_TILE_P)
-        } else {
+        } else if i < l.n_d + l.n_l + l.n_p {
             (i - l.n_d - l.n_l, l.y_p, PC_TILE_P)
+        } else {
+            (i - l.n_d - l.n_l - l.n_p, l.y_r, PC_TILE_P)
         };
         return Rect::new(list.x + 20.0 + (k % l.cols) as f32 * (l.tw + 12.0), y0 + (k / l.cols) as f32 * (th + 8.0), l.tw, th);
     }
@@ -1598,16 +1614,13 @@ impl App {
         };
         let pl = if pc { Some(pc_lay(self, cur, p, list)) } else { None };
         if let Some(l) = pl {
-            // section titles of the This PC page
-            let hy = list.y + l.head_d - scroll + dy;
-            self.gfx.text("Drives", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
-            if l.n_l > 0 {
-                let hy = list.y + l.head_l - scroll + dy;
-                self.gfx.text("Libraries", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
-            }
-            if l.n_d + l.n_l < n {
-                let hy = list.y + l.head_p - scroll + dy;
-                self.gfx.text("Pinned", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
+            // section titles of the This PC page (a section with nothing in it has none)
+            let n_r = n - l.n_d - l.n_l - l.n_p;
+            for (title, head, count) in [("Drives", l.head_d, l.n_d), ("Libraries", l.head_l, l.n_l), ("Pinned", l.head_p, l.n_p), ("Recent", l.head_r, n_r)] {
+                if count > 0 {
+                    let hy = list.y + head - scroll + dy;
+                    self.gfx.text(title, Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
+                }
             }
         }
         // the shelves' titles (File view on shelves): fold arrow, folder name, how many files; a click folds it
@@ -1674,7 +1687,8 @@ impl App {
                 } else if i < l.n_d + l.n_l {
                     self.paint_lib_tile(r, it, t);
                 } else {
-                    self.item_icon_a(&it.path, &it.name, true, it.attrs, it.modified, Kind::Folder, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), t);
+                    // a pinned folder, or a recent folder or file
+                    self.item_icon_a(&it.path, &it.name, it.is_dir, it.attrs, it.modified, it.kind, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), t);
                     self.gfx.text(&it.name, Rect::new(r.x + 56.0, r.y + 9.0, r.w - 66.0, 20.0), Font::Ui, fs, 400, Align::Left, t.text);
                     self.gfx.text(&it.folder, Rect::new(r.x + 56.0, r.y + 29.0, r.w - 66.0, 18.0), Font::Ui, fs2, 400, Align::Left, t.text3);
                 }
@@ -2601,7 +2615,8 @@ impl App {
         y = r.b() + 24.0;
         // what the sidebar shows, and the columns of the Details view
         for (head, rows) in [
-            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29)]),
+            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29), (0xE90C, "Floating sidebar", lk.side_float, 38)]),
+            ("This PC", vec![(0xEDA2u32, "Drives", lk.pc_drives, 54u8), (0xE8F1, "Libraries", lk.pc_libs, 55), (0xE718, "Pinned", lk.pc_pinned, 56), (0xE81C, "Recent", lk.pc_recent, 57)]),
             ("Columns", vec![(0xE787, "Date modified", lk.col_date, 30), (0xE8EC, "Type", lk.col_type, 31), (0xE9A6, "Size", lk.col_size, 32)]),
         ] {
             y = self.set_section(lx, y, colw, head, t);
@@ -3829,5 +3844,25 @@ pub fn menu_glyph(verb: &str, label: &str) -> u32 {
         0xE724 // send
     } else {
         0xEA86 // puzzle: a verb some extension added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_pc_sections_skip_the_empty_ones() {
+        // 3 drives in 2 columns (2 rows), no libraries, 1 pinned folder, no recent items
+        let (s, h) = pc_sections([(3, PC_TILE_D), (0, PC_TILE_P), (1, PC_TILE_P), (0, PC_TILE_P)], 2);
+        assert_eq!(s[0], (10.0, 44.0));
+        let after_drives = 44.0 + 2.0 * (PC_TILE_D + 8.0) + 14.0;
+        // the empty Libraries section takes no room: Pinned starts where it would have
+        assert_eq!(s[1].0, after_drives);
+        assert_eq!(s[2].0, after_drives);
+        assert_eq!(h, after_drives + 34.0 + PC_TILE_P + 8.0 + 14.0 - 2.0);
+        // only recent items (drives turned off)
+        let (s, _) = pc_sections([(0, PC_TILE_D), (0, PC_TILE_P), (0, PC_TILE_P), (4, PC_TILE_P)], 2);
+        assert_eq!(s[3], (10.0, 44.0));
     }
 }

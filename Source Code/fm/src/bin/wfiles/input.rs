@@ -1883,8 +1883,11 @@ impl App {
                     self.lib_side_click(i);
                 }
             }
-            Hit::SideGroup(_) => {
-                self.side_press(h, x, y);
+            // a click folds or opens the group (on release, when it did not become a drag)
+            Hit::SideGroup(id) => {
+                if !self.side_press(h, x, y) {
+                    self.side_fold(id);
+                }
             }
             // its own place first: the button sits inside the Recycle Bin row (the row itself would open the bin)
             Hit::SideBinEmpty => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
@@ -4215,6 +4218,12 @@ impl App {
             28 => self.look.show_drives = !self.look.show_drives,
             29 => self.look.show_recent = !self.look.show_recent,
             37 => self.look.show_libs = !self.look.show_libs,
+            38 => self.look.side_float = !self.look.side_float,
+            // the groups of the This PC page
+            54 => self.look.pc_drives = !self.look.pc_drives,
+            55 => self.look.pc_libs = !self.look.pc_libs,
+            56 => self.look.pc_pinned = !self.look.pc_pinned,
+            57 => self.look.pc_recent = !self.look.pc_recent,
             30 => self.look.col_date = !self.look.col_date,
             31 => self.look.col_type = !self.look.col_type,
             32 => self.look.col_size = !self.look.col_size,
@@ -4260,7 +4269,7 @@ impl App {
             _ => {}
         }
         // 53: a click or drag in the colour field ends (it already showed live; now it is saved)
-        if (20..=53).contains(&k) {
+        if (20..=57).contains(&k) {
             self.look_changed();
         }
         self.invalidate();

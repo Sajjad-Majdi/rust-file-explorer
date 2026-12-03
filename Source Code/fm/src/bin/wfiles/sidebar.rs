@@ -12,7 +12,7 @@ use crate::gfx::{Align, C, Font, Rect};
 use crate::libs::lib_color;
 use crate::model::*;
 use crate::motion::Follow;
-use crate::theme::{R_CTRL, R_SMALL, Theme};
+use crate::theme::{R_CARD, R_CTRL, R_SMALL, Theme};
 use fmcore::sideorder::{self as so, SideOrder};
 use serde_json::json;
 use std::collections::HashMap;
@@ -50,6 +50,9 @@ impl Grp {
     }
     pub fn id(self) -> u8 {
         self as u8
+    }
+    pub fn from_id(id: u8) -> Option<Grp> {
+        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent].into_iter().find(|g| g.id() == id)
     }
     /// Can its items be moved? (Recent is a history, newest first.)
     pub fn sortable(self) -> bool {
@@ -180,6 +183,22 @@ fn moved_vec<T: Clone>(v: &[T], from: usize, to: usize) -> Vec<T> {
     out
 }
 
+/// How far a group's rows sit to the right of its header in the full sidebar.
+pub const SIDE_INDENT: f32 = 12.0;
+/// The floating sidebar: its card's margin from the window's edges.
+pub const SIDE_MARGIN: f32 = 8.0;
+
+/// Where the full sidebar's card is (floating) or its whole column (not floating): `top` is the content's top,
+/// `sw` the sidebar's width, `h` the window's height. Returns (card, inner padding).
+pub fn side_card(float: bool, top: f32, sw: f32, h: f32) -> (Rect, f32) {
+    if float {
+        let m = SIDE_MARGIN;
+        (Rect::new(m, top + 2.0, (sw - m - 4.0).max(0.0), (h - top - 2.0 - m).max(0.0)), 4.0)
+    } else {
+        (Rect::new(0.0, top, sw, (h - top).max(0.0)), 6.0)
+    }
+}
+
 /// The rail: a divider below every group but the last.
 fn rail_tails(groups: &mut [Group]) {
     let n = groups.len();
@@ -210,6 +229,11 @@ impl App {
                 _ => vec![],
             };
             if rows.is_empty() {
+                continue;
+            }
+            // a folded group keeps its header (click it to open the group again); the rail always shows every row
+            if !rail && self.look.side_folded.iter().any(|f| f == g.name()) {
+                out.push(Group { g, head, rows: vec![], tail });
                 continue;
             }
             let rows = match self.sb.order.list(g.name()) {
@@ -454,16 +478,25 @@ impl App {
 
     pub fn paint_side(&mut self, t: &Theme) {
         let sw = if self.side_overlay() { self.look.side_w } else { self.side_w() };
-        let x = 6.0;
-        let w = sw - 12.0;
-        let mut y = self.top() + 8.0;
+        // floating: a card with a margin from the window's edges (not over the content, where it is a panel already)
+        let float = self.look.side_float && !self.side_overlay();
+        let (card, pad) = side_card(float, self.top(), sw, self.h);
+        if float {
+            self.gfx.shadow(card, R_CARD, 0.0, 2.0, if t.dark { 0.28 } else { 0.06 });
+            self.gfx.fill_round(card, R_CARD, t.layer.a(self.panel_alpha().max(0.6)));
+            self.gfx.stroke_round(card, R_CARD, t.stroke, 1.0);
+        }
+        let x = card.x + pad;
+        let w = card.w - 2.0 * pad;
+        let mut y = card.y + if float { 4.0 } else { 8.0 };
         // the menu button: collapse to icons (remembered), or close the overlay
         // collapse (or close the overlay): E8A0 reads as an arrow into the edge
         self.icon_btn(Rect::new(x, y, 40.0, 32.0), 0xE8A0, 16.0, t.text2, Hit::Side(usize::MAX), R_CTRL, t);
         y += 38.0;
-        let bottom_limit = self.h - 8.0 - 32.0 - 8.0;
+        let settings_y = card.b() - if float { 4.0 } else { 8.0 } - 32.0;
+        let bottom_limit = settings_y - 8.0;
         // everything between the toggle and Settings scrolls (wheel / touchpad with momentum); nothing is dropped
-        let area = Rect::new(0.0, y - 2.0, sw, (bottom_limit - y + 2.0).max(0.0));
+        let area = Rect::new(card.x, y - 2.0, card.w, (bottom_limit - y + 2.0).max(0.0));
         self.side_area = area;
         self.side_edge_scroll(area, false);
         y -= self.rail_scroll;
@@ -499,7 +532,7 @@ impl App {
                 if lifted.as_ref().is_some_and(|l| *l == What::Item(g.g, row.key.clone())) {
                     continue;
                 }
-                let r = Rect::new(x, gy + offs[gi][ri], w, row.h);
+                let r = Rect::new(x + SIDE_INDENT, gy + offs[gi][ri], w - SIDE_INDENT, row.h);
                 if self.side_row(r, row.hit, fs, t) {
                     reveal = Some(r);
                 }
@@ -524,7 +557,7 @@ impl App {
                         self.lift_card(card, k, t);
                         self.side_head(g.g, Rect::new(x, gy, w, g.head), false, t);
                         for (ri, row) in g.rows.iter().enumerate() {
-                            self.side_row(Rect::new(x, gy + offs[gi][ri], w, row.h), row.hit, fs, t);
+                            self.side_row(Rect::new(x + SIDE_INDENT, gy + offs[gi][ri], w - SIDE_INDENT, row.h), row.hit, fs, t);
                         }
                         self.gfx.pop_xf();
                     }
@@ -534,7 +567,7 @@ impl App {
                         && let Some(ri) = shown[gi].rows.iter().position(|r| r.key == *key)
                     {
                         let row = &shown[gi].rows[ri];
-                        let r = Rect::new(x, origin + tops_now[gi] + offs[gi][ri], w, row.h);
+                        let r = Rect::new(x + SIDE_INDENT, origin + tops_now[gi] + offs[gi][ri], w - SIDE_INDENT, row.h);
                         self.lift_card(r, k, t);
                         self.side_row(r, row.hit, fs, t);
                         self.gfx.pop_xf();
@@ -545,7 +578,7 @@ impl App {
         self.gfx.unclip();
         let content = 36.0 + shown.iter().map(|g| g.h()).sum::<f32>() + 4.0;
         self.side_scrolled(area, content, reveal);
-        let r = Rect::new(x, self.h - 8.0 - 32.0, w, 32.0);
+        let r = Rect::new(x, settings_y, w, 32.0);
         let sel = self.pane().loc == Loc::Settings;
         self.nav_bg(r, sel, Hit::SideSettings, t);
         self.gfx.glyph(0xE713, Rect::new(r.x + 10.0, r.y, 16.0, r.h), 16.0, t.text2);
@@ -554,16 +587,23 @@ impl App {
         // the edge: drag to resize (double-click: default width)
         let er = Rect::new(sw - 4.0, self.top(), 8.0, self.h - self.top());
         let ek = if self.side_drag.is_some() { 1.0 } else { self.hk(Hit::SideEdge) };
-        self.gfx.fill(Rect::new(sw - 1.0, self.top(), 2.0, self.h - self.top()), t.accent.a(0.6 * ek));
+        let ex = if float { card.r() + 1.0 } else { sw - 1.0 };
+        self.gfx.fill(Rect::new(ex, card.y, 2.0, card.h), t.accent.a(0.6 * ek));
         self.hit(er, Hit::SideEdge);
     }
 
-    /// A group's header: its name (the handle that moves the whole group).
+    /// A group's header: its name and a chevron (a click folds or opens the group; the handle that moves the
+    /// whole group).
     fn side_head(&mut self, g: Grp, r: Rect, hit: bool, t: &Theme) {
         let h = Hit::SideGroup(g.id());
         let hr = Rect::new(r.x, r.y + 4.0, r.w, r.h - 6.0);
-        self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * 0.6 * self.hk(h)));
-        self.gfx.text(g.title(), Rect::new(r.x + 12.0, r.y + 10.0, r.w - 12.0, 18.0), Font::Ui, 12.0, 600, Align::Left, t.text3);
+        let hk = self.hk(h);
+        self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * 0.6 * hk));
+        self.gfx.text(g.title(), Rect::new(r.x + 12.0, r.y + 10.0, r.w - 40.0, 18.0), Font::Ui, 12.0, 600, Align::Left, t.text3);
+        // down when open, right when folded; faint until the pointer is on the header, always shown when folded
+        let folded = self.look.side_folded.iter().any(|f| f == g.name());
+        let a = if folded { 1.0 } else { 0.45 + 0.55 * hk };
+        self.gfx.glyph(if folded { 0xE76C } else { 0xE70D }, Rect::new(r.r() - 30.0, hr.y, 22.0, hr.h), 10.0, t.text3.a(t.text3.3 * a));
         if hit {
             self.hit(hr, h);
         }
@@ -695,15 +735,23 @@ impl App {
         if self.side_hidden() {
             return;
         }
-        let x = 6.0;
-        let mut y = self.top() + 8.0;
+        let float = self.look.side_float;
+        let x = if float { SIDE_MARGIN + 4.0 } else { 6.0 };
+        if float {
+            let card = Rect::new(SIDE_MARGIN, self.top() + 2.0, 48.0, (self.h - self.top() - 2.0 - SIDE_MARGIN).max(0.0));
+            self.gfx.shadow(card, R_CARD, 0.0, 2.0, if t.dark { 0.28 } else { 0.06 });
+            self.gfx.fill_round(card, R_CARD, t.layer.a(self.panel_alpha().max(0.6)));
+            self.gfx.stroke_round(card, R_CARD, t.stroke, 1.0);
+        }
+        let bottom = self.h - if float { SIDE_MARGIN + 4.0 } else { 8.0 };
+        let mut y = self.top() + if float { 6.0 } else { 8.0 };
         let r = Rect::new(x, y, 40.0, 36.0);
         // the menu button: full sidebar / rail
         // expand: E89F reads as an arrow out of the edge
         self.icon_btn(r, 0xE89F, 16.0, t.text2, Hit::Side(usize::MAX), R_CTRL, t);
         y += 38.0;
         // everything between the menu button and Settings scrolls when the window is short (nothing is dropped)
-        let limit = self.h - 8.0 - 40.0;
+        let limit = bottom - 40.0;
         let area = Rect::new(0.0, y, x + 46.0, (limit - y).max(0.0));
         self.side_area = area;
         self.side_edge_scroll(area, true);
@@ -729,7 +777,8 @@ impl App {
             self.hit(r, Hit::SideThisPc);
         }
         let origin = y + 38.0;
-        let (shown, tops_now, offs) = self.side_frame(true, origin, area, RAIL_W);
+        let rw = self.side_w();
+        let (shown, tops_now, offs) = self.side_frame(true, origin, area, rw);
         let lifted = self.side_lifted(true);
         for (gi, g) in shown.iter().enumerate() {
             let gy = origin + tops_now[gi];
@@ -778,7 +827,7 @@ impl App {
         if self.rail_scroll < max - 0.5 {
             self.gfx.glyph(0xE70D, Rect::new(x, area.b() - 8.0, 40.0, 10.0), 8.0, t.text3);
         }
-        let r = Rect::new(x, self.h - 8.0 - 36.0, 40.0, 36.0);
+        let r = Rect::new(x, bottom - 36.0, 40.0, 36.0);
         let sel = self.pane().loc == Loc::Settings;
         self.nav_bg(r, sel, Hit::SideSettings, t);
         self.gfx.glyph(0xE713, r, 16.0, t.text2);
@@ -850,6 +899,7 @@ impl App {
             match d.hit {
                 Hit::Side(i) => self.side_click(i),
                 Hit::SideLib(i) => self.lib_side_click(i),
+                Hit::SideGroup(id) => self.side_fold(id),
                 _ => {}
             }
             return true;
@@ -862,6 +912,15 @@ impl App {
         }
         self.side_settle(d);
         true
+    }
+
+    /// Fold a sidebar group to its header, or open it again (remembered in the settings).
+    pub fn side_fold(&mut self, id: u8) {
+        let Some(g) = Grp::from_id(id) else { return };
+        let was = self.look.side_folded.iter().any(|f| f == g.name());
+        self.look.set(if was { "unfold" } else { "fold" }, g.name());
+        self.look_changed();
+        self.invalidate();
     }
 
     /// Esc, a right-click or a lost capture during a drag: the block goes back to its place.
@@ -991,6 +1050,16 @@ mod tests {
         assert_eq!(tops(&m), vec![0.0, 132.0, 352.0]);
         assert_eq!(moved_vec(&[1, 2, 3], 0, 9), vec![2, 3, 1]);
         assert_eq!(moved_vec(&[1, 2, 3], 7, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn floating_card_keeps_a_margin() {
+        let (c, pad) = side_card(true, 100.0, 260.0, 800.0);
+        assert_eq!((c.x, c.y, c.r(), c.b(), pad), (SIDE_MARGIN, 102.0, 256.0, 800.0 - SIDE_MARGIN, 4.0));
+        let (c, pad) = side_card(false, 100.0, 260.0, 800.0);
+        assert_eq!((c.x, c.y, c.w, c.h, pad), (0.0, 100.0, 260.0, 700.0, 6.0));
+        assert_eq!(Grp::from_id(Grp::Pinned.id()), Some(Grp::Pinned));
+        assert_eq!(Grp::from_id(9), None);
     }
 
     #[test]

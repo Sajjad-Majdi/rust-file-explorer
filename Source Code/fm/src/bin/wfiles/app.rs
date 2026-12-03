@@ -29,6 +29,8 @@ pub const BAR_H: f32 = 48.0;
 /// the command bar under the address bar (Settings > Layout > Toolbar: Command bar)
 pub const CMD_H: f32 = 44.0;
 pub const RAIL_W: f32 = 52.0;
+/// At most this many recent items on the This PC page.
+pub const PC_RECENT_MAX: usize = 12;
 pub const STATUS_H: f32 = 30.0;
 pub const HEADER_H: f32 = 34.0;
 pub const ROW2_H: f32 = 46.0;
@@ -1055,7 +1057,8 @@ impl App {
         if self.side_hidden() {
             0.0
         } else if self.rail() {
-            RAIL_W
+            // the floating rail: its card has a margin on the left
+            if self.look.side_float { RAIL_W + 4.0 } else { RAIL_W }
         } else {
             self.look.side_w
         }
@@ -1387,8 +1390,9 @@ impl App {
                 });
             }
             Loc::ThisPc => {
-                let items = self
-                    .drives
+                // the sections the user keeps on this page (Settings > Personalize > This PC)
+                let drives: &[_] = if self.look.pc_drives { &self.drives } else { &[] };
+                let items = drives
                     .iter()
                     .map(|d| {
                         Item {
@@ -1408,10 +1412,12 @@ impl App {
                     })
                     .collect::<Vec<Item>>();
                 let mut items = items;
-                items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
-                if self.look.show_pinned {
-                    let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
-                    for (name, dir) in pins {
+                if self.look.pc_libs {
+                    items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
+                }
+                let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
+                if self.look.pc_pinned {
+                    for (name, dir) in pins.clone() {
                         let (attrs, modified) = self.dir_attrs(&dir);
                         {
                             items.push(Item {
@@ -1429,6 +1435,33 @@ impl App {
                                 count: 0,
                             });
                         }
+                    }
+                }
+                // recently opened items that are still there (a pinned folder shown above is not repeated)
+                if self.look.pc_recent {
+                    let pc_pinned = self.look.pc_pinned;
+                    let shown_pin = |t: &std::path::Path| pc_pinned && pins.iter().any(|(_, d)| d.as_path() == t);
+                    let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(PC_RECENT_MAX).cloned().collect();
+                    for r in recent {
+                        let target = PathBuf::from(&r.target);
+                        if shown_pin(&target) || items.iter().any(|i| i.path == target) {
+                            continue;
+                        }
+                        let (attrs, modified) = if r.is_dir { self.dir_attrs(&target) } else { (0, 0) };
+                        items.push(Item {
+                            name: r.name.clone(),
+                            path: target.clone(),
+                            is_dir: r.is_dir,
+                            size: None,
+                            modified,
+                            attrs,
+                            kind: if r.is_dir { crate::ficons::Kind::Folder } else { crate::ficons::kind_of(&r.name, false) },
+                            folder: target.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                            hl: vec![],
+                            recycled: None,
+                            empty: false,
+                            count: 0,
+                        });
                     }
                 }
                 self.post(Msg::Listed { tab: tab_id, pane: p, seq, res: Ok(items), ms: 0.0 });
