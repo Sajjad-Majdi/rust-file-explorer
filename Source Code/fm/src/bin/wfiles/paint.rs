@@ -791,7 +791,14 @@ impl App {
             return (0.0, 0.0, 0.0, 0.0);
         }
         let this_pc = self.pane().loc == Loc::ThisPc;
-        let cleanup = if this_pc { self.toolbar_action_width("Clean up") } else { 0.0 };
+        // the first button: Clean up on This PC, Empty Recycle Bin in the Recycle Bin
+        let cleanup = if this_pc {
+            self.toolbar_action_width("Clean up")
+        } else if self.pane().loc == Loc::RecycleBin {
+            self.toolbar_action_width("Empty Recycle Bin")
+        } else {
+            0.0
+        };
         let new = if this_pc || self.w >= 560.0 { self.toolbar_action_width("New") } else { 0.0 };
         let view = if self.toolbar_compact() { 34.0 } else { 53.0 };
         // inside a library: its settings, next to Quick settings
@@ -897,6 +904,7 @@ impl App {
         // a DVD / mounted ISO folder: nothing to make, cut, paste, rename or delete there
         let ro = loc.path().is_some_and(|p| self.read_only_at(p)) || pane.selected().iter().any(|i| self.read_only_at(&i.path));
         let bin = loc == Loc::RecycleBin;
+        let bin_full = bin && !pane.rows().is_empty();
         let page = matches!(loc, Loc::Settings | Loc::Cleanup);
         let nsel = pane.sel.len();
         let files_only = nsel > 0 && pane.selected().iter().all(|i| !i.is_dir);
@@ -943,6 +951,16 @@ impl App {
             sep(self, &mut x);
             let cw = self.toolbar_action_width("Clean up");
             self.toolbar_action(Rect::new(x, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true, Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            x += cw + 4.0;
+        }
+        // the Recycle Bin page: Empty Recycle Bin and Restore the selected items (as in Explorer)
+        if bin {
+            sep(self, &mut x);
+            let cw = self.toolbar_action_width("Empty Recycle Bin");
+            self.toolbar_action(Rect::new(x, y, cw, 32.0), "Empty Recycle Bin", 0xE74D, bin_full, Hit::Cmd(8), t);
+            x += cw + 4.0;
+            let cw = self.toolbar_action_width("Restore");
+            self.toolbar_action(Rect::new(x, y, cw, 32.0), "Restore", 0xE777, nsel > 0, Hit::Cmd(9), t);
             x += cw + 4.0;
         }
         sep(self, &mut x);
@@ -1003,8 +1021,13 @@ impl App {
         let mut nx = o.r() + 10.0;
         let (cw, nw, sw, vw) = self.toolbar_widths();
         if cw > 0.0 {
-            self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true,
-                Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            if self.pane().loc == Loc::RecycleBin {
+                let full = !self.pane().rows().is_empty();
+                self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Empty Recycle Bin", 0xE74D, full, Hit::Cmd(8), t);
+            } else {
+                self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true,
+                    Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            }
             nx += cw + 4.0;
         }
         if nw > 0.0 {

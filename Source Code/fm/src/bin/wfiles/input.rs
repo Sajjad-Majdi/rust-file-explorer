@@ -101,7 +101,7 @@ impl App {
             Hit::SideBinEmpty => "Empty Recycle Bin".to_string(),
             Hit::Shelf(p, k) => self.tab().panes.get(p)?.shelves.get(k)?.path.clone(),
             Hit::SortBtn => "Sort".to_string(),
-            Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)"][k.min(7) as usize].to_string(),
+            Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)", "Empty Recycle Bin", "Restore the selected items"][k.min(9) as usize].to_string(),
             Hit::Dp(_) => "Close (Alt+Shift+P)".to_string(),
             Hit::ViewQuick(0) => "Details (Ctrl+Shift+1)".to_string(),
             Hit::ViewQuick(_) => "Grid (Ctrl+Shift+2)".to_string(),
@@ -836,7 +836,7 @@ impl App {
                 self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin));
             }
             Act::TabNew | Act::TabClose | Act::TabCloseOthers | Act::TabCloseRight | Act::TabDuplicate => self.tab_act(a),
-            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove => self.side_act(a),
+            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove | Act::LibHide => self.side_act(a),
             Act::EditUndo | Act::EditCut | Act::EditCopy | Act::EditPaste | Act::EditDelete | Act::EditSelectAll => self.edit_act(a),
             Act::MoreMenu | Act::None => {}
         }
@@ -971,6 +971,11 @@ impl App {
             Act::LibRemove => {
                 if let Loc::Lib(id, _) = loc {
                     self.lib_remove_ask(id);
+                }
+            }
+            Act::LibHide => {
+                if let Loc::Lib(id, _) = loc {
+                    self.lib_set_hidden(&id, true);
                 }
             }
             Act::SideUnpin => {
@@ -1862,6 +1867,10 @@ impl App {
                     let r = self.hits.iter().rev().find(|x| x.1 == h).map(|x| x.0).unwrap_or_default();
                     self.open_drop(DropKind::CmdMore, r, 240.0);
                 }
+                // the Recycle Bin page (enabled only while it has something in it / something is selected)
+                8 if self.pane().loc == Loc::RecycleBin && !self.pane().rows().is_empty() => self.act(Act::EmptyBin),
+                9 if self.pane().loc == Loc::RecycleBin && !self.pane().sel.is_empty() => self.act(Act::Restore),
+                8 | 9 => {}
                 _ => self.act(Act::DetailsPane),
             },
             Hit::Dp(_) => self.act(Act::DetailsPane),

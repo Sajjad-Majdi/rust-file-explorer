@@ -292,6 +292,8 @@ pub enum Act {
     /// a library's menu (the library is App::menu_side): edit it, remove it
     LibEdit,
     LibRemove,
+    /// turn a library off (kept, not shown in the sidebar or on This PC; on again in Settings > Libraries)
+    LibHide,
     /// "More options ›" (the shell's other verbs, Send to)
     MoreMenu,
     /// the menu of a text box (the box is App::menu_field), the EDIT control's own entries
