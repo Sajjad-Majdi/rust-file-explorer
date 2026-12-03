@@ -101,9 +101,11 @@ fn main() {
         if running.is_some() {
             return;
         }
-        // at sign-in: folder keys left pointing at a RustFileExplorer.exe that is gone put Explorer back (restore
-        // also stops this helper and removes its Run value)
-        if fmcore::defaultfm::guard_missing_exe() {
+        // at sign-in: folder keys left pointing at a RustFileExplorer.exe that is gone point to the one next to this
+        // helper (the app was moved or updated), or put Explorer back when there is none (restore also stops this
+        // helper and removes its Run value)
+        let me = std::env::current_exe().unwrap_or_default();
+        if fmcore::defaultfm::guard_for_helper(&me) {
             return;
         }
         let inst = GetModuleHandleW(None).unwrap_or_default();

@@ -203,7 +203,8 @@ pub fn status_in(root: &str) -> Status {
         drives: verb("Drive"),
         win_e: get_value(&format!(r"{root}\{WIN_E}"), MARK).is_some(),
         this_pc: clsid(THIS_PC),
-        win_e_key: root != CLASSES || get_value(RUN, HELPER_NAME).is_some(),
+        // the helper's Run value, and not turned off in Task Manager's Startup apps
+        win_e_key: root != CLASSES || (get_value(RUN, HELPER_NAME).is_some() && !helper_startup_off()),
         explore: ours(&format!(r"{root}\Directory\shell\explore")) && ours(&format!(r"{root}\Drive\shell\explore")),
         menu: menu("Directory") && menu("Drive"),
         folder_class: ["open", "explore", EXPLORER_VERB].iter().all(|v| ours(&format!(r"{root}\Folder\shell\{v}"))),
@@ -214,6 +215,35 @@ pub fn status_in(root: &str) -> Status {
 /// RustFileExplorer.exe takes the key instead. It starts at sign-in from this Run value.
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const HELPER_NAME: &str = "RustFileExplorerWinE";
+
+/// Task Manager's Startup apps keeps its on / off switch here, per Run value (REG_BINARY).
+const STARTUP_APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Startup apps' value says "off" (its first byte is odd: 03 off, 02 / 06 on).
+pub fn startup_flag_off(v: &[u8]) -> bool {
+    v.first().is_some_and(|b| b & 1 == 1)
+}
+
+fn get_binary(path: &str, name: &str) -> Option<Vec<u8>> {
+    let p = wide(path);
+    let n = wide(name);
+    let mut buf = vec![0u8; 64];
+    let mut size = buf.len() as u32;
+    unsafe {
+        let r = RegGetValueW(HKEY_CURRENT_USER, PCWSTR(p.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+    }
+    buf.truncate(size as usize);
+    Some(buf)
+}
+
+/// The Win+E helper is turned off in Task Manager > Startup apps: it no longer starts at sign-in, so Win+E opens
+/// Explorer again after the next restart.
+pub fn helper_startup_off() -> bool {
+    get_binary(STARTUP_APPROVED, HELPER_NAME).is_some_and(|v| startup_flag_off(&v))
+}
 
 fn helper_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     exe.parent().map(|d| d.join("RustFileExplorerWinE.exe")).filter(|p| p.is_file())
@@ -242,17 +272,77 @@ pub fn is_default() -> bool {
     status().folders
 }
 
-/// Make `exe` (full path of RustFileExplorer.exe) the default for folders, drives, Win+E and This PC.
+/// Make `exe` (full path of RustFileExplorer.exe) the default for folders, drives, Win+E and This PC. A click on
+/// "Set as default" is also the user's word that Win+E should work: the helper is turned back on in Startup apps.
 pub fn set(exe: &std::path::Path) -> Res<()> {
+    set_parts(exe, true, true)
+}
+
+/// `startup_on`: turn the helper back on in Startup apps (only on the user's click); `start`: start the helper now.
+fn set_parts(exe: &std::path::Path, startup_on: bool, start: bool) -> Res<()> {
     let r = set_in(CLASSES, exe);
     assoc_changed();
     if r.is_ok()
         && let Some(h) = helper_of(exe)
     {
         set_value(RUN, HELPER_NAME, &format!("\"{}\"", h.display()))?;
-        run_helper(&h, &[]);
+        if startup_on {
+            delete_value(STARTUP_APPROVED, HELPER_NAME);
+        }
+        if start && !helper_startup_off() {
+            run_helper(&h, &[]);
+        }
     }
     r
+}
+
+/// What [`repair`] does at the start of RustFileExplorer.exe, from what it found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Repair {
+    /// not the default (or another copy that exists is): nothing to do
+    Nothing,
+    /// the keys point to an exe that is gone (the app was moved or updated into another folder): they now point
+    /// here, instead of folders opening nowhere or Explorer being put back
+    Repoint,
+    /// this copy is the default but some parts are missing (Windows or another program took them back): set again
+    Fix,
+    /// all set: only make sure the Win+E helper runs
+    Helper,
+}
+
+/// The decision of [`repair`] (pure, for tests): `registered` = the exe our keys run (None: not the default),
+/// `exists` = that exe is there, `same` = it is this exe, `all` = every part is set.
+pub fn repair_plan(registered: bool, exists: bool, same: bool, all: bool) -> Repair {
+    match (registered, exists, same, all) {
+        (false, ..) => Repair::Nothing,
+        (true, false, ..) => Repair::Repoint,
+        (true, true, false, _) => Repair::Nothing,
+        (true, true, true, false) => Repair::Fix,
+        (true, true, true, true) => Repair::Helper,
+    }
+}
+
+/// Keep the user's choice working (called by RustFileExplorer.exe at start): only when the user made this app the
+/// default before. Never makes it the default on its own, never turns the helper back on in Startup apps.
+pub fn repair(exe: &std::path::Path) -> Repair {
+    let Some(reg) = registered_exe() else { return Repair::Nothing };
+    let same = crate::util::path_eq(&reg, exe);
+    let all = same && status().all();
+    let plan = repair_plan(true, reg.is_file(), same, all);
+    match plan {
+        Repair::Repoint | Repair::Fix => {
+            let _ = set_parts(exe, false, true);
+        }
+        Repair::Helper => {
+            if let Some(h) = helper_of(exe)
+                && !helper_startup_off()
+            {
+                run_helper(&h, &[]);
+            }
+        }
+        Repair::Nothing => {}
+    }
+    plan
 }
 
 /// Tell the shell that handlers changed: the running Explorer drops its cached verbs (Win+E kept the old handler
@@ -449,6 +539,18 @@ pub fn guard_missing_exe() -> bool {
     guard_missing_exe_in(CLASSES)
 }
 
+/// The Win+E helper at sign-in: keys left pointing at an exe that is gone point to the RustFileExplorer.exe next to
+/// the helper when there is one (the app was moved or updated); otherwise Explorer is put back. True when it put
+/// Explorer back.
+pub fn guard_for_helper(helper: &std::path::Path) -> bool {
+    let sibling = helper.parent().map(|d| d.join("RustFileExplorer.exe")).filter(|p| p.is_file());
+    match (registered_exe(), sibling) {
+        // (the helper itself is the one running: no second one is started)
+        (Some(reg), Some(app)) if !reg.is_file() => set_parts(&app, false, false).is_err() && guard_missing_exe(),
+        _ => guard_missing_exe(),
+    }
+}
+
 pub fn guard_missing_exe_in(root: &str) -> bool {
     match registered_exe_in(root) {
         Some(exe) if !exe.is_file() => {
@@ -475,6 +577,17 @@ mod tests {
     fn drop_root(r: &str) {
         assert!(r.starts_with(r"Software\RustFileExplorerTest\"));
         delete_tree(r.trim_end_matches(r"\Classes"));
+    }
+
+    #[test]
+    fn repair_keeps_the_users_choice_only() {
+        assert_eq!(repair_plan(false, false, false, false), Repair::Nothing);
+        assert_eq!(repair_plan(true, false, false, false), Repair::Repoint);
+        assert_eq!(repair_plan(true, true, false, false), Repair::Nothing, "another copy that exists stays the default");
+        assert_eq!(repair_plan(true, true, true, false), Repair::Fix);
+        assert_eq!(repair_plan(true, true, true, true), Repair::Helper);
+        assert!(startup_flag_off(&[3, 0, 0, 0]));
+        assert!(!startup_flag_off(&[2, 0, 0, 0]) && !startup_flag_off(&[6]) && !startup_flag_off(&[]));
     }
 
     #[test]

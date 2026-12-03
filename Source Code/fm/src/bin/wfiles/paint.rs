@@ -2442,14 +2442,32 @@ impl App {
         // Default file manager: the text wraps and the buttons go to a second line when the column is narrow, so
         // nothing ever leaves the card
         let st = fmcore::defaultfm::status();
-        let (all, any) = (st.all(), st.parts().iter().any(|p| p.1));
-        let sub = if all {
-            "Rust File Explorer opens folders, This PC and Win+E"
+        let (mut all, any) = (st.all(), st.parts().iter().any(|p| p.1));
+        // another copy of the app (an older folder) is the one Windows runs: Set points it here
+        let other = fmcore::defaultfm::registered_exe().filter(|r| std::env::current_exe().is_ok_and(|me| !fmcore::util::path_eq(r, &me)));
+        let missing: Vec<&str> = st.parts().iter().filter(|p| !p.1).map(|p| match p.0 {
+            "menu" => "the right-click menu",
+            "folders" => "folders",
+            "drives" => "drives",
+            "explore" => "apps that ask to explore",
+            "folder_class" => "special folders",
+            "win_e" => "Win+E",
+            "this_pc" => "This PC",
+            _ => "Win+E at sign-in",
+        }).collect();
+        let sub = if let Some(o) = &other {
+            all = false;
+            format!("Folders open in another copy: {}. Press Set to use this one", o.display())
+        } else if all {
+            "Rust File Explorer opens folders, drives, This PC and Win+E".to_string()
+        } else if any && fmcore::defaultfm::helper_startup_off() && missing == ["Win+E at sign-in"] {
+            "Win+E helper is off in Task Manager > Startup apps. Press Set to turn it on".to_string()
         } else if any {
-            "Partly set: press Set again to add the rest (Win+E)"
+            format!("Partly set ({} missing): press Set again", missing.join(", "))
         } else {
-            "Windows Explorer opens folders and Win+E now"
+            "Windows Explorer opens folders and Win+E now".to_string()
         };
+        let sub = sub.as_str();
         let tx = lx + 70.0;
         let tw = (colw - 70.0 - 16.0).max(40.0);
         let lines = (self.gfx.measure(sub, Font::Ui, 12.0, 400) / tw).ceil().clamp(1.0, 3.0);

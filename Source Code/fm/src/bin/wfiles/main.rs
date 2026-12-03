@@ -64,10 +64,6 @@ fn main() {
     // This PC / Recycle Bin are our own pages, anything else (Control Panel, Network, phones ...) goes to Explorer
     let launch = raw.as_deref().map(fmcore::explorer::classify_here).unwrap_or(fmcore::explorer::Launch::Start);
     fmcore::explorer::probe_note(raw.as_deref().unwrap_or(""), &format!("{launch:?}"));
-    // keys left pointing at an exe that is gone: Explorer is put back (this exe may be a copy elsewhere)
-    if std::env::var("WFILES_TEST").is_err() {
-        let _ = fmcore::defaultfm::guard_missing_exe();
-    }
     use fmcore::explorer::Launch;
     let path: Option<String> = match &launch {
         Launch::Start => None,
@@ -121,6 +117,10 @@ fn main() {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(3));
             if let Ok(exe) = std::env::current_exe() {
+                // the user made this app the default before: keys left pointing at an exe that is gone (moved,
+                // updated into another folder) point here now, parts Windows took back are set again, and the
+                // Win+E helper runs (never makes it the default on its own)
+                let _ = fmcore::defaultfm::repair(&exe);
                 let _ = fmcore::jumplist::update(&exe);
                 let _ = fmcore::jumplist::fix_shortcut(&exe);
             }
