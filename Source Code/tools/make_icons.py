@@ -1,4 +1,8 @@
-"""Draws the two app icons as multi-size .ico files: a plain gray rounded tile (own design, not the Rust logo)
+"""Superseded for Rust File Explorer: its icon (the orange folder with a bolt, Dec 2026) is made by
+fm/tools/make_icon.py, from fm/assets/wfiles.svg. This older script (the gray tile) only draws its preview sheet
+now unless given --write.
+
+Draws the two app icons as multi-size .ico files: a plain gray rounded tile (own design, not the Rust logo)
 with one flat glyph: a folder (Rust File Explorer) or three bars (Rust Task Manager). Minimal: no lines, no shine.
 Usage: python tools/make_icons.py [light|graphite]
   -> installer/wfiles.ico (+ a copy in fm/assets), design/build/icons-v3.png (Rust Task Manager, with the three bars
@@ -71,8 +75,8 @@ def sheet():
     return out
 
 
-shade = sys.argv[1] if len(sys.argv) > 1 else "light"
-for name, fn in [("wfiles", explorer)]:
+shade = next((a for a in sys.argv[1:] if not a.startswith("--")), "light")
+for name, fn in [("wfiles", explorer)] if "--write" in sys.argv else []:
     small = fn(shade).resize((256, 256), Image.LANCZOS)
     out = os.path.join(SRC, "installer", f"{name}.ico")
     small.save(out, sizes=SIZES)

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs><filter id="s" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-opacity="0.28"/></filter><linearGradient id="g0" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#B4380B"/><stop offset="1" stop-color="#8A2C0C"/></linearGradient><linearGradient id="g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#B4380B"/><stop offset="1" stop-color="#8A2C0C"/></linearGradient><linearGradient id="g4" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FDA35A"/><stop offset="1" stop-color="#E8590C"/></linearGradient></defs>
+<g filter="url(#s)">
+<rect x="18" y="30" width="96" height="52" rx="16" fill="url(#g0)"/>
+<rect x="18" y="48" width="220" height="178" rx="20" fill="url(#g1)"/>
+<rect x="38" y="62" width="180" height="128" rx="10" fill="#FFF4E6" fill-opacity="1.00"/>
+<rect x="38" y="62" width="180" height="10" rx="5" fill="#FFE3C4" fill-opacity="1.00"/>
+<rect x="18" y="92" width="220" height="142" rx="22" fill="url(#g4)"/>
+<rect x="24" y="95" width="208" height="3" rx="1.5" fill="#FFFFFF" fill-opacity="0.35"/>
+<polygon points="140,108 94,170 124,170 112,214 164,148 133,148 149,108" stroke-linejoin="round" fill="#FFFFFF" fill-opacity="1.00"/>
+</g>
+</svg>
