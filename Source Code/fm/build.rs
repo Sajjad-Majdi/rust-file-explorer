@@ -11,6 +11,7 @@ fn main() {
         println!("cargo:warning=no icon/version resource (needs the GNU toolchain with windres)");
         return;
     }
+    static_winpthread();
     let stage = PathBuf::from(std::env::var("TEMP").or_else(|_| std::env::var("TMP")).unwrap_or_else(|_| ".".into())).join("wintools-res-fm");
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::copy("assets/wfiles.ico", stage.join("app.ico")).unwrap();
@@ -49,4 +50,21 @@ END
         return;
     }
     println!("cargo:rustc-link-arg-bins={}", stage.join("app_res.o").display());
+}
+
+/// unrar_sys (the built-in UnRAR) asks the linker for `-lpthread`, which ld takes from the winpthread DLL import
+/// library; Rust's std links the static winpthread too, and the two clash (multiple definition of pthread_*).
+/// A copy of the static library in our own search folder is found first, so `-lpthread` is static as well and the
+/// exes need no libwinpthread-1.dll.
+fn static_winpthread() {
+    let Ok(out) = std::env::var("OUT_DIR") else { return };
+    for gcc in ["x86_64-w64-mingw32-gcc", "gcc"] {
+        let Ok(o) = Command::new(gcc).arg("-print-file-name=libpthread.a").output() else { continue };
+        let lib = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+        if lib.is_absolute() && lib.is_file() && std::fs::copy(&lib, PathBuf::from(&out).join("libpthread.a")).is_ok() {
+            println!("cargo:rustc-link-search=native={out}");
+            return;
+        }
+    }
+    println!("cargo:warning=static winpthread not found: linking UnRAR may clash with std's winpthread");
 }
