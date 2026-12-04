@@ -160,3 +160,62 @@ fn copy_mark_of_the_web(archive_path: &Path, dir: &Path) {
     }
     walk(dir, &mark);
 }
+
+/// Cut an archive into volumes of `size` bytes: `name.7z` -> `name.7z.001`, `name.7z.002` ... (the plain split
+/// 7-Zip and our engine both read back from the .001). A file that fits in one volume stays as it is. The parts
+/// replace the original; returns them in order.
+pub fn split_into_volumes(path: &Path, size: u64) -> Res<Vec<PathBuf>> {
+    use std::io::{Read, Write};
+    let len = std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?.len();
+    if size == 0 || len <= size {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut src = std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut parts = vec![];
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 1;
+    let mut left = len;
+    while left > 0 {
+        let mut part = path.as_os_str().to_owned();
+        part.push(format!(".{n:03}"));
+        let part = PathBuf::from(part);
+        let mut out = std::fs::File::create(&part).map_err(|e| format!("cannot write {}: {e}", part.display()))?;
+        let mut room = size.min(left);
+        while room > 0 {
+            let want = buf.len().min(room as usize);
+            src.read_exact(&mut buf[..want]).map_err(|e| e.to_string())?;
+            out.write_all(&buf[..want]).map_err(|e| e.to_string())?;
+            room -= want as u64;
+            left -= want as u64;
+        }
+        parts.push(part);
+        n += 1;
+    }
+    drop(src);
+    std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn splits_into_numbered_volumes_and_joins_back() {
+        let dir = std::env::temp_dir().join(format!("rfe-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.7z");
+        let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let parts = super::split_into_volumes(&f, 1000).unwrap();
+        let names: Vec<String> = parts.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.7z.001", "a.7z.002", "a.7z.003"]);
+        assert!(!f.exists());
+        let joined: Vec<u8> = parts.iter().flat_map(|p| std::fs::read(p).unwrap()).collect();
+        assert_eq!(joined, data);
+        // small enough: left alone
+        let g = dir.join("b.zip");
+        std::fs::write(&g, b"tiny").unwrap();
+        assert_eq!(super::split_into_volumes(&g, 1000).unwrap(), vec![g.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

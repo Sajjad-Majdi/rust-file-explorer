@@ -34,6 +34,8 @@ pub struct ArcJob {
     pub strip: String,
     pub password: Option<String>,
     pub create: Option<fmcore::archive::CreateOpts>,
+    /// Compress: cut the new archive into volumes of this many bytes (name.7z.001, .002 ...)
+    pub split: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -302,7 +304,10 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
     std::thread::spawn(move || {
         let r = if kind == Kind::Compress {
             let co = a.create.clone().unwrap_or(fmcore::archive::CreateOpts { format: fmcore::archive::CreateFormat::Zip, level: 6, password: None, encrypt_names: false });
-            fmcore::archive::create(&a.sources, &a.out, &co, &opts).map(|out| (out, fmcore::archive::Report::default()))
+            fmcore::archive::create(&a.sources, &a.out, &co, &opts).and_then(|out| match a.split {
+                Some(size) => fmcore::zip::split_into_volumes(&out, size).map_err(fmcore::archive::Error::Io).map(|parts| parts.into_iter().next().unwrap_or(out)),
+                None => Ok(out),
+            }).map(|out| (out, fmcore::archive::Report::default()))
         } else {
             fmcore::zip::extract_engine(&a.archive, &a.out, &a.stem, a.here, a.select.as_deref(), &a.strip, &opts).map(|(out, _, rep)| (out, rep))
         };

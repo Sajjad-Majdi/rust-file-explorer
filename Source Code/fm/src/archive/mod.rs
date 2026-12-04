@@ -268,6 +268,37 @@ pub fn extract(path: &Path, dest: &Path, select: Option<&[String]>, strip: &str,
     let fmt = detect(&path).ok_or_else(|| Error::Unsupported(file_name(&path)))?;
     std::fs::create_dir_all(dest)?;
     let pick = Pick::new(select, strip);
+    let r = extract_fmt(fmt, &path, dest, &pick, opts);
+    // a multi-part set whose middle part is shorter than the others: that part is cut or damaged, say which
+    let parts = volumes::all_volumes(&path);
+    let short = short_part(&parts);
+    match (r, short) {
+        (Err(e @ (Error::NeedPassword | Error::WrongPassword | Error::Cancelled | Error::MissingVolume(_))), _) => Err(e),
+        (Err(e), Some(part)) => Err(Error::Other(format!("{e} (part {part} is shorter than the other parts: it is cut or damaged)"))),
+        (Ok(mut rep), Some(part)) if !rep.failed.is_empty() => {
+            for f in &mut rep.failed {
+                f.1 = format!("{} (part {part} is cut or damaged)", f.1);
+            }
+            Ok(rep)
+        }
+        (r, _) => r,
+    }
+}
+
+/// The first volume (not the last one) whose size differs from the first volume's: every part of a set is the same
+/// size but the last, so that one was cut or damaged. Its file name.
+pub fn short_part(parts: &[PathBuf]) -> Option<String> {
+    if parts.len() < 3 {
+        return None;
+    }
+    let size = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let first = size(&parts[0]);
+    parts[1..parts.len() - 1].iter().find(|p| size(p) != first).map(|p| file_name(p))
+}
+
+fn extract_fmt(fmt: Format, path: &Path, dest: &Path, pick: &Pick, opts: &Opts) -> AResult<Report> {
+    let path = path.to_path_buf();
+    let pick = pick.clone();
     match fmt {
         Format::Zip => zipfmt::extract(&path, dest, &pick, opts),
         Format::SevenZ => sevenz::extract(&path, dest, &pick, opts),

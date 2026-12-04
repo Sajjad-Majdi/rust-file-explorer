@@ -163,11 +163,11 @@ pub fn extract_for_open(archive: &Path, inside: &str, pw: Option<&str>) -> Resul
     archive::safe_join(&dir, inside, &mut renamed).ok_or_else(|| Error::Other("empty name".into()))
 }
 
-/// The message shown for an engine error (Persian for the password ones, as Sajjad asked).
+/// The message shown for an engine error (the app is in English throughout).
 pub fn say(e: &Error) -> String {
     match e {
-        Error::WrongPassword => "رمز درست نیست. دوباره امتحان کنید.".into(),
-        Error::NeedPassword => "این فایل فشرده رمز دارد.".into(),
+        Error::WrongPassword => "Wrong password. Try again.".into(),
+        Error::NeedPassword => "This archive is protected with a password.".into(),
         Error::MissingVolume(v) => format!("A part of this archive is missing: {v}"),
         Error::Unsupported(_) => "This file is not an archive the File Explorer can open".into(),
         other => other.to_string(),

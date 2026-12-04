@@ -672,7 +672,7 @@ impl App {
                 let here = a == Act::ExtractHere;
                 let stem = archive_stem(&it.name);
                 let password = crate::arcview::password(&it.path);
-                crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, crate::jobs::ArcJob { archive: it.path.clone(), sources: vec![], out: d, stem, here, select: None, strip: String::new(), password, create: None });
+                crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, crate::jobs::ArcJob { archive: it.path.clone(), sources: vec![], out: d, stem, here, select: None, strip: String::new(), password, create: None, split: None });
             }
             Act::ArcExtractSel => {
                 // inside an archive: the picked items (or everything, from the background menu) into a new folder
@@ -687,7 +687,7 @@ impl App {
                 let stem = archive_stem(&name);
                 let password = crate::arcview::password(&archive);
                 let select = (!picked.is_empty()).then_some(picked);
-                crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, crate::jobs::ArcJob { archive, sources: vec![], out: d, stem, here: false, select, strip: inner, password, create: None });
+                crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, crate::jobs::ArcJob { archive, sources: vec![], out: d, stem, here: false, select, strip: inner, password, create: None, split: None });
             }
             Act::CompressDlg => {
                 if paths.is_empty() {
@@ -698,7 +698,10 @@ impl App {
                     return self.toast_err("This place is read-only: nothing can be changed there");
                 }
                 let stem = if paths.len() == 1 { sel[0].name.rsplit_once('.').filter(|_| !sel[0].is_dir).map(|x| x.0.to_string()).unwrap_or(sel[0].name.clone()) } else { folder_title(&d) };
-                self.comp = Some(crate::app::CompDlg { srcs: paths.clone(), dir: d, stem, fmt: 0, level: 2, pw: Field::default(), names: true });
+                let mut name = Field::new(&stem);
+                name.caret = name.text.chars().count();
+                name.anchor = 0;
+                self.comp = Some(crate::app::CompDlg { srcs: paths.clone(), dir: d, name, fmt: 0, level: 2, pw: Field::default(), pw2: Field::default(), show: false, names: true, split: 0, focus: 0 });
             }
             Act::NewFolder => {
                 let Some(d) = dir else { return self.toast("New items can only be made inside a folder", "", false) };
@@ -2840,12 +2843,8 @@ impl App {
             return;
         }
         let s = c.to_string();
-        if let Some(c) = self.comp.as_mut() {
-            if c.fmt < 2 {
-                c.pw.insert(&s);
-            }
-            self.caret_on = true;
-            self.invalidate();
+        if self.comp.is_some() {
+            self.comp_char(&s);
             return;
         }
         if let Some(a) = self.pw_ask.as_mut() {
@@ -3557,7 +3556,13 @@ impl App {
             items.push(explorer_item());
         }
         items.push(MItem::new("Preview", 0xE7B3, Act::Preview).keys("Space"));
-        if one && sel[0].is_archive() && !ro {
+        // one archive, or several parts of one multi-part set (extracted once, as one set)
+        let one_set = !sel.is_empty() && sel.iter().all(|i| i.is_archive()) && {
+            let first = |p: &std::path::Path| fmcore::archive::volumes::first_volume(p).unwrap_or_else(|| p.to_path_buf());
+            let f0 = first(&sel[0].path);
+            sel.iter().all(|i| fmcore::util::path_eq(&first(&i.path), &f0))
+        };
+        if one_set && !ro {
             let stem = archive_stem(&sel[0].name);
             items.push(MItem::new(&format!("Extract to \u{201C}{stem}\\\u{201D}"), 0xE8B5, Act::ExtractTo));
             items.push(MItem::new("Extract here", 0xE8B5, Act::ExtractHere));
@@ -3576,7 +3581,7 @@ impl App {
             p.enabled = !crate::dnd::clipboard_files().0.is_empty();
             items.push(p);
         }
-        if !(one && sel[0].is_archive()) && !ro {
+        if !one_set && !ro {
             items.push(MItem::new("Compress to zip", 0xF012, Act::Zip));
         }
         if !ro {
@@ -4799,7 +4804,7 @@ impl App {
         }
         self.hit(fr, Hit::Block);
         if wrong {
-            self.gfx.text("\u{0631}\u{0645}\u{0632} \u{062F}\u{0631}\u{0633}\u{062A} \u{0646}\u{06CC}\u{0633}\u{062A}. \u{062F}\u{0648}\u{0628}\u{0627}\u{0631}\u{0647} \u{0627}\u{0645}\u{062A}\u{062D}\u{0627}\u{0646} \u{06A9}\u{0646}\u{06CC}\u{062F}.", Rect::new(r.x + 24.0, fr.b() + 6.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Right, t.warn);
+            self.gfx.text("Wrong password. Try again.", Rect::new(r.x + 24.0, fr.b() + 6.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
         }
         let bw = 100.0;
         self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Extract", 0, if can { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(51), t);
@@ -4807,18 +4812,48 @@ impl App {
     }
 
     // ------------------------------------------------------------------ compress box
+    fn comp_ready(c: &crate::app::CompDlg) -> Result<(), &'static str> {
+        if c.name.text.trim().is_empty() {
+            return Err("Type a name for the archive");
+        }
+        if c.name.text.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+            return Err("A name cannot have \\ / : * ? \" < > |");
+        }
+        if c.fmt < 2 && c.pw.text != c.pw2.text {
+            return Err("The two passwords are not the same");
+        }
+        Ok(())
+    }
+
     fn comp_submit(&mut self) {
-        let Some(c) = self.comp.take() else { return };
+        let Some(c) = self.comp.as_ref() else { return };
+        if Self::comp_ready(c).is_err() {
+            return;
+        }
+        let c = self.comp.take().unwrap();
         use fmcore::archive::{CreateFormat, CreateOpts};
         let format = [CreateFormat::Zip, CreateFormat::SevenZ, CreateFormat::TarGz, CreateFormat::TarZst][c.fmt.min(3) as usize];
-        let mut out = c.dir.join(format!("{}.{}", c.stem, format.ext()));
+        let name = c.name.text.trim().to_string();
+        let ext = format!(".{}", format.ext());
+        let file = if name.to_lowercase().ends_with(&ext) { name.clone() } else { format!("{name}{ext}") };
+        let mut out = c.dir.join(file);
         if out.exists() {
             out = fmcore::ops::unique_name(&out);
         }
         let password = (c.fmt < 2 && !c.pw.text.is_empty()).then(|| c.pw.text.clone());
         let co = CreateOpts { format, level: [0u8, 1, 6, 9][c.level.min(3) as usize], encrypt_names: c.fmt == 1 && c.names && password.is_some(), password };
-        crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Compress, crate::jobs::ArcJob { archive: PathBuf::new(), sources: c.srcs, out, stem: c.stem, here: false, select: None, strip: String::new(), password: None, create: Some(co) });
+        let split = [None, Some(100u64 << 20), Some(1u64 << 30), Some(4_000_000_000u64)][c.split.min(3) as usize];
+        crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Compress, crate::jobs::ArcJob { archive: PathBuf::new(), sources: c.srcs, out, stem: name, here: false, select: None, strip: String::new(), password: None, create: Some(co), split });
         self.invalidate();
+    }
+
+    /// The box's text field that has the keys: 0 name, 1 password, 2 password again.
+    fn comp_field(c: &mut crate::app::CompDlg) -> &mut Field {
+        match c.focus {
+            1 if c.fmt < 2 => &mut c.pw,
+            2 if c.fmt < 2 => &mut c.pw2,
+            _ => &mut c.name,
+        }
     }
 
     /// Keys while the Compress box is open (it owns them all).
@@ -4827,87 +4862,145 @@ impl App {
         match vk {
             0x1B => self.comp = None,
             0x0D => self.comp_submit(),
+            // Tab: name -> password -> again (only these three take text)
+            0x09 => {
+                let n = if c.fmt < 2 { 3 } else { 1 };
+                c.focus = if shift { (c.focus + n - 1) % n } else { (c.focus + 1) % n };
+            }
             0x56 if ctrl => {
-                if c.fmt < 2
-                    && let Some(s) = crate::dnd::clipboard_text(self.hwnd)
-                {
-                    c.pw.insert(s.trim_end_matches(['\r', '\n']));
+                if let Some(s) = crate::dnd::clipboard_text(self.hwnd) {
+                    Self::comp_field(c).insert(s.trim_end_matches(['\r', '\n']));
                 }
             }
-            0x43 | 0x58 if ctrl => {}
-            _ if c.fmt < 2 => {
-                c.pw.key(vk, ctrl, shift);
+            // a password never leaves its box by copy or cut
+            0x43 | 0x58 if ctrl && c.focus > 0 => {}
+            _ => {
+                Self::comp_field(c).key(vk, ctrl, shift);
             }
-            _ => {}
         }
         self.caret_on = true;
         self.invalidate();
         true
     }
 
+    pub fn comp_char(&mut self, s: &str) {
+        if let Some(c) = self.comp.as_mut() {
+            Self::comp_field(c).insert(s);
+            self.caret_on = true;
+            self.invalidate();
+        }
+    }
+
     pub fn comp_click(&mut self, h: Hit) {
         let Some(c) = self.comp.as_mut() else { return };
         match h {
-            Hit::Dlg(n @ 60..=63) => c.fmt = n - 60,
+            Hit::Dlg(n @ 60..=63) => {
+                c.fmt = n - 60;
+                if c.fmt >= 2 {
+                    c.focus = 0;
+                }
+            }
             Hit::Dlg(n @ 64..=67) => c.level = n - 64,
             Hit::Dlg(68) => c.names = !c.names,
             Hit::Dlg(69) => self.comp = None,
             Hit::Dlg(70) => self.comp_submit(),
+            Hit::Dlg(n @ 71..=73) => c.focus = n - 71,
+            Hit::Dlg(74) => c.show = !c.show,
+            Hit::Dlg(n @ 75..=78) => c.split = n - 75,
             _ => {}
         }
+        self.caret_on = true;
         self.invalidate();
     }
 
     pub fn paint_comp(&mut self, t: &crate::theme::Theme) {
         let Some(c) = self.comp.as_ref() else { return };
         use crate::gfx::{Align, Font};
-        let (fmt, level, names) = (c.fmt, c.level, c.names);
+        let (fmt, level, names, show, split, focus) = (c.fmt, c.level, c.names, c.show, c.split, c.focus);
         let pw_on = fmt < 2;
-        let masked: String = "\u{2022}".repeat(c.pw.text.chars().count());
+        let name_f = c.name.clone();
+        let (pw1, pw2) = (c.pw.clone(), c.pw2.clone());
+        let ready = Self::comp_ready(c);
         let ext = ["zip", "7z", "tar.gz", "tar.zst"][fmt.min(3) as usize];
-        let out_name = format!("{}.{ext}", c.stem);
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim);
         self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
-        let w = 480.0;
-        let h = if pw_on { 340.0 } else { 262.0 };
-        let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0, w, h);
+        let w = 520.0;
+        let h = if pw_on { 498.0 } else { 356.0 };
+        let r = Rect::new((self.w - w) / 2.0, ((self.h - h) / 2.0).max(8.0), w, h);
         self.card(r, crate::theme::R_MENU, t, true);
         self.hit(r, Hit::Block);
         self.gfx.text("Compress", Rect::new(r.x + 24.0, r.y + 20.0, w - 48.0, 28.0), Font::Display, 20.0, 600, Align::Left, t.text);
-        self.gfx.text(&out_name, Rect::new(r.x + 24.0, r.y + 50.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
-        let mut y = r.y + 82.0;
-        let chip_row = |me: &mut Self, label: &str, opts: &[&str], on: u8, base: u8, y: f32| {
-            me.gfx.text(label, Rect::new(r.x + 24.0, y, 80.0, 30.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
-            let mut x = r.x + 104.0;
+        let lx = r.x + 24.0;
+        let fx = r.x + 128.0;
+        let fw = r.r() - 24.0 - fx;
+        let mut y = r.y + 64.0;
+        // a text field with its label; masked unless `plain`
+        let field = |me: &mut Self, label: &str, f: &Field, plain: bool, on: bool, hit: u8, y: f32, suffix: &str| {
+            me.gfx.text(label, Rect::new(lx, y, 100.0, 32.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
+            let sw = if suffix.is_empty() { 0.0 } else { me.gfx.measure(suffix, Font::Ui, 13.0, 400) + 10.0 };
+            let fr = Rect::new(fx, y, fw - sw, 32.0);
+            me.field_box(fr, on, t);
+            if plain {
+                me.field_text(FieldId::None, f, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, on, t, &[]);
+            } else {
+                let masked: String = "\u{2022}".repeat(f.text.chars().count());
+                let mut mf = crate::fmt::Field::new(&masked);
+                mf.caret = masked.chars().count();
+                mf.anchor = mf.caret;
+                me.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, on, t, &[]);
+            }
+            if !suffix.is_empty() {
+                me.gfx.text(suffix, Rect::new(fr.r() + 8.0, y, sw, 32.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
+            }
+            me.hit(fr, Hit::Dlg(hit));
+        };
+        field(self, "Name", &name_f, true, focus == 0, 71, y, &format!(".{ext}"));
+        y += 46.0;
+        let chips = |me: &mut Self, label: &str, opts: &[&str], on: u8, base: u8, y: f32| {
+            me.gfx.text(label, Rect::new(lx, y, 100.0, 30.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
+            let mut x = fx;
             for (i, o) in opts.iter().enumerate() {
-                let bw = me.gfx.measure(o, Font::Ui, 13.0, 400) + 26.0;
+                let bw = me.gfx.measure(o, Font::Ui, 13.0, 400) + 24.0;
                 me.button(Rect::new(x, y, bw, 30.0), o, 0, if on as usize == i { crate::paint::Btn::Accent } else { crate::paint::Btn::Std }, Hit::Dlg(base + i as u8), t);
                 x += bw + 6.0;
             }
         };
-        chip_row(self, "Format", &["ZIP", "7z", "tar.gz", "tar.zst"], fmt, 60, y);
-        y += 44.0;
-        chip_row(self, "Level", &["Store", "Fast", "Normal", "Smallest"], level, 64, y);
-        y += 48.0;
+        chips(self, "Format", &["ZIP", "7z", "tar.gz", "tar.zst"], fmt, 60, y);
+        y += 42.0;
+        chips(self, "Level", &["Store", "Fast", "Normal", "Smallest"], level, 64, y);
+        y += 42.0;
+        chips(self, "Split", &["No", "100 MB", "1 GB", "4 GB"], split, 75, y);
+        y += 50.0;
         if pw_on {
-            self.gfx.text("Password (optional, AES-256)", Rect::new(r.x + 24.0, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text2);
-            let fr = Rect::new(r.x + 24.0, y + 22.0, w - 48.0, 32.0);
-            self.field_box(fr, true, t);
-            let mut mf = crate::fmt::Field::new(&masked);
-            mf.caret = masked.chars().count();
-            mf.anchor = mf.caret;
-            self.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, true, t, &[]);
-            self.hit(fr, Hit::Block);
-            y += 64.0;
+            self.gfx.fill(Rect::new(lx, y - 8.0, w - 48.0, 1.0), t.divider);
+            self.gfx.text("Optional: AES-256. Without the password nobody can open it, and it cannot be recovered.", Rect::new(lx, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
+            y += 24.0;
+            field(self, "Password", &pw1, show, focus == 1, 72, y, "");
+            y += 42.0;
+            field(self, "Again", &pw2, show, focus == 2, 73, y, "");
+            y += 40.0;
+            let row = |me: &mut Self, on: bool, label: &str, hit: u8, x: f32, y: f32| -> f32 {
+                let lw = me.gfx.measure(label, Font::Ui, 13.0, 400);
+                let cr = Rect::new(x, y, 28.0 + lw + 4.0, 24.0);
+                me.gfx.glyph(if on { 0xE73A } else { 0xE739 }, Rect::new(cr.x, cr.y, 20.0, 24.0), 16.0, if on { t.accent_text } else { t.text2 });
+                me.gfx.text(label, Rect::new(cr.x + 28.0, cr.y, lw + 4.0, 24.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+                me.hit(cr, Hit::Dlg(hit));
+                cr.r() + 24.0
+            };
+            let nx = row(self, show, "Show password", 74, fx, y);
             if fmt == 1 {
-                let cr = Rect::new(r.x + 24.0, y, w - 48.0, 24.0);
-                self.gfx.glyph(if names { 0xE73A } else { 0xE739 }, Rect::new(cr.x, cr.y, 20.0, 24.0), 16.0, if names { t.accent_text } else { t.text2 });
-                self.gfx.text("Encrypt file names too", Rect::new(cr.x + 28.0, cr.y, cr.w - 28.0, 24.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-                self.hit(cr, Hit::Dlg(68));
+                row(self, names, "Encrypt file names", 68, nx, y);
+            }
+            y += 30.0;
+        }
+        if let Err(why) = ready {
+            // only once there is something to complain about (an empty name at the start is not shown as an error)
+            if !(why.starts_with("Type a name") && name_f.text.is_empty()) {
+                self.gfx.text(why, Rect::new(lx, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
             }
         }
         let bw = 110.0;
-        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Compress", 0, crate::paint::Btn::Accent, Hit::Dlg(70), t);
+        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Compress", 0, if ready.is_ok() { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(70), t);
         self.button(Rect::new(r.r() - 24.0 - 2.0 * bw - 8.0, r.b() - 24.0 - 32.0, bw, 32.0), "Cancel", 0, crate::paint::Btn::Std, Hit::Dlg(69), t);
     }
 
@@ -4961,8 +5054,24 @@ fn pin_item(p: Option<&Path>) -> MItem {
 }
 
 pub fn archive_stem(name: &str) -> String {
+    // a part of a multi-part set names the whole set: "game.part07.rar", "game.7z.003", "game.z02", "game.r11" -> "game"
+    let mut name = name;
+    let low0 = name.to_lowercase();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((head, ext)) = low0.rsplit_once('.') {
+        if digits(ext) && head.contains('.') {
+            name = &name[..head.len()];
+        } else if (ext.len() == 3 && (ext.starts_with('r') || ext.starts_with('z')) && digits(&ext[1..])) && !head.is_empty() {
+            return name[..head.len()].to_string();
+        } else if ext == "rar"
+            && let Some((h2, part)) = head.rsplit_once('.')
+            && part.strip_prefix("part").is_some_and(digits)
+        {
+            return name[..h2.len()].to_string();
+        }
+    }
     let low = name.to_lowercase();
-    for two in [".tar.gz", ".tar.xz", ".tar.bz2"] {
+    for two in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4"] {
         if low.ends_with(two) {
             return name[..name.len() - two.len()].to_string();
         }
@@ -6182,5 +6291,30 @@ mod drop_toggle_tests {
         assert!(!drop_toggle_click(Hit::New, Some(Hit::ViewBtn), Some(r), Some(Rect::new(300.0, 20.0, 80.0, 32.0))));
         // empty space never counts as the button
         assert!(!drop_toggle_click(Hit::None, Some(Hit::None), Some(r), None));
+    }
+}
+
+#[cfg(test)]
+mod archive_name_tests {
+    #[test]
+    fn a_part_names_its_whole_set() {
+        for (name, stem) in [
+            ("game.part01.rar", "game"),
+            ("game.part50.rar", "game"),
+            ("game.rar", "game"),
+            ("game.r00", "game"),
+            ("game.r49", "game"),
+            ("game.7z.001", "game"),
+            ("game.7z.050", "game"),
+            ("game.zip.003", "game"),
+            ("game.z01", "game"),
+            ("game.zip", "game"),
+            ("my.report.zip", "my.report"),
+            ("a.tar.gz", "a"),
+            ("a.tar.zst", "a"),
+            ("backup 2024.001", "backup 2024"),
+        ] {
+            assert_eq!(super::archive_stem(name), stem, "{name}");
+        }
     }
 }

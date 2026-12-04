@@ -184,7 +184,13 @@ impl Item {
         fmcore::util::ext_of(&self.name)
     }
     pub fn is_archive(&self) -> bool {
-        matches!(self.ext().as_str(), "zip" | "tar" | "tgz" | "gz" | "xz" | "7z" | "rar" | "bz2" | "zst" | "lz4" | "cab" | "tbz2" | "tbz" | "txz" | "tzst" | "001")
+        let e = self.ext();
+        // also the later parts of a set: .002 ..., .r00 ..., .z01 ...
+        let part = |p: char| e.len() == 3 && e.starts_with(p) && e[1..].bytes().all(|b| b.is_ascii_digit());
+        matches!(e.as_str(), "zip" | "tar" | "tgz" | "gz" | "xz" | "7z" | "rar" | "bz2" | "zst" | "lz4" | "cab" | "tbz2" | "tbz" | "txz" | "tzst")
+            || (e.len() == 3 && e.bytes().all(|b| b.is_ascii_digit()))
+            || part('r')
+            || part('z')
     }
 }
 

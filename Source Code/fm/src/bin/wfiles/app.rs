@@ -520,13 +520,23 @@ pub struct PwAsk {
 pub struct CompDlg {
     pub srcs: Vec<PathBuf>,
     pub dir: PathBuf,
-    pub stem: String,
+    /// the new archive's name (the extension follows the format)
+    pub name: Field,
     /// 0 ZIP, 1 7z, 2 tar.gz, 3 tar.zst
     pub fmt: u8,
     /// 0 store, 1 fast, 2 normal, 3 smallest
     pub level: u8,
     pub pw: Field,
+    /// the password typed again (they must match)
+    pub pw2: Field,
+    /// show the password as text
+    pub show: bool,
+    /// 7z: encrypt the file names too
     pub names: bool,
+    /// split into volumes: 0 no, 1 100 MB, 2 1 GB, 3 4 GB
+    pub split: u8,
+    /// the field with the keys: 0 name, 1 password, 2 again
+    pub focus: u8,
 }
 
 /// Where a text box's text was drawn this frame (the text area, not the border) and its font size.
