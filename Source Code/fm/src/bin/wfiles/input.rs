@@ -224,7 +224,7 @@ impl App {
                     jobs::State::Failed(_) if j.need_pw.is_some() => {
                         self.toast = None;
                         let name = fmcore::archive::file_name(&a.archive);
-                        self.pw_ask = Some(crate::app::PwAsk { name, then: crate::app::PwThen::Job(a), field: Field::default(), wrong: j.need_pw == Some(true) });
+                        self.pw_ask = Some(crate::app::PwAsk { name, then: crate::app::PwThen::Job(a), field: Field::default(), wrong: j.need_pw == Some(true), show: false });
                     }
                     jobs::State::Failed(e) => self.toast_err(&format!("Could not finish: {e}")),
                     _ => {}
@@ -1726,6 +1726,17 @@ impl App {
             return;
         }
         let h = self.hit_at(x, y);
+        // the Compress and password boxes: only their fields have a menu (nothing behind the box opens one)
+        if self.comp.is_some() || self.pw_ask.is_some() {
+            if let Some(g) = self.field_under(x, y, h) {
+                if let (Some(c), FieldId::Comp(k)) = (self.comp.as_mut(), g.id) {
+                    c.focus = k;
+                }
+                self.edit_menu(g.id, x, y);
+            }
+            self.invalidate();
+            return;
+        }
         // inside an open text box: its own menu (Undo, Cut, Copy, Paste, Delete, Select all), as in Explorer. The
         // caret and the selection stay as they are.
         if let Some(g) = self.field_under(x, y, h)
@@ -1850,14 +1861,38 @@ impl App {
             self.invalidate();
             return;
         }
+        // the text menu of a field in the Compress or password box (it is drawn over the box)
+        if (self.comp.is_some() || self.pw_ask.is_some()) && self.edit_menu_open() {
+            if let Hit::MenuItem(i) = h {
+                self.menu_click(i);
+            }
+            self.invalidate();
+            return;
+        }
         if self.comp.is_some() {
             self.comp_click(h);
+            // a press in a field's text: the caret goes there, a drag selects (as in every Windows text box)
+            if let Some(g) = self.field_under(x, y, h) {
+                self.field_press(g, x, shift, dbl);
+                self.invalidate();
+            }
             return;
         }
         if self.pw_ask.is_some() {
             match h {
                 Hit::Dlg(51) => self.pw_submit(),
                 Hit::Dlg(50) => self.pw_ask = None,
+                Hit::Dlg(52) => {
+                    if let Some(a) = self.pw_ask.as_mut() {
+                        a.show = !a.show;
+                    }
+                    self.caret_on = true;
+                }
+                Hit::Dlg(53) => {
+                    if let Some(g) = self.field_under(x, y, h) {
+                        self.field_press(g, x, shift, dbl);
+                    }
+                }
                 _ => {}
             }
             self.invalidate();
@@ -2677,7 +2712,29 @@ impl App {
             }),
             FieldId::Dp => self.dp.edit.as_mut().map(|e| &mut e.1),
             FieldId::Lib(k) => self.lib_field(k),
+            FieldId::Pw => self.pw_ask.as_mut().map(|a| &mut a.field),
+            FieldId::Comp(k) => self.comp.as_mut().map(|c| match k {
+                0 => &mut c.name,
+                1 => &mut c.pw,
+                _ => &mut c.pw2,
+            }),
         }
+    }
+
+    /// A password box that hides its text: it is drawn, measured and hit-tested as one dot per UTF-16 unit, so the
+    /// caret indices of the dots are those of the real text.
+    pub fn field_masked(&self, id: FieldId) -> bool {
+        match id {
+            FieldId::Pw => self.pw_ask.as_ref().is_some_and(|a| !a.show),
+            FieldId::Comp(k) => k > 0 && self.comp.as_ref().is_some_and(|c| !c.show),
+            _ => false,
+        }
+    }
+
+    /// The text of a box as it is drawn (dots for a hidden password).
+    fn field_shown(&mut self, id: FieldId) -> Option<(String, f32)> {
+        let masked = self.field_masked(id);
+        self.field_by_id(id).map(|f| (if masked { "\u{2022}".repeat(f.text.encode_utf16().count()) } else { f.text.clone() }, f.scroll))
     }
 
     /// The open text box whose text lies under (x, y), where `h` is what the pointer hits there: the place it was
@@ -2693,6 +2750,8 @@ impl App {
             (FieldId::Ren(k), Hit::Dlg(d)) => self.rename.is_some() && d == if k % 2 == 0 { 20 } else { 22 },
             (FieldId::Dp, Hit::DpRow(i)) => self.dp.edit.as_ref().is_some_and(|e| e.0 == i),
             (FieldId::Lib(k), Hit::LibDlg(d)) => self.lib_edit.is_some() && d == 10 + k,
+            (FieldId::Pw, Hit::Dlg(53)) => self.pw_ask.is_some(),
+            (FieldId::Comp(k), Hit::Dlg(d)) => self.comp.is_some() && d == 71 + k,
             _ => false,
         };
         ok.then_some(g)
@@ -2701,7 +2760,7 @@ impl App {
     /// The button went down inside a text box: the caret goes under the pointer (Shift keeps the anchor), the second
     /// press of a double-click takes the word, and the box owns the mouse until the button comes up.
     fn field_press(&mut self, g: FieldGeo, x: f32, shift: bool, dbl: bool) {
-        let Some((text, scroll)) = self.field_by_id(g.id).map(|f| (f.text.clone(), f.scroll)) else { return };
+        let Some((text, scroll)) = self.field_shown(g.id) else { return };
         let (at, lead) = self.gfx.hit_index(&text, crate::gfx::Font::Ui, g.size, 400, x - g.r.x + scroll);
         if let Some(f) = self.field_by_id(g.id) {
             f.click(at, shift, lead);
@@ -2716,7 +2775,8 @@ impl App {
 
     /// Keep the caret of a box inside it (the same rule the box is drawn with, for the moves between two frames).
     fn field_follow(&mut self, g: FieldGeo) {
-        let Some((text, caret, lead)) = self.field_by_id(g.id).map(|f| (f.text.clone(), f.caret, f.lead)) else { return };
+        let Some((text, _)) = self.field_shown(g.id) else { return };
+        let Some((caret, lead)) = self.field_by_id(g.id).map(|f| (f.caret, f.lead)) else { return };
         let cx = self.gfx.caret_pos(&text, crate::gfx::Font::Ui, g.size, 400, caret, lead);
         let tw = self.gfx.measure(&text, crate::gfx::Font::Ui, g.size, 400);
         if let Some(f) = self.field_by_id(g.id) {
@@ -2727,7 +2787,7 @@ impl App {
     /// The pointer moved with the button down after a press in a text box.
     fn field_drag(&mut self, x: f32) {
         let Some(g) = self.text_drag else { return };
-        let Some((text, scroll)) = self.field_by_id(g.id).map(|f| (f.text.clone(), f.scroll)) else {
+        let Some((text, scroll)) = self.field_shown(g.id) else {
             self.field_drag_end();
             return;
         };
@@ -2781,6 +2841,7 @@ impl App {
     /// The menu of a text box: the EDIT control's own entries, greyed the way it greys them.
     fn edit_menu(&mut self, id: FieldId, x: f32, y: f32) {
         let hwnd = self.hwnd;
+        let secret = matches!(id, FieldId::Pw | FieldId::Comp(1 | 2));
         let Some(f) = self.field_by_id(id) else { return };
         let (sel, undo, all) = (f.has_sel(), f.can_undo(), f.all_selected() || f.text.is_empty());
         let paste = crate::dnd::clipboard_text(hwnd).is_some_and(|s| !s.is_empty());
@@ -2792,8 +2853,8 @@ impl App {
         };
         let items = vec![
             item("Undo", 0xE7A7, Act::EditUndo, "Ctrl+Z", undo, false),
-            item("Cut", 0xE8C6, Act::EditCut, "Ctrl+X", sel, true),
-            item("Copy", 0xE8C8, Act::EditCopy, "Ctrl+C", sel, false),
+            item("Cut", 0xE8C6, Act::EditCut, "Ctrl+X", sel && !secret, true),
+            item("Copy", 0xE8C8, Act::EditCopy, "Ctrl+C", sel && !secret, false),
             item("Paste", 0xE77F, Act::EditPaste, "Ctrl+V", paste, false),
             item("Delete", 0xE74D, Act::EditDelete, "Del", sel, false),
             item("Select all", 0xE8B3, Act::EditSelectAll, "Ctrl+A", !all, true),
@@ -2808,6 +2869,10 @@ impl App {
     fn edit_act(&mut self, a: Act) {
         let (id, hwnd) = (self.menu_field, self.hwnd);
         let bad = if id == FieldId::Inline { NAME_BAD } else { "" };
+        // a password never leaves its box by Cut or Copy (as in Windows' password boxes)
+        if matches!(id, FieldId::Pw | FieldId::Comp(1 | 2)) && matches!(a, Act::EditCut | Act::EditCopy) {
+            return;
+        }
         let Some(f) = self.field_by_id(id) else { return };
         let before = f.text.clone();
         let mut refused = false;
@@ -4790,7 +4855,8 @@ impl App {
         use crate::gfx::{Align, Font};
         let name = a.name.clone();
         let wrong = a.wrong;
-        let masked: String = "\u{2022}".repeat(a.field.text.chars().count());
+        let show = a.show;
+        let plain = a.field.clone();
         let can = !a.field.text.is_empty();
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim);
         self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
@@ -4803,14 +4869,15 @@ impl App {
         self.gfx.para(&format!("\u{201C}{name}\u{201D} is protected with a password. Type it to extract."), Rect::new(r.x + 24.0, r.y + 56.0, w - 48.0, 40.0), Font::Ui, 13.0, 400, Align::Left, t.text2, 20.0, false, 2);
         let fr = Rect::new(r.x + 24.0, r.y + 100.0, w - 48.0, 32.0);
         self.field_box(fr, true, t);
-        let mut mf = crate::fmt::Field::new(&masked);
-        mf.caret = masked.chars().count();
-        mf.anchor = mf.caret;
-        self.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, true, t, &[]);
-        if masked.is_empty() {
-            self.gfx.text("Password", Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
+        // the text leaves room for the eye button at the right end of the box
+        let tr = Rect::new(fr.x + 10.0, fr.y, fr.w - 52.0, fr.h);
+        self.field_text(FieldId::Pw, &plain, tr, 13.0, true, t, &[]);
+        if plain.text.is_empty() {
+            self.gfx.text("Password", tr, Font::Ui, 13.0, 400, Align::Left, t.text3);
         }
-        self.hit(fr, Hit::Block);
+        self.hit(fr, Hit::Dlg(53));
+        // show / hide the password (Segoe Fluent "View" / "Hide")
+        self.button(Rect::new(fr.r() - 34.0, fr.y + 3.0, 30.0, 26.0), "", if show { 0xED1A } else { 0xE7B3 }, crate::paint::Btn::Ghost, Hit::Dlg(52), t);
         if wrong {
             self.gfx.text("Wrong password. Try again.", Rect::new(r.x + 24.0, fr.b() + 6.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
         }
@@ -4942,27 +5009,19 @@ impl App {
         let fx = r.x + 128.0;
         let fw = r.r() - 24.0 - fx;
         let mut y = r.y + 64.0;
-        // a text field with its label; masked unless `plain`
-        let field = |me: &mut Self, label: &str, f: &Field, plain: bool, on: bool, hit: u8, y: f32, suffix: &str| {
+        // a text field with its label (a password field shows dots while "Show password" is off: field_masked)
+        let field = |me: &mut Self, label: &str, f: &Field, on: bool, hit: u8, y: f32, suffix: &str| {
             me.gfx.text(label, Rect::new(lx, y, 100.0, 32.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
             let sw = if suffix.is_empty() { 0.0 } else { me.gfx.measure(suffix, Font::Ui, 13.0, 400) + 10.0 };
             let fr = Rect::new(fx, y, fw - sw, 32.0);
             me.field_box(fr, on, t);
-            if plain {
-                me.field_text(FieldId::None, f, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, on, t, &[]);
-            } else {
-                let masked: String = "\u{2022}".repeat(f.text.chars().count());
-                let mut mf = crate::fmt::Field::new(&masked);
-                mf.caret = masked.chars().count();
-                mf.anchor = mf.caret;
-                me.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, on, t, &[]);
-            }
+            me.field_text(FieldId::Comp(hit - 71), f, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, on, t, &[]);
             if !suffix.is_empty() {
                 me.gfx.text(suffix, Rect::new(fr.r() + 8.0, y, sw, 32.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
             }
             me.hit(fr, Hit::Dlg(hit));
         };
-        field(self, "Name", &name_f, true, focus == 0, 71, y, &format!(".{ext}"));
+        field(self, "Name", &name_f, focus == 0, 71, y, &format!(".{ext}"));
         y += 46.0;
         let chips = |me: &mut Self, label: &str, opts: &[&str], on: u8, base: u8, y: f32| {
             me.gfx.text(label, Rect::new(lx, y, 100.0, 30.0), Font::Ui, 13.0, 400, Align::Left, t.text2);
@@ -4983,9 +5042,9 @@ impl App {
             self.gfx.fill(Rect::new(lx, y - 8.0, w - 48.0, 1.0), t.divider);
             self.gfx.text("Optional: AES-256. Without the password nobody can open it, and it cannot be recovered.", Rect::new(lx, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
             y += 24.0;
-            field(self, "Password", &pw1, show, focus == 1, 72, y, "");
+            field(self, "Password", &pw1, focus == 1, 72, y, "");
             y += 42.0;
-            field(self, "Again", &pw2, show, focus == 2, 73, y, "");
+            field(self, "Again", &pw2, focus == 2, 73, y, "");
             y += 40.0;
             let row = |me: &mut Self, on: bool, label: &str, hit: u8, x: f32, y: f32| -> f32 {
                 let lw = me.gfx.measure(label, Font::Ui, 13.0, 400);

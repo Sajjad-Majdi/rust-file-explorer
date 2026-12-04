@@ -585,6 +585,16 @@ impl App {
     /// EDIT control's does (`fmt::edit_scroll`). `id` names the box so that clicks and drags find it again
     /// (`FieldId::None`: a masked box, keys only).
     pub fn field_text(&mut self, id: FieldId, f: &crate::fmt::Field, r: Rect, size: f32, focus: bool, t: &Theme, spans: &[Span]) {
+        // a hidden password: one dot per UTF-16 unit, with the real caret, selection and scroll
+        let dots;
+        let f = if self.field_masked(id) {
+            let mut d = crate::fmt::Field::new(&"\u{2022}".repeat(f.text.encode_utf16().count()));
+            (d.caret, d.anchor, d.scroll, d.lead) = (f.caret, f.anchor, f.scroll, f.lead);
+            dots = d;
+            &dots
+        } else {
+            f
+        };
         let caret_x = self.gfx.caret_pos(&f.text, Font::Ui, size, 400, f.caret, f.lead);
         let text_w = self.gfx.measure(&f.text, Font::Ui, size, 400);
         let off = f.scroll_for(caret_x, text_w, r.w - 2.0);
@@ -2891,6 +2901,10 @@ impl App {
         }
         if self.comp.is_some() {
             self.paint_comp(t);
+        }
+        // a field's text menu in those boxes goes over them
+        if (self.pw_ask.is_some() || self.comp.is_some()) && self.menu.is_some() {
+            self.paint_menu(t, None);
         }
         if self.cleanup.modal() {
             self.paint_cleanup_confirm(t);

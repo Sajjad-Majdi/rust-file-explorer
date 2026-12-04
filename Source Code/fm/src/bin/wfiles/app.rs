@@ -494,6 +494,10 @@ pub enum FieldId {
     Dp,
     /// the library editor: 0 name, 1 file types
     Lib(u8),
+    /// the archive password box
+    Pw,
+    /// the Compress box: 0 name, 1 password, 2 password again
+    Comp(u8),
 }
 
 /// What the password box goes on with once a password is typed.
@@ -516,6 +520,8 @@ pub struct PwAsk {
     pub field: Field,
     /// the last password did not open it
     pub wrong: bool,
+    /// the eye button: the password is shown as typed
+    pub show: bool,
 }
 
 /// The "Compress" box: format, level, optional password (ZIP / 7z) and, for 7z, encrypted names.
@@ -2097,7 +2103,7 @@ impl App {
             Msg::RecentDirty => self.timer(T_RECENT, 300),
             Msg::AskPassword { name, then, wrong } => {
                 self.toast = None;
-                self.pw_ask = Some(PwAsk { name, then, field: Field::default(), wrong });
+                self.pw_ask = Some(PwAsk { name, then, field: Field::default(), wrong, show: false });
                 self.invalidate();
             }
             Msg::OpenTemp(p) => {
