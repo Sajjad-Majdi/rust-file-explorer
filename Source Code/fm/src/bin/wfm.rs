@@ -47,6 +47,8 @@ Change (every change can be undone with `wfm undo`)
   delete <path...> [--permanent]          to the Recycle Bin unless --permanent
   mkdir <path>      new-file <path>
   zip <src...> <out.zip>      unzip <archive> <dir>
+  extract <archive> <parent> [--here] [--password P]   as the window's Extract to / here (7-Zip or WinRAR for RAR
+                              and encrypted archives; needs-password / wrong-password when the password is missing)
   undo [--list]                           reverse the last change (or list the journal)
 
 Open
@@ -252,6 +254,7 @@ fn run(a: &Args) -> R {
         "new-file" | "touch" => cmd_new_file(a),
         "zip" => cmd_zip(a),
         "unzip" => cmd_unzip(a),
+        "extract" => cmd_extract(a),
         "undo" => cmd_undo(a),
         "open" => cmd_open(a),
         "open-with" | "openwith" => cmd_open_with(a),
@@ -870,6 +873,19 @@ fn cmd_unzip(a: &Args) -> R {
     let d = a.arg(2, "unzip needs <archive> <dir>")?;
     let out = zip::unzip(Path::new(z), Path::new(d)).map_err(fail)?;
     Ok(Out { v: json!({"ok": true, "dir": out.to_string_lossy()}), text: format!("unpacked into {}\n", out.display()) })
+}
+
+fn cmd_extract(a: &Args) -> R {
+    let z = a.arg(1, "extract needs <archive> <parent>")?;
+    let d = a.arg(2, "extract needs <archive> <parent>")?;
+    let stem = Path::new(z).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into());
+    match zip::extract_safe_pw(Path::new(z), Path::new(d), &stem, a.flag("--here"), a.opt("--password")) {
+        Ok((out, renamed)) => Ok(Out { v: json!({"ok": true, "dir": out.to_string_lossy(), "renamed": renamed}), text: format!("extracted into {}
+", out.display()) }),
+        Err(e) if e == zip::NEED_PASSWORD => Err(fail("needs-password".to_string())),
+        Err(e) if e == zip::WRONG_PASSWORD => Err(fail("wrong-password".to_string())),
+        Err(e) => Err(fail(e)),
+    }
 }
 
 fn cmd_undo(a: &Args) -> R {

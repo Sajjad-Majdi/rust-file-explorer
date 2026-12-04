@@ -26,6 +26,19 @@ path = "src/bin/wfiles/main.rs"
 
 [dependencies]
 serde_json = "1.0.151"
+# the archive engine (src/archive): RAR from the official UnRAR source (decompress-only licence), 7z, ZIP, tar and
+# the stream compressors, CAB; old zip names decoded with encoding_rs
+unrar = "0.5"
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["compress", "aes256", "bzip2", "deflate", "ppmd", "zstd", "util"] }
+zip = { version = "6", default-features = false, features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "time"] }
+tar = "0.4"
+flate2 = "1"
+zstd = "0.13"
+lz4_flex = "0.11"
+cab = "0.6"
+encoding_rs = "0.8"
+liblzma = "0.4"
+bzip2 = "0.6"
 windows-numerics = "0.2"
 windows-core = "0.61"
 # the AI sign-in window (WebView2; the loader is found at run time, see src/ailogin.rs)

@@ -65,6 +65,8 @@ pub const T_RENAME: usize = 12;
 pub const T_DRAGTAB: usize = 13;
 /// while a selecting drag rests past an end of a text box: the text scrolls under it
 pub const T_FIELD: usize = 14;
+/// one-shot: the Recent folder changed (a file was opened somewhere): read the recent items again
+pub const T_RECENT: usize = 41;
 
 /// Results of background work, applied on the UI thread.
 pub enum Msg {
@@ -83,6 +85,10 @@ pub enum Msg {
     /// a disc image was mounted (its new drive)
     Mounted { path: PathBuf, res: Result<String, String> },
     Recent(Vec<fmcore::pins::Recent>),
+    /// something changed in Windows' Recent folder
+    RecentDirty,
+    /// an archive needs its password (again, when `wrong`): show the password box
+    AskPassword { archive: PathBuf, dir: PathBuf, stem: String, here: bool, wrong: bool },
     Thumb { path: PathBuf, img: Option<(u32, u32, Vec<u8>)> },
     /// a real shell icon (cache key, pixel size, premultiplied pixels)
     Icon { key: String, px: u32, img: Option<crate::sicons::Img> },
@@ -482,6 +488,18 @@ pub enum FieldId {
     Lib(u8),
 }
 
+/// The password box for an archive that needs one (Extract to / Extract here): what to extract where, and the typed
+/// password (masked; never logged or kept).
+pub struct PwAsk {
+    pub archive: PathBuf,
+    pub dir: PathBuf,
+    pub stem: String,
+    pub here: bool,
+    pub field: Field,
+    /// the last password did not open it
+    pub wrong: bool,
+}
+
 /// Where a text box's text was drawn this frame (the text area, not the border) and its font size.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldGeo {
@@ -554,6 +572,8 @@ pub struct App {
     /// the live drive list: notices, re-reads, ejects (drives.rs)
     pub dw: crate::drives::DriveWatch,
     pub recent: Vec<fmcore::pins::Recent>,
+    /// watches Windows' Recent folder, so a file opened anywhere shows up at once (no restart)
+    pub recent_watch: Option<fmcore::watch::Watcher>,
     pub side: Vec<(String, u32, u32, Loc)>,
     /// the tab / sidebar item a tab or sidebar menu is for
     pub menu_tab: Option<usize>,
@@ -656,6 +676,7 @@ pub struct App {
     pub lib_remove: Option<String>,
     pub set_cat: u8,
     pub confirm: Option<(String, Act)>,
+    pub pw_ask: Option<PwAsk>,
     pub pending_rename: Option<PathBuf>,
     pub toast_job: Option<u64>,
     pub shot_hover: bool,
@@ -1992,7 +2013,23 @@ impl App {
             Msg::Drives(seq, d) => self.drives_arrived(seq, d),
             Msg::Ejected { root, res } => self.ejected(root, res),
             Msg::Mounted { path, res } => self.mounted(path, res),
-            Msg::Recent(r) => self.recent = r,
+            Msg::Recent(r) => {
+                let same = r.len() == self.recent.len() && r.iter().zip(&self.recent).all(|(a, b)| a.target == b.target && a.used == b.used && a.exists == b.exists);
+                if !same {
+                    self.recent = r;
+                    // This PC lists them too: list it again where it is open
+                    if self.look.pc_recent && self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc == Loc::ThisPc)) {
+                        self.timer(T_RELIST, 60);
+                    }
+                    self.invalidate();
+                }
+            }
+            Msg::RecentDirty => self.timer(T_RECENT, 300),
+            Msg::AskPassword { archive, dir, stem, here, wrong } => {
+                self.toast = None;
+                self.pw_ask = Some(PwAsk { archive, dir, stem, here, field: Field::default(), wrong });
+                self.invalidate();
+            }
             Msg::Thumb { path, img } => {
                 self.thumbs.insert(path.clone(), img);
                 self.bitmaps.remove(&path);
@@ -2170,6 +2207,18 @@ impl App {
         m.lock().unwrap().push(dir.to_path_buf());
         cv.notify_one();
         None
+    }
+
+    /// Read the recent items again (off the UI thread) and watch Windows' Recent folder from now on. The folder may be
+    /// missing while Windows' "Show recently opened items" is off: the watch then starts on a later call.
+    pub fn recent_reload(&mut self) {
+        if self.recent_watch.is_none()
+            && let Some(d) = fmcore::pins::recent_dir().filter(|d| d.is_dir())
+        {
+            let (bg, hw) = (self.bg.clone(), self.hwnd.0 as isize);
+            self.recent_watch = fmcore::watch::Watcher::start(&d, false, move |_c| post_bg(&bg, hw, Msg::RecentDirty)).ok();
+        }
+        self.spawn(|| Msg::Recent(fmcore::pins::recent(4).unwrap_or_default()));
     }
 
     pub fn refresh_all(&mut self) {
@@ -2828,6 +2877,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.drives_on_activate();
                     // and the Recycle Bin may have been filled or emptied elsewhere
                     app.refresh_bin();
+                    // and files may have been opened in other apps (also when the Recent folder could not be watched)
+                    app.recent_reload();
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -3048,6 +3099,7 @@ pub fn run(o: Opts) -> i32 {
             dw: Default::default(),
             cleanup: crate::cleanup_page::Page::default(),
             recent: vec![],
+            recent_watch: None,
             side: vec![],
             menu_tab: None,
             dir_attr: HashMap::new(),
@@ -3128,6 +3180,7 @@ pub fn run(o: Opts) -> i32 {
             lib_remove: None,
             set_cat: 0,
             confirm: None,
+            pw_ask: None,
             pending_rename: None,
             toast_job: None,
             shot_hover: false,
@@ -3222,7 +3275,7 @@ pub fn run(o: Opts) -> i32 {
         app.refresh_drives();
         // and from now on every drive that comes or goes (ISO mounted, USB plugged, disc in, network drive mapped ...):
         // registered right after the first frame (the shell registration costs a few ms)
-        app.spawn(|| Msg::Recent(fmcore::pins::recent(4).unwrap_or_default()));
+        app.recent_reload();
         app.refresh_bin();
         // Everything's index after a crash: a drive's USN journal id changed since the last start -> one rebuild (a
         // few ioctls on a worker, a moment after the first frame; the first run only saves the ids)

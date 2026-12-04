@@ -438,7 +438,7 @@ impl App {
             self.anim();
         }
         // caret blink only while a text field has focus
-        let field = self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
+        let field = self.pw_ask.is_some() || self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
         if field && !self.caret_timer {
             self.caret_timer = true;
             self.timer(T_CARET, 530);
@@ -2829,7 +2829,7 @@ impl App {
     fn paint_tip(&mut self, t: &Theme) {
         let Some((_, text, x, y)) = self.tip.clone() else { return };
         // never over a menu, dialog, palette or preview
-        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() || self.lib_edit.is_some() {
+        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.pw_ask.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() || self.lib_edit.is_some() {
             self.tip = None;
             return;
         }
@@ -2885,6 +2885,9 @@ impl App {
         }
         if self.confirm.is_some() {
             self.paint_confirm(t);
+        }
+        if self.pw_ask.is_some() {
+            self.paint_pw(t);
         }
         if self.cleanup.modal() {
             self.paint_cleanup_confirm(t);

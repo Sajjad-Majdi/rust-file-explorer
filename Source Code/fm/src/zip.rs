@@ -180,13 +180,26 @@ pub fn zip(srcs: &[PathBuf], out: &Path) -> Res<PathBuf> {
 
 /// Unpack an archive into `dir` (created when missing). .zip always works; .tar, .tgz, .7z and others go through
 /// tar.exe. Existing files with the same names are replaced.
-fn unzip_raw(archive: &Path, dir: &Path) -> Res<PathBuf> {
+fn unzip_raw(archive: &Path, dir: &Path, pw: Option<&str>) -> Res<PathBuf> {
     let archive = abs(archive);
     let dir = abs(dir);
     if !archive.is_file() {
         return Err(format!("not found: {}", archive.display()));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // RAR, a password, or an encrypted zip: an installed 7-Zip / WinRAR does it (tar.exe reads only some RAR and no
+    // encrypted archive, and Windows' zip folder would open its own password window)
+    let rar = is_rar(&archive);
+    let encrypted_zip = zip_encrypted(&archive);
+    let tools = tools(rar);
+    if pw.is_some() || rar || encrypted_zip {
+        if !tools.is_empty() {
+            return run_tools(&tools, &archive, &dir, pw).map(|_| dir);
+        }
+        if pw.is_some() || encrypted_zip {
+            return Err(NO_TOOL_PASSWORD.into());
+        }
+    }
     let is_zip = std::fs::File::open(&archive).ok().and_then(|mut f| {
         let mut m = [0u8; 4];
         f.read_exact(&mut m).ok().map(|_| m == [0x50, 0x4b, 0x03, 0x04] || m == [0x50, 0x4b, 0x05, 0x06])
@@ -203,7 +216,7 @@ fn unzip_raw(archive: &Path, dir: &Path) -> Res<PathBuf> {
         ways.push(unzip_dotnet);
     }
     ways.push(unzip_shell);
-    let mut first_err = None;
+    let mut first_err: Option<String> = None;
     for way in ways {
         match way(&archive, &dir) {
             Ok(()) => return Ok(dir),
@@ -212,7 +225,15 @@ fn unzip_raw(archive: &Path, dir: &Path) -> Res<PathBuf> {
             }
         }
     }
-    Err(first_err.unwrap_or_else(|| "cannot extract".into()))
+    let err = first_err.unwrap_or_else(|| "cannot extract".into());
+    // Windows could not: an installed extractor may (an encrypted 7z, a newer format ...)
+    if !tools.is_empty() {
+        return run_tools(&tools, &archive, &dir, None).map(|_| dir);
+    }
+    if says_password(&err) {
+        return Err(NO_TOOL_PASSWORD.into());
+    }
+    Err(if rar { NO_TOOL_RAR.into() } else { err })
 }
 
 fn unzip_tar(archive: &Path, dir: &Path) -> Res<()> {
@@ -247,13 +268,224 @@ fn unzip_shell(archive: &Path, dir: &Path) -> Res<()> {
     crate::namespace::copy(&items, &dir.to_string_lossy())
 }
 
+/* ── archives Windows cannot open: an installed 7-Zip or WinRAR does them ─────────────────────────────────── */
+
+/// The extract error that means "ask for the password and try again" (the window shows a password box).
+pub const NEED_PASSWORD: &str = "This archive is protected with a password";
+/// Same, after a password that did not open it.
+pub const WRONG_PASSWORD: &str = "That password does not open this archive";
+const NO_TOOL_PASSWORD: &str = "This archive is protected with a password. Install 7-Zip or WinRAR to extract it.";
+const NO_TOOL_RAR: &str = "Windows cannot open this RAR archive. Install 7-Zip or WinRAR to extract it.";
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tool {
+    /// 7z.exe (console): every format, passwords included
+    Seven(PathBuf),
+    /// WinRAR's UnRAR.exe (console): RAR only
+    UnRar(PathBuf),
+    /// WinRAR.exe (a window program, started hidden with -ibck): RAR, ZIP, 7z ...
+    WinRar(PathBuf),
+}
+
+fn program_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for v in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(d) = std::env::var_os(v).map(PathBuf::from)
+            && !out.contains(&d)
+        {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn find_in_program_files(rel: &str) -> Option<PathBuf> {
+    program_dirs().into_iter().map(|d| d.join(rel)).find(|p| p.is_file())
+}
+
+/// The installed extractors that can open this archive, best first (RAR: UnRAR, 7-Zip, WinRAR; others: 7-Zip,
+/// WinRAR). `WFM_NO_EXTRACTORS=1` (tests) hides them all.
+fn tools(rar: bool) -> Vec<Tool> {
+    if std::env::var_os("WFM_NO_EXTRACTORS").is_some() {
+        return vec![];
+    }
+    let seven = find_in_program_files(r"7-Zip\7z.exe").map(Tool::Seven);
+    let unrar = find_in_program_files(r"WinRAR\UnRAR.exe").map(Tool::UnRar);
+    let winrar = find_in_program_files(r"WinRAR\WinRAR.exe").map(Tool::WinRar);
+    let order = if rar { [unrar, seven, winrar] } else { [seven, None, winrar] };
+    order.into_iter().flatten().collect()
+}
+
+fn magic(archive: &Path, n: usize) -> Vec<u8> {
+    let mut m = vec![0u8; n];
+    let got = std::fs::File::open(archive).and_then(|mut f| f.read(&mut m)).unwrap_or(0);
+    m.truncate(got);
+    m
+}
+
+fn is_rar(archive: &Path) -> bool {
+    magic(archive, 7).starts_with(b"Rar!\x1a\x07")
+}
+
+/// A zip whose first entry is encrypted (general purpose flag bit 0 of the first local header).
+fn zip_encrypted(archive: &Path) -> bool {
+    let m = magic(archive, 8);
+    m.len() == 8 && m[..4] == [0x50, 0x4b, 0x03, 0x04] && m[6] & 1 == 1
+}
+
+/// Words an extractor prints when the password is missing or wrong.
+fn says_password(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("password") || t.contains("encrypt")
+}
+
+/// Quote one argument for a Windows command line (CommandLineToArgvW rules).
+fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in a.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
+/// Start a window program with its window hidden (SW_HIDE) and wait for it: its exit code.
+fn run_hidden_gui(exe: &Path, args: &[String]) -> Res<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForSingleObject};
+    let cmd = std::iter::once(quote_arg(&exe.to_string_lossy())).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
+    let mut cw: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: 0, ..Default::default() };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(None, Some(windows::core::PWSTR(cw.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, windows::core::PCWSTR::null(), &si, &mut pi)
+            .map_err(|e| format!("cannot start {}: {}", exe.display(), e.message()))?;
+        let _ = CloseHandle(pi.hThread);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let _ = CloseHandle(pi.hProcess);
+        Ok(code)
+    }
+}
+
+/// Extract with one installed tool. `Err(NEED_PASSWORD | WRONG_PASSWORD)` when the password is missing or wrong.
+fn run_tool(tool: &Tool, archive: &Path, dir: &Path, pw: Option<&str>) -> Res<()> {
+    let pw_err = || if pw.is_some() { WRONG_PASSWORD.to_string() } else { NEED_PASSWORD.to_string() };
+    // the extractor puts files under this folder; a trailing backslash tells WinRAR / UnRAR it is a folder
+    let mut d = dir.to_string_lossy().into_owned();
+    if !d.ends_with('\\') {
+        d.push('\\');
+    }
+    match tool {
+        Tool::Seven(exe) => {
+            // -p with an empty password: an encrypted archive fails at once ("Wrong password") instead of waiting
+            // for a password on the console
+            let out = hidden_command(exe)
+                .args(["x", "-y", "-bso0", "-bsp0", "-bse1"])
+                .arg(format!("-p{}", pw.unwrap_or("")))
+                .arg(format!("-o{}", dir.display()))
+                .arg("--")
+                .arg(archive)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run 7-Zip: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            if says_password(&text) {
+                return Err(pw_err());
+            }
+            let line = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+            Err(format!("7-Zip could not extract it{}", if line.is_empty() { String::new() } else { format!(": {line}") }))
+        }
+        Tool::UnRar(exe) => {
+            let out = hidden_command(exe)
+                .args(["x", "-y", "-o+", "-idcdp"])
+                .arg(match pw {
+                    Some(p) => format!("-p{p}"),
+                    None => "-p-".into(),
+                })
+                .arg("--")
+                .arg(archive)
+                .arg(&d)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run UnRAR: {e}"))?;
+            let code = out.status.code().unwrap_or(-1);
+            if code == 0 || code == 1 {
+                return Ok(());
+            }
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            // 11 = wrong password; an encrypted RAR opened with -p- also says "password"
+            if code == 11 || says_password(&text) {
+                return Err(pw_err());
+            }
+            let line = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
+            Err(format!("UnRAR could not extract it{}", if line.is_empty() { format!(" (code {code})") } else { format!(": {line}") }))
+        }
+        Tool::WinRar(exe) => {
+            // -ibck: in the background, -inul: no message boxes (an error never opens a window on the screen)
+            let mut args: Vec<String> = ["x", "-ibck", "-inul", "-y", "-o+"].iter().map(|s| s.to_string()).collect();
+            args.push(match pw {
+                Some(p) => format!("-p{p}"),
+                None => "-p-".into(),
+            });
+            args.push("--".into());
+            args.push(archive.to_string_lossy().into_owned());
+            args.push(d);
+            match run_hidden_gui(exe, &args)? {
+                0 | 1 => Ok(()),
+                11 => Err(pw_err()),
+                // WinRAR gives no text with -inul: an encrypted archive without a password fails with 3 (CRC) or 10
+                3 | 10 if pw.is_none() => Err(NEED_PASSWORD.into()),
+                3 => Err(pw_err()),
+                c => Err(format!("WinRAR could not extract it (code {c})")),
+            }
+        }
+    }
+}
+
+/// The installed tools in turn; a password answer ends it at once (every tool would say the same).
+fn run_tools(tools: &[Tool], archive: &Path, dir: &Path, pw: Option<&str>) -> Res<()> {
+    let mut first_err: Option<String> = None;
+    for t in tools {
+        match run_tool(t, archive, dir, pw) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == NEED_PASSWORD || e == WRONG_PASSWORD => return Err(e),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| "cannot extract".into()))
+}
+
 /// Extract `archive` into `dir` (made when missing) with no undo record. Existing files may be replaced: callers
 /// that must not overwrite give a new, empty folder (see `extract_safe`).
 pub fn unzip(archive: &Path, dir: &Path) -> Res<PathBuf> {
     let dir = abs(dir);
     let created = !dir.exists();
     let before: std::collections::HashSet<String> = if created { Default::default() } else { crate::list::list_dir(&dir, true)?.into_iter().map(|e| e.name.to_lowercase()).collect() };
-    unzip_raw(archive, &dir)?;
+    unzip_raw(archive, &dir, None)?;
     let mut op = crate::journal::Op::new("unzip");
     if created {
         op.created.push(dir.clone());
@@ -275,12 +507,17 @@ pub fn unzip(archive: &Path, dir: &Path) -> Res<PathBuf> {
 /// One undo step removes exactly what this run made. Returns (where it went, true when it had to use a new
 /// folder because of a clash).
 pub fn extract_safe(archive: &Path, parent: &Path, stem: &str, here: bool) -> Res<(PathBuf, bool)> {
+    extract_safe_pw(archive, parent, stem, here, None)
+}
+
+/// `extract_safe` with the archive's password (`Err(NEED_PASSWORD | WRONG_PASSWORD)`: ask for it and call again).
+pub fn extract_safe_pw(archive: &Path, parent: &Path, stem: &str, here: bool, pw: Option<&str>) -> Res<(PathBuf, bool)> {
     let parent = abs(parent);
     let want = parent.join(stem);
     if !here {
         let target = if crate::journal::exists(&want) { crate::ops::unique_name(&want) } else { want.clone() };
         // a failed run leaves nothing behind: the folder is new, made by this run
-        let out = unzip_raw(archive, &target).inspect_err(|_| {
+        let out = unzip_raw(archive, &target, pw).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&target);
         })?;
         let mut op = crate::journal::Op::new("unzip");
@@ -290,7 +527,7 @@ pub fn extract_safe(archive: &Path, parent: &Path, stem: &str, here: bool) -> Re
     }
     let tmp = parent.join(format!(".rfe-extract-{}", std::process::id()));
     let tmp = if crate::journal::exists(&tmp) { crate::ops::unique_name(&tmp) } else { tmp };
-    unzip_raw(archive, &tmp).inspect_err(|_| {
+    unzip_raw(archive, &tmp, pw).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&tmp);
     })?;
     let names: Vec<String> = crate::list::list_dir(&tmp, true)?.into_iter().map(|e| e.name).collect();
@@ -316,6 +553,15 @@ pub fn extract_safe(archive: &Path, parent: &Path, stem: &str, here: bool) -> Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quotes_args_like_windows() {
+        assert_eq!(super::quote_arg("a"), "a");
+        assert_eq!(super::quote_arg("a b"), "\"a b\"");
+        assert_eq!(super::quote_arg(r"C:\x y\"), r#""C:\x y\\""#);
+        assert_eq!(super::quote_arg(r#"-pa"b"#), r#""-pa\"b""#);
+        assert_eq!(super::quote_arg(""), "\"\"");
+    }
+
     #[test]
     fn base64() {
         assert_eq!(super::b64(b"Man"), "TWFu");

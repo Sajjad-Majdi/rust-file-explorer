@@ -266,6 +266,10 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd), id);
                     self.drives_watch_start();
                 }
+                T_RECENT => {
+                    let _ = KillTimer(Some(self.hwnd), T_RECENT);
+                    self.recent_reload();
+                }
                 T_SEARCH => {
                     let _ = KillTimer(Some(self.hwnd), T_SEARCH);
                     self.search_due();
@@ -303,7 +307,7 @@ impl App {
                 }
                 T_CARET => {
                     self.caret_on = !self.caret_on;
-                    if self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some() {
+                    if self.pw_ask.is_some() || self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some() {
                         self.invalidate();
                     } else {
                         // nothing to blink: no timer at all while idle
@@ -619,12 +623,7 @@ impl App {
                 // never overwrites: a taken name gets "name (2)", and one undo removes only what this run made
                 let here = a == Act::ExtractHere;
                 let stem = archive_stem(&it.name);
-                self.toast("Extracting...", "", false);
-                self.spawn(move || match fmcore::zip::extract_safe(&it.path, &d, &stem, here) {
-                    Ok((p, true)) if here => Msg::Toast { text: format!("Some names were already here: extracted to {}", folder_title(&p)), undo: true },
-                    Ok((p, _)) => Msg::Toast { text: format!("Extracted to {}", folder_title(&p)), undo: true },
-                    Err(e) => Msg::ToastErr(e),
-                });
+                self.extract_run(it.path.clone(), d, stem, here, None);
             }
             Act::NewFolder => {
                 let Some(d) = dir else { return self.toast("New items can only be made inside a folder", "", false) };
@@ -1766,6 +1765,15 @@ impl App {
             self.invalidate();
             return;
         }
+        if self.pw_ask.is_some() {
+            match h {
+                Hit::Dlg(51) => self.pw_submit(),
+                Hit::Dlg(50) => self.pw_ask = None,
+                _ => {}
+            }
+            self.invalidate();
+            return;
+        }
         if let Some(c) = &self.confirm {
             let act = c.1;
             match h {
@@ -2753,6 +2761,12 @@ impl App {
             return;
         }
         let s = c.to_string();
+        if let Some(a) = self.pw_ask.as_mut() {
+            a.field.insert(&s);
+            self.caret_on = true;
+            self.invalidate();
+            return;
+        }
         // a confirm box or an open menu owns the keys: letters never reach the list behind it
         if self.confirm.is_some() || self.cleanup.modal() || self.menu.is_some() || self.drop.is_some() {
             return;
@@ -2947,6 +2961,10 @@ impl App {
         // Esc during a sidebar drag: the dragged row or group goes back
         if vk == ESC && self.side_cancel() {
             return true;
+        }
+        // password box
+        if self.pw_ask.is_some() {
+            return self.pw_key(vk, ctrl, shift);
         }
         // confirm box
         if self.confirm.is_some() {
@@ -4582,6 +4600,84 @@ impl App {
         } else {
             self.act(it.act);
         }
+    }
+
+    // ------------------------------------------------------------------ archive password
+    /// Extract on a worker; a missing or wrong password opens the password box (and comes back here with it).
+    pub fn extract_run(&mut self, archive: PathBuf, d: PathBuf, stem: String, here: bool, pw: Option<String>) {
+        self.toast("Extracting...", "", false);
+        self.spawn(move || match fmcore::zip::extract_safe_pw(&archive, &d, &stem, here, pw.as_deref()) {
+            Ok((p, true)) if here => Msg::Toast { text: format!("Some names were already here: extracted to {}", folder_title(&p)), undo: true },
+            Ok((p, _)) => Msg::Toast { text: format!("Extracted to {}", folder_title(&p)), undo: true },
+            Err(e) if e == fmcore::zip::NEED_PASSWORD || e == fmcore::zip::WRONG_PASSWORD => Msg::AskPassword { archive, dir: d, stem, here, wrong: e == fmcore::zip::WRONG_PASSWORD },
+            Err(e) => Msg::ToastErr(e),
+        });
+    }
+
+    fn pw_submit(&mut self) {
+        let Some(a) = self.pw_ask.as_ref() else { return };
+        if a.field.text.is_empty() {
+            return;
+        }
+        let a = self.pw_ask.take().unwrap();
+        self.extract_run(a.archive, a.dir, a.stem, a.here, Some(a.field.text));
+        self.invalidate();
+    }
+
+    /// Keys while the password box is open (it owns them all). True when handled.
+    pub fn pw_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
+        let Some(a) = self.pw_ask.as_mut() else { return false };
+        match vk {
+            0x1B => self.pw_ask = None,
+            0x0D => self.pw_submit(),
+            // paste works; copy and cut never take a password out of the box
+            0x56 if ctrl => {
+                if let Some(s) = crate::dnd::clipboard_text(self.hwnd) {
+                    a.field.insert(s.trim_end_matches(['\r', '\n']));
+                }
+            }
+            0x43 | 0x58 if ctrl => {}
+            _ => {
+                a.field.key(vk, ctrl, shift);
+            }
+        }
+        self.caret_on = true;
+        self.invalidate();
+        true
+    }
+
+    pub fn paint_pw(&mut self, t: &crate::theme::Theme) {
+        let Some(a) = self.pw_ask.as_ref() else { return };
+        use crate::gfx::{Align, Font};
+        let name = a.archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let wrong = a.wrong;
+        let masked: String = "\u{2022}".repeat(a.field.text.chars().count());
+        let can = !a.field.text.is_empty();
+        self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim);
+        self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
+        let w = 440.0;
+        let h = 214.0;
+        let r = Rect::new((self.w - w) / 2.0, (self.h - h) / 2.0, w, h);
+        self.card(r, crate::theme::R_MENU, t, true);
+        self.hit(r, Hit::Block);
+        self.gfx.text("Password needed", Rect::new(r.x + 24.0, r.y + 20.0, w - 48.0, 28.0), Font::Display, 20.0, 600, Align::Left, t.text);
+        self.gfx.para(&format!("\u{201C}{name}\u{201D} is protected with a password. Type it to extract."), Rect::new(r.x + 24.0, r.y + 56.0, w - 48.0, 40.0), Font::Ui, 13.0, 400, Align::Left, t.text2, 20.0, false, 2);
+        let fr = Rect::new(r.x + 24.0, r.y + 100.0, w - 48.0, 32.0);
+        self.field_box(fr, true, t);
+        let mut mf = crate::fmt::Field::new(&masked);
+        mf.caret = masked.chars().count();
+        mf.anchor = mf.caret;
+        self.field_text(FieldId::None, &mf, Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), 13.0, true, t, &[]);
+        if masked.is_empty() {
+            self.gfx.text("Password", Rect::new(fr.x + 10.0, fr.y, fr.w - 20.0, fr.h), Font::Ui, 13.0, 400, Align::Left, t.text3);
+        }
+        self.hit(fr, Hit::Block);
+        if wrong {
+            self.gfx.text("That password does not open it. Try again.", Rect::new(r.x + 24.0, fr.b() + 6.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
+        }
+        let bw = 100.0;
+        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Extract", 0, if can { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(51), t);
+        self.button(Rect::new(r.r() - 24.0 - 2.0 * bw - 8.0, r.b() - 24.0 - 32.0, bw, 32.0), "Cancel", 0, crate::paint::Btn::Std, Hit::Dlg(50), t);
     }
 
     // ------------------------------------------------------------------ confirm box
