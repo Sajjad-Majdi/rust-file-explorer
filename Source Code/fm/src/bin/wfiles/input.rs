@@ -548,7 +548,7 @@ impl App {
     pub fn act(&mut self, a: Act) {
         // inside an archive nothing can be changed or copied out by the clipboard: Extract does it
         if matches!(self.pane().loc, Loc::Archive(..))
-            && matches!(a, Act::Cut | Act::Copy | Act::Paste | Act::PasteInto | Act::Rename | Act::Delete | Act::DeleteForGood | Act::NewFolder | Act::NewMenu | Act::NewDocument(..) | Act::Zip | Act::CompressDlg | Act::ExtractTo | Act::ExtractHere)
+            && matches!(a, Act::Cut | Act::Copy | Act::Paste | Act::PasteInto | Act::Rename | Act::Delete | Act::DeleteForGood | Act::NewFolder | Act::NewMenu | Act::NewDocument(..) | Act::Zip | Act::CompressDlg | Act::CompressRar | Act::ExtractTo | Act::ExtractHere)
         {
             return self.toast("Inside an archive nothing can be changed: use Extract selected", "", false);
         }
@@ -688,6 +688,13 @@ impl App {
                 let password = crate::arcview::password(&archive);
                 let select = (!picked.is_empty()).then_some(picked);
                 crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, crate::jobs::ArcJob { archive, sources: vec![], out: d, stem, here: false, select, strip: inner, password, create: None, split: None });
+            }
+            Act::CompressRar => {
+                if !paths.is_empty()
+                    && let Err(e) = fmcore::zip::winrar_add_dialog(&paths)
+                {
+                    self.toast_err(&e);
+                }
             }
             Act::CompressDlg => {
                 if paths.is_empty() {
@@ -3985,6 +3992,7 @@ impl App {
                     self.toast_err(&e);
                 }
             }
+            DropKind::More if matches!(it.act, Act::CompressRar) => self.act(Act::CompressRar),
             DropKind::OpenWith | DropKind::More => {
                 if let Some(verb) = it.shell.clone() {
                     // a shell entry (Open in Terminal, Open with VS Code, Send to ...), run in wfm.exe
@@ -5151,6 +5159,19 @@ pub fn more_items(m: &CtxMenu) -> Vec<MItem> {
         return vec![l];
     }
     let mut v = shell_rows(m, true);
+    // WinRAR's own Add window, first, when WinRAR is installed and the items are real files (not inside an archive)
+    if !m.bg
+        && m.paths.first().is_some_and(|p| p.exists())
+        && let Some(exe) = fmcore::zip::winrar_exe()
+    {
+        static ICON: std::sync::OnceLock<Option<std::sync::Arc<fmcore::menu::Icon>>> = std::sync::OnceLock::new();
+        let mut it = MItem::new("Compress to RAR...", 0xF012, Act::CompressRar);
+        it.icon = ICON.get_or_init(|| fmcore::menu::extract_icon(&exe.to_string_lossy(), 0, 32).map(std::sync::Arc::new)).clone();
+        if let Some(f) = v.first_mut() {
+            f.sep = true;
+        }
+        v.insert(0, it);
+    }
     if v.is_empty() {
         let mut n = MItem::new("Nothing more for this item", 0, Act::None);
         n.enabled = false;

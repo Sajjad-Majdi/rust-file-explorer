@@ -1,5 +1,6 @@
 //! Compress and extract for the window and `wfm`, on our own archive engine (`crate::archive`): no tar.exe,
-//! PowerShell, 7-Zip or WinRAR is ever started. Every run records one undo step that removes exactly what it made.
+//! PowerShell, 7-Zip or WinRAR is ever started for them. Every run records one undo step that removes exactly what
+//! it made. The one exception is "Compress to RAR...", which opens WinRAR's own window when WinRAR is installed.
 use crate::archive::{self, Error, Opts, Report};
 use crate::util::*;
 use std::path::{Path, PathBuf};
@@ -194,6 +195,55 @@ pub fn split_into_volumes(path: &Path, size: u64) -> Res<Vec<PathBuf>> {
     drop(src);
     std::fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     Ok(parts)
+}
+
+/// WinRAR.exe when WinRAR is installed (its App Paths entry, else the usual folders).
+pub fn winrar_exe() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe".encode_utf16().chain([0]).collect();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = vec![0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        let ok = unsafe { RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) }.is_ok();
+        if ok {
+            let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            let p = PathBuf::from(String::from_utf16_lossy(&buf[..len]).trim_matches('"'));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var_os(v))
+        .map(|d| PathBuf::from(d).join("WinRAR").join("WinRAR.exe"))
+        .find(|p| p.is_file())
+}
+
+/// Open WinRAR's own "Archive name and parameters" window for these items (the same command its Explorer menu
+/// runs). Many items go in a list file, so the command line never gets too long.
+pub fn winrar_add_dialog(paths: &[PathBuf]) -> Res<()> {
+    let exe = winrar_exe().ok_or("WinRAR is not installed")?;
+    let first = paths.first().ok_or("nothing to compress")?;
+    let dir = first.parent().map(Path::to_path_buf).unwrap_or_else(|| first.clone());
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["a", "-ep1", "-scul", "-r0", "-iext", "--", "."]).current_dir(&dir);
+    let len: usize = paths.iter().map(|p| p.as_os_str().len() + 3).sum();
+    if len < 24_000 {
+        cmd.args(paths);
+    } else {
+        // a UTF-16 list file (-scul), left in %TEMP% for WinRAR to read
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let list = std::env::temp_dir().join(format!("rfe-rar-{}-{nanos}.lst", std::process::id()));
+        let text: String = paths.iter().map(|p| format!("{}\r\n", p.display())).collect();
+        let bytes: Vec<u8> = [0xFEFFu16].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&list, bytes).map_err(|e| format!("cannot write the list of files: {e}"))?;
+        let mut arg = std::ffi::OsString::from("@");
+        arg.push(&list);
+        cmd.arg(arg);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot start WinRAR: {e}"))
 }
 
 #[cfg(test)]

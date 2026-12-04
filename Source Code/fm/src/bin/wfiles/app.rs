@@ -240,6 +240,8 @@ pub enum Act {
     ArcExtractSel,
     /// the Compress box (format, level, password)
     CompressDlg,
+    /// WinRAR's own "Archive name and parameters" window (only offered when WinRAR is installed)
+    CompressRar,
     WhatIs,
     CopyPath,
     Cut,
