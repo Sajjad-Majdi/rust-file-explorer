@@ -331,8 +331,11 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
             Err(_) => break Err(Error::Other("the archive worker stopped".into())),
         }
     };
+    // a job quicker than one poll still shows its size (the last progress the engine reported)
+    let last = prog.lock().unwrap().clone();
     set(q, id, |j| match r {
         Ok((out, rep)) => {
+            j.total = j.total.max(last.total).max(last.done);
             j.done = j.total;
             j.results = vec![out];
             j.errors = rep.failed.iter().map(|(p, why)| format!("{p}: {why}")).collect();

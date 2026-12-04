@@ -274,10 +274,11 @@ pub fn extract(path: &Path, dest: &Path, select: Option<&[String]>, strip: &str,
     let short = short_part(&parts);
     match (r, short) {
         (Err(e @ (Error::NeedPassword | Error::WrongPassword | Error::Cancelled | Error::MissingVolume(_))), _) => Err(e),
-        (Err(e), Some(part)) => Err(Error::Other(format!("{e} (part {part} is shorter than the other parts: it is cut or damaged)"))),
+        // one plain sentence instead of the decoder's own words (and no second note when the format added one)
+        (Err(_), Some(part)) => Err(Error::Other(format!("Part {part} is cut short or damaged: nothing could be extracted"))),
         (Ok(mut rep), Some(part)) if !rep.failed.is_empty() => {
             for f in &mut rep.failed {
-                f.1 = format!("{} (part {part} is cut or damaged)", f.1);
+                f.1 = format!("part {part} is cut short or damaged");
             }
             Ok(rep)
         }

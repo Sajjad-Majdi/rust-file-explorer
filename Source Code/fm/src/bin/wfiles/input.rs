@@ -4857,6 +4857,7 @@ impl App {
         let wrong = a.wrong;
         let show = a.show;
         let plain = a.field.clone();
+        let extract = matches!(a.then, crate::app::PwThen::Job(_));
         let can = !a.field.text.is_empty();
         self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim);
         self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
@@ -4866,7 +4867,7 @@ impl App {
         self.card(r, crate::theme::R_MENU, t, true);
         self.hit(r, Hit::Block);
         self.gfx.text("Password needed", Rect::new(r.x + 24.0, r.y + 20.0, w - 48.0, 28.0), Font::Display, 20.0, 600, Align::Left, t.text);
-        self.gfx.para(&format!("\u{201C}{name}\u{201D} is protected with a password. Type it to extract."), Rect::new(r.x + 24.0, r.y + 56.0, w - 48.0, 40.0), Font::Ui, 13.0, 400, Align::Left, t.text2, 20.0, false, 2);
+        self.gfx.para(&format!("\u{201C}{name}\u{201D} is protected with a password. Type it to {}.", if extract { "extract" } else { "open" }), Rect::new(r.x + 24.0, r.y + 56.0, w - 48.0, 40.0), Font::Ui, 13.0, 400, Align::Left, t.text2, 20.0, false, 2);
         let fr = Rect::new(r.x + 24.0, r.y + 100.0, w - 48.0, 32.0);
         self.field_box(fr, true, t);
         // the text leaves room for the eye button at the right end of the box
@@ -4882,7 +4883,7 @@ impl App {
             self.gfx.text("Wrong password. Try again.", Rect::new(r.x + 24.0, fr.b() + 6.0, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.warn);
         }
         let bw = 100.0;
-        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Extract", 0, if can { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(51), t);
+        self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), if extract { "Extract" } else { "Open" }, 0, if can { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(51), t);
         self.button(Rect::new(r.r() - 24.0 - 2.0 * bw - 8.0, r.b() - 24.0 - 32.0, bw, 32.0), "Cancel", 0, crate::paint::Btn::Std, Hit::Dlg(50), t);
     }
 
@@ -5040,7 +5041,7 @@ impl App {
         y += 50.0;
         if pw_on {
             self.gfx.fill(Rect::new(lx, y - 8.0, w - 48.0, 1.0), t.divider);
-            self.gfx.text("Optional: AES-256. Without the password nobody can open it, and it cannot be recovered.", Rect::new(lx, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
+            self.gfx.text("Optional AES-256 password. A lost password cannot be recovered.", Rect::new(lx, y, w - 48.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
             y += 24.0;
             field(self, "Password", &pw1, focus == 1, 72, y, "");
             y += 42.0;

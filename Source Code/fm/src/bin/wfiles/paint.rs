@@ -840,6 +840,16 @@ impl App {
             return v;
         }
         let mut v = vec![];
+        // inside an archive: the archive's folder, the archive, then the folders inside it
+        let arc_folder;
+        let loc = if let Loc::Archive(a, _) = loc
+            && let Some(parent) = a.parent()
+        {
+            arc_folder = Loc::Folder(parent.to_path_buf());
+            &arc_folder
+        } else {
+            loc
+        };
         match loc {
             Loc::Folder(p) => {
                 let s = p.to_string_lossy().to_string();
@@ -869,6 +879,16 @@ impl App {
                 }
             }
             other => v.push((other.title(), other.clone())),
+        }
+        if let Loc::Archive(a, inner) = &self.pane().loc {
+            if a.parent().is_some() {
+                v.push((fmcore::archive::file_name(a), Loc::Archive(a.clone(), String::new())));
+            }
+            let mut acc = String::new();
+            for part in inner.split('/').filter(|x| !x.is_empty()) {
+                acc = if acc.is_empty() { part.to_string() } else { format!("{acc}/{part}") };
+                v.push((part.to_string(), Loc::Archive(a.clone(), acc.clone())));
+            }
         }
         v
     }
