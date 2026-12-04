@@ -33,6 +33,10 @@ VIAddVersionKey "LegalCopyright" "Sajjad"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APPNAME}"
+; never offer "Reboot now": a file still in use (the old .exe of a running copy) is deleted at the next restart by
+; itself. With reboot support the finish page chose "Reboot now" and one click on Finish restarted the PC (a user
+; ran the setup a second time by mistake, 2026-12-04).
+!define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -42,6 +46,19 @@ VIAddVersionKey "LegalCopyright" "Sajjad"
 !insertmacro MUI_LANGUAGE "English"
 
 !include "FileFunc.nsh"
+; The same version already installed and the setup opened by hand (a double-click by mistake): open the app
+; instead of installing again. Silent runs (the app's updater, scripts) always install.
+Function .onInit
+  IfSilent init_done
+  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPID}" "DisplayVersion"
+  StrCmp $R0 "${VERSION}" 0 init_done
+  ReadRegStr $R1 HKCU "Software\${APPID}" "InstallDir"
+  IfFileExists "$R1\${EXE}" 0 init_done
+  Exec '"$R1\${EXE}"'
+  Abort
+  init_done:
+FunctionEnd
+
 ; /RUN (given by the app's own updater with /S): start the app again when the files are in place. The short wait
 ; lets the old window finish closing first, so the new one does not hand over to it.
 Function .onInstSuccess
@@ -88,6 +105,10 @@ Section "${APPNAME}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  ; the shell drops the icons it cached for the old files (else the taskbar keeps an earlier version's icon)
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x5, w "$INSTDIR\${EXE}", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x5, w "$SMPROGRAMS\${APPNAME}.lnk", p 0)'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   WriteRegStr HKCU "Software\${APPID}" "InstallDir" "$INSTDIR"
 
   WriteRegStr HKCU "${UNINST}" "DisplayName" "${APPNAME}"

@@ -135,6 +135,11 @@ impl Follow {
 
     /// Advance to now; returns true while still moving.
     pub fn step(&mut self) -> bool {
+        self.step_at(Self::W)
+    }
+
+    /// `step` with its own quickness (angular frequency, rad/s).
+    pub fn step_at(&mut self, w: f32) -> bool {
         let Some(last) = self.last else { return false };
         let now = Instant::now();
         let mut dt = (now - last).as_secs_f32().min(0.05);
@@ -142,7 +147,6 @@ impl Follow {
         // a few sub-steps keep the integration stable on slow frames
         while dt > 0.0 {
             let h = dt.min(0.008);
-            let w = Self::W;
             let acc = w * w * (self.target - self.value) - 2.0 * w * self.vel;
             self.vel += acc * h;
             self.value += self.vel * h;

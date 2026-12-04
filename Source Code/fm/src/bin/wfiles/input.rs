@@ -101,7 +101,7 @@ impl App {
             Hit::SideBinEmpty => "Empty Recycle Bin".to_string(),
             Hit::Shelf(p, k) => self.tab().panes.get(p)?.shelves.get(k)?.path.clone(),
             Hit::SortBtn => "Sort".to_string(),
-            Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)"][k.min(7) as usize].to_string(),
+            Hit::Cmd(k) => ["Cut (Ctrl+X)", "Copy (Ctrl+C)", "Paste (Ctrl+V)", "Rename (F2)", "Share", "Delete (Del)", "See more", "Details pane (Alt+Shift+P)", "Empty Recycle Bin", "Restore the selected items"][k.min(9) as usize].to_string(),
             Hit::Dp(_) => "Close (Alt+Shift+P)".to_string(),
             Hit::ViewQuick(0) => "Details (Ctrl+Shift+1)".to_string(),
             Hit::ViewQuick(_) => "Grid (Ctrl+Shift+2)".to_string(),
@@ -362,6 +362,9 @@ impl App {
         if it.recycled.is_some() {
             return;
         }
+        if it.kind == crate::ficons::Kind::Drive && self.unlock_instead(&it.path) {
+            return;
+        }
         // a library tile of This PC
         if let Some(id) = lib_tile_id(&it.path) {
             if new_tab { self.new_tab(Loc::Lib(id, None)) } else { self.go(Loc::Lib(id, None)) }
@@ -502,7 +505,7 @@ impl App {
         let dir = self.the_dir();
         // a DVD, a mounted ISO or a write-protected card: nothing is cut, renamed, deleted, made or pasted there
         // (the menus and the toolbar do not offer it; a key press says why)
-        let into_dir = matches!(a, Act::Paste | Act::NewFolder | Act::NewDocument(..) | Act::NewMenu | Act::Zip | Act::ExtractHere | Act::ExtractTo)
+        let into_dir = matches!(a, Act::Paste | Act::NewFolder | Act::NewDocument(..) | Act::NewMenu | Act::Zip)
             || (a == Act::PasteInto && sel.len() != 1);
         let on_sel = matches!(a, Act::Cut | Act::Rename | Act::BatchRename | Act::Delete | Act::DeleteForGood | Act::MoveToMenu | Act::PasteInto);
         let ro = if into_dir { dir.as_deref().filter(|d| self.read_only_at(d)) } else if on_sel { paths.iter().map(|p| p.as_path()).find(|p| self.read_only_at(p)) } else { None };
@@ -542,8 +545,14 @@ impl App {
             }
             Act::Paste | Act::PasteInto => {
                 let (files, cut) = crate::dnd::clipboard_files();
-                let dest = if a == Act::PasteInto && sel.len() == 1 && sel[0].is_dir { Some(sel[0].path.clone()) } else { dir };
+                // on This PC (no folder of its own) Ctrl+V goes into the one selected drive or folder, as in Explorer
+                let one_dir = (sel.len() == 1 && sel[0].is_dir && lib_tile_id(&sel[0].path).is_none()).then(|| sel[0].path.clone());
+                let dest = if a == Act::PasteInto { one_dir.or(dir) } else { dir.or(one_dir) };
                 match dest {
+                    Some(d) if self.read_only_at(&d) => {
+                        let name = crate::drives::cached_name(&d.to_string_lossy()).unwrap_or_else(|| d.display().to_string());
+                        self.toast_err(&format!("{name} is read-only: nothing can be changed there"));
+                    }
                     Some(d) if !files.is_empty() => {
                         jobs::add(&self.jobs, if cut { jobs::Kind::Move } else { jobs::Kind::Copy }, files, d);
                     }
@@ -576,12 +585,16 @@ impl App {
                 }
             }
             Act::Zip => {
-                let Some(d) = dir else { return };
                 if paths.is_empty() {
                     return;
                 }
                 if sel.len() == 1 && sel[0].is_archive() {
                     return self.act(Act::ExtractTo);
+                }
+                // a library view has no folder of its own: the zip goes next to the first item
+                let Some(d) = dir.or_else(|| paths[0].parent().map(|p| p.to_path_buf())) else { return };
+                if self.read_only_at(&d) {
+                    return self.toast_err("This place is read-only: nothing can be changed there");
                 }
                 let stem = if paths.len() == 1 { sel[0].name.rsplit_once('.').filter(|_| !sel[0].is_dir).map(|x| x.0.to_string()).unwrap_or(sel[0].name.clone()) } else { folder_title(&d) };
                 let mut out = d.join(format!("{stem}.zip"));
@@ -595,7 +608,14 @@ impl App {
                 });
             }
             Act::ExtractTo | Act::ExtractHere => {
-                let (Some(d), Some(it)) = (dir, sel.first().cloned()) else { return };
+                // next to the archive itself: a library or a search lists files from many folders (and a library
+                // view has no folder of its own, so this did nothing there)
+                let Some(it) = sel.first().cloned() else { return };
+                let Some(d) = it.path.parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).or(dir) else { return };
+                if self.read_only_at(&d) {
+                    let name = crate::drives::cached_name(&d.to_string_lossy()).unwrap_or_else(|| d.display().to_string());
+                    return self.toast_err(&format!("{name} is read-only: nothing can be changed there"));
+                }
                 // never overwrites: a taken name gets "name (2)", and one undo removes only what this run made
                 let here = a == Act::ExtractHere;
                 let stem = archive_stem(&it.name);
@@ -696,6 +716,47 @@ impl App {
             Act::Split => self.toggle_split(),
             Act::Settings => self.open_settings(),
             Act::Undo => self.undo(),
+            Act::CreateShortcut => {
+                let Some(it) = sel.first().cloned() else { return };
+                match fmcore::startmenu::create_shortcut_next_to(&it.path) {
+                    Ok(lnk) => {
+                        let place = lnk.parent().map(folder_title).unwrap_or_default();
+                        self.toast(&format!("Shortcut made in {place}: "), &lnk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), true);
+                        if dir.as_deref().is_some_and(|d| lnk.parent().is_some_and(|p| fmcore::util::path_eq(p, d))) {
+                            self.pane_mut().want = Some(lnk);
+                            let (t, pi) = (self.cur, self.tab().active);
+                            self.load(t, pi, true);
+                        }
+                    }
+                    Err(e) => self.toast_err(&e),
+                }
+            }
+            Act::StartMenu => {
+                let Some(it) = sel.first().cloned() else { return };
+                let name = fmcore::startmenu::entry_name(&it.path);
+                if let Some(lnk) = fmcore::startmenu::find(&it.path) {
+                    // off Start's pinned grid first (while the shortcut is still there), then the shortcut itself
+                    let target = it.path.clone();
+                    self.spawn(move || {
+                        let _ = crate::outproc::invoke(&[lnk], "unpinfromstartscreen");
+                        match fmcore::startmenu::remove(&target) {
+                            Ok(_) => Msg::Toast { text: format!("Removed from the Start menu: {name}"), undo: false },
+                            Err(e) => Msg::ToastErr(e),
+                        }
+                    });
+                } else {
+                    match fmcore::startmenu::add(&it.path) {
+                        Ok(lnk) => {
+                            self.toast("Added to the Start menu (All apps and search): ", &name, true);
+                            // and to Start's pinned grid where Windows allows it (best effort, out of process)
+                            std::thread::spawn(move || {
+                                let _ = crate::outproc::invoke(&[lnk], "pintostartscreen");
+                            });
+                        }
+                        Err(e) => self.toast_err(&e),
+                    }
+                }
+            }
             Act::Pin => {
                 let p = if sel.len() == 1 && sel[0].is_dir { Some(sel[0].path.clone()) } else { dir };
                 if let Some(p) = p {
@@ -768,6 +829,12 @@ impl App {
                     self.spawn(move || Msg::OpenWith { path: p, apps: fmcore::shell::open_with_list(&ext, false).unwrap_or_default() });
                 }
             }
+            Act::Bde(n) => {
+                if let Some(it) = sel.first() {
+                    let p = it.path.clone();
+                    self.bde_act(&p, n);
+                }
+            }
             Act::Eject => {
                 if let Some(it) = sel.first() {
                     let root = it.path.clone();
@@ -778,7 +845,7 @@ impl App {
                 self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin));
             }
             Act::TabNew | Act::TabClose | Act::TabCloseOthers | Act::TabCloseRight | Act::TabDuplicate => self.tab_act(a),
-            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove => self.side_act(a),
+            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideBde(_) | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove | Act::LibHide => self.side_act(a),
             Act::EditUndo | Act::EditCut | Act::EditCopy | Act::EditPaste | Act::EditDelete | Act::EditSelectAll => self.edit_act(a),
             Act::MoreMenu | Act::None => {}
         }
@@ -884,6 +951,9 @@ impl App {
                     items.push(MItem::new("Unpin from sidebar", 0xE77A, Act::SideUnpin).sep());
                 }
                 items.push(MItem::new("Copy path", 0xE71B, Act::SideCopyPath).sep());
+                if is_drive {
+                    items.extend(self.bde_items(p, true));
+                }
                 if is_drive && !self.is_disc(p) {
                     items.push(MItem::new("Clean up", crate::cleanup_page::BROOM, Act::Cleanup(crate::cleanup_page::Command::SideDrive)).sep());
                 }
@@ -901,7 +971,11 @@ impl App {
         let Some(loc) = self.menu_side.take() else { return };
         let path = loc.path().map(|p| p.to_path_buf());
         match a {
-            Act::SideOpen => self.go(loc),
+            Act::SideOpen => {
+                if !path.as_deref().is_some_and(|p| self.unlock_instead(p)) {
+                    self.go(loc);
+                }
+            }
             Act::Cleanup(cmd) => self.cleanup_action(cmd, path),
             Act::SideNewTab => self.new_tab(loc),
             Act::SideEmptyBin => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
@@ -913,6 +987,11 @@ impl App {
             Act::LibRemove => {
                 if let Loc::Lib(id, _) = loc {
                     self.lib_remove_ask(id);
+                }
+            }
+            Act::LibHide => {
+                if let Loc::Lib(id, _) = loc {
+                    self.lib_set_hidden(&id, true);
                 }
             }
             Act::SideUnpin => {
@@ -930,6 +1009,11 @@ impl App {
             Act::SideEject => {
                 if let Some(p) = path {
                     self.eject_drive(&p);
+                }
+            }
+            Act::SideBde(n) => {
+                if let Some(p) = path {
+                    self.bde_act(&p, n);
                 }
             }
             Act::SideCopyPath => {
@@ -1804,6 +1888,10 @@ impl App {
                     let r = self.hits.iter().rev().find(|x| x.1 == h).map(|x| x.0).unwrap_or_default();
                     self.open_drop(DropKind::CmdMore, r, 240.0);
                 }
+                // the Recycle Bin page (enabled only while it has something in it / something is selected)
+                8 if self.pane().loc == Loc::RecycleBin && !self.pane().rows().is_empty() => self.act(Act::EmptyBin),
+                9 if self.pane().loc == Loc::RecycleBin && !self.pane().sel.is_empty() => self.act(Act::Restore),
+                8 | 9 => {}
                 _ => self.act(Act::DetailsPane),
             },
             Hit::Dp(_) => self.act(Act::DetailsPane),
@@ -1825,8 +1913,11 @@ impl App {
                     self.lib_side_click(i);
                 }
             }
-            Hit::SideGroup(_) => {
-                self.side_press(h, x, y);
+            // a click folds or opens the group (on release, when it did not become a drag)
+            Hit::SideGroup(id) => {
+                if !self.side_press(h, x, y) {
+                    self.side_fold(id);
+                }
             }
             // its own place first: the button sits inside the Recycle Bin row (the row itself would open the bin)
             Hit::SideBinEmpty => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
@@ -2183,6 +2274,7 @@ impl App {
                 self.toggle_split();
             } else {
                 self.look.side_collapsed = !self.look.side_collapsed;
+                self.sb.width_kick = true;
                 self.save_look();
             }
             return;
@@ -3302,6 +3394,8 @@ impl App {
                 e.enabled = !self.is_ejecting(&sel[0].path);
                 items.push(e);
             }
+            // BitLocker: Unlock drive / Lock drive / Manage BitLocker (Farhadian, 2026-12-04)
+            items.extend(self.bde_items(&sel[0].path, false));
             // a disc (DVD, mounted ISO) is read-only: nothing to clean up there
             if !self.is_disc(&sel[0].path) {
                 items.push(MItem::new("Clean up", crate::cleanup_page::BROOM, Act::Cleanup(crate::cleanup_page::Command::Drive)).sep());
@@ -3360,6 +3454,12 @@ impl App {
         }
         if one && sel[0].is_dir {
             items.push(pin_item(Some(&sel[0].path)));
+        }
+        // Windows' own "Create shortcut" / "Pin to Start" only half work outside File Explorer: our own entries
+        if one && lib_tile_id(&sel[0].path).is_none() {
+            items.push(MItem::new("Create shortcut", 0xE71B, Act::CreateShortcut));
+            let on_start = fmcore::startmenu::find(&sel[0].path).is_some();
+            items.push(MItem::new(if on_start { "Remove from Start menu" } else { "Add to Start menu" }, 0xECA5, Act::StartMenu));
         }
         // folders: into a library, or (inside one) out of it
         if sel.iter().all(|i| i.is_dir) {
@@ -4082,9 +4182,13 @@ impl App {
             1 => {
                 let exe = std::env::current_exe().unwrap_or_default();
                 match fmcore::defaultfm::set(&exe) {
-                    // one short hint: the taskbar's File Explorer button cannot be redirected, a pin of ours can
-                    Ok(()) => self.toast("Set as default. Tip: pin Rust File Explorer to the taskbar in place of File Explorer", "", false),
+                    Ok(()) => self.toast("Set as default. File Explorer windows open here from now on", "", false),
                     Err(e) => self.toast_err(&e),
+                }
+            }
+            58 => {
+                if let Err(e) = fmcore::defaultfm::set_catch_explorer(!fmcore::defaultfm::catch_explorer()) {
+                    self.toast_err(&e);
                 }
             }
             2 => match fmcore::defaultfm::restore() {
@@ -4151,6 +4255,12 @@ impl App {
             28 => self.look.show_drives = !self.look.show_drives,
             29 => self.look.show_recent = !self.look.show_recent,
             37 => self.look.show_libs = !self.look.show_libs,
+            38 => self.look.side_float = !self.look.side_float,
+            // the groups of the This PC page
+            54 => self.look.pc_drives = !self.look.pc_drives,
+            55 => self.look.pc_libs = !self.look.pc_libs,
+            56 => self.look.pc_pinned = !self.look.pc_pinned,
+            57 => self.look.pc_recent = !self.look.pc_recent,
             30 => self.look.col_date = !self.look.col_date,
             31 => self.look.col_type = !self.look.col_type,
             32 => self.look.col_size = !self.look.col_size,
@@ -4196,7 +4306,7 @@ impl App {
             _ => {}
         }
         // 53: a click or drag in the colour field ends (it already showed live; now it is saved)
-        if (20..=53).contains(&k) {
+        if (20..=57).contains(&k) {
             self.look_changed();
         }
         self.invalidate();

@@ -351,6 +351,9 @@ pub struct Drive {
     pub eject: &'static str,
     /// Nothing can be written there: a DVD / CD, a mounted ISO, a write-protected card or a read-only volume.
     pub read_only: bool,
+    /// System.Volume.BitLockerProtection (0 = not read; 1 on, 2 off, 3 suspended, 6 locked): see [`crate::bitlocker`].
+    /// Filled by the window through `wfm bitlocker` (the shell property loads shell code it keeps out of the window).
+    pub bitlocker: u32,
 }
 
 pub(crate) fn drive_kind(root: &str) -> &'static str {
@@ -374,7 +377,7 @@ pub fn drives_fast() -> Vec<Drive> {
         .map(|i| {
             let root = format!("{}:\\", (b'A' + i as u8) as char);
             let kind = drive_kind(&root);
-            Drive { kind, root, label: String::new(), fs: String::new(), free: 0, total: 0, ready: false, remote: String::new(), timed_out: false, eject: "", read_only: kind == "cdrom" }
+            Drive { kind, root, label: String::new(), fs: String::new(), free: 0, total: 0, ready: false, remote: String::new(), timed_out: false, eject: "", read_only: kind == "cdrom", bitlocker: 0 }
         })
         // a letter that is going away right now (or a subst of a folder that is gone) has no root: not a drive
         .filter(|d| d.kind != "none")

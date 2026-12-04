@@ -72,6 +72,15 @@ pub struct Look {
     pub show_recent: bool,
     /// the Libraries group of the sidebar
     pub show_libs: bool,
+    /// the sidebar is a card with a small margin from the window's edges (Personalize > Layout)
+    pub side_float: bool,
+    /// sidebar groups folded to their header ("drives", "libraries", "pinned", "recent")
+    pub side_folded: Vec<String>,
+    /// the groups of the This PC page
+    pub pc_drives: bool,
+    pub pc_libs: bool,
+    pub pc_pinned: bool,
+    pub pc_recent: bool,
     pub col_date: bool,
     pub col_size: bool,
     pub col_type: bool,
@@ -120,6 +129,12 @@ impl Default for Look {
             show_drives: true,
             show_recent: true,
             show_libs: true,
+            side_float: true,
+            side_folded: vec![],
+            pc_drives: true,
+            pc_libs: true,
+            pc_pinned: true,
+            pc_recent: false,
             col_date: true,
             col_size: true,
             col_type: false,
@@ -173,6 +188,13 @@ impl Look {
             show_drives: b("show_drives", true),
             show_recent: b("show_recent", true),
             show_libs: b("show_libraries", true),
+            side_float: b("floating_sidebar", true),
+            side_folded: v["sidebar_folded"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect()).unwrap_or_default(),
+            pc_drives: b("pc_drives", true),
+            pc_libs: b("pc_libraries", true),
+            // (before these switches, This PC's pinned folders followed the sidebar's Pinned switch)
+            pc_pinned: v["pc_pinned"].as_bool().unwrap_or_else(|| b("show_pinned", true)),
+            pc_recent: b("pc_recent", false),
             col_date: b("column_date", true),
             col_size: b("column_size", true),
             col_type: b("column_type", false),
@@ -204,6 +226,8 @@ impl Look {
             "density": self.density, "font": self.font, "icons": self.icons, "side_width": self.side_w.round(), "sidebar_collapsed": self.side_collapsed,
             "corners": if self.square { "square" } else { "rounded" },
             "show_pinned": self.show_pinned, "show_drives": self.show_drives, "show_recent": self.show_recent, "show_libraries": self.show_libs,
+            "floating_sidebar": self.side_float, "sidebar_folded": self.side_folded,
+            "pc_drives": self.pc_drives, "pc_libraries": self.pc_libs, "pc_pinned": self.pc_pinned, "pc_recent": self.pc_recent,
             "column_date": self.col_date, "column_size": self.col_size, "column_type": self.col_type,
             "width_date": self.w_date.round(), "width_size": self.w_size.round(), "width_type": self.w_type.round(),
             "start": self.start, "last": self.last,
@@ -307,6 +331,21 @@ impl Look {
             "drives" => self.show_drives = on(val),
             "recent" => self.show_recent = on(val),
             "libraries" => self.show_libs = on(val),
+            "float" | "floating_sidebar" => self.side_float = on(val),
+            "pc_drives" => self.pc_drives = on(val),
+            "pc_libraries" => self.pc_libs = on(val),
+            "pc_pinned" => self.pc_pinned = on(val),
+            "pc_recent" => self.pc_recent = on(val),
+            // "fold drives" / "unfold drives"
+            "fold" | "unfold" => {
+                if !["drives", "libraries", "pinned", "recent"].contains(&val) {
+                    return false;
+                }
+                self.side_folded.retain(|g| g != val);
+                if key == "fold" {
+                    self.side_folded.push(val.to_string());
+                }
+            }
             "date" => self.col_date = on(val),
             "size" => self.col_size = on(val),
             "type" => self.col_type = on(val),
@@ -334,5 +373,18 @@ mod tests {
         assert_eq!(v["details_pane"], true);
         assert!(l.set("toolbar", "compact"));
         assert_eq!(l.to_json()["toolbar"], "compact");
+    }
+
+    #[test]
+    fn sidebar_and_this_pc_switches_are_kept() {
+        let mut l = Look::default();
+        assert!(l.side_float && l.pc_drives && l.pc_libs && l.pc_pinned && !l.pc_recent);
+        assert!(l.set("fold", "libraries") && l.set("fold", "recent") && l.set("fold", "libraries"));
+        assert_eq!(l.side_folded, vec!["recent".to_string(), "libraries".to_string()]);
+        assert!(l.set("unfold", "recent") && !l.set("fold", "nothing"));
+        assert!(l.set("float", "off") && l.set("pc_recent", "on") && l.set("pc_drives", "off"));
+        let v = l.to_json();
+        assert_eq!((v["floating_sidebar"].as_bool(), v["pc_recent"].as_bool(), v["pc_drives"].as_bool()), (Some(false), Some(true), Some(false)));
+        assert_eq!(v["sidebar_folded"], serde_json::json!(["libraries"]));
     }
 }

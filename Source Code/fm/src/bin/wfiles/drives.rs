@@ -129,6 +129,19 @@ fn letter(root: &str) -> Option<char> {
     (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| (b[0] as char).to_ascii_uppercase())
 }
 
+/// Windows' own BitLocker icons for the drive menu (as Explorer shows them): 0 unlock = bdeunlock.exe (the drive
+/// with keys), 1 lock = imageres.dll's padlock, 2 manage = fvecpl.dll (BitLocker's Control Panel icon).
+fn bde_icon(which: usize) -> Option<std::sync::Arc<fmcore::menu::Icon>> {
+    static ICONS: std::sync::OnceLock<[Option<std::sync::Arc<fmcore::menu::Icon>>; 3]> = std::sync::OnceLock::new();
+    ICONS
+        .get_or_init(|| {
+            let sys = format!(r"{}\System32", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+            let one = |file: &str, index: i32| fmcore::menu::extract_icon(&format!(r"{sys}\{file}"), index, 32).map(std::sync::Arc::new);
+            [one("bdeunlock.exe", 0), one("imageres.dll", 54), one("fvecpl.dll", 0)]
+        })[which]
+        .clone()
+}
+
 /// "G:\" for a path on a lettered drive.
 fn root_of(p: &Path) -> Option<String> {
     letter(&p.to_string_lossy()).map(|l| format!("{l}:\\"))
@@ -242,7 +255,30 @@ impl App {
     pub fn refresh_drives(&mut self) {
         self.dw.seq += 1;
         let seq = self.dw.seq;
-        self.spawn(move || Msg::Drives(seq, fmcore::shell::drives_within(Duration::from_millis(1500))));
+        self.spawn(move || {
+            let mut d = fmcore::shell::drives_within(Duration::from_millis(1500));
+            // BitLocker state of the local disks (a locked one shows as not ready): read out of process
+            let roots: Vec<String> = d.iter().filter(|x| matches!(x.kind, "fixed" | "removable")).map(|x| x.root.clone()).collect();
+            let mut codes = crate::outproc::bitlocker(&roots);
+            // tests only (no BitLocker drive on the test PC): WFM_TEST_BDE="D:=6,E:=1" sets the states shown
+            if std::env::var("WFILES_TEST").is_ok()
+                && let Ok(v) = std::env::var("WFM_TEST_BDE")
+            {
+                for part in v.split(',') {
+                    if let Some((d, c)) = part.split_once('=')
+                        && let Ok(c) = c.trim().parse::<u32>()
+                    {
+                        codes.push((format!("{}\\", d.trim().trim_end_matches('\\')), c));
+                    }
+                }
+            }
+            for (r, code) in codes {
+                if let Some(x) = d.iter_mut().find(|x| x.root.eq_ignore_ascii_case(&r)) {
+                    x.bitlocker = code;
+                }
+            }
+            Msg::Drives(seq, d)
+        });
     }
 
     /// The window became active: drive letters that differ from the list, or drives without media (a card or
@@ -271,7 +307,7 @@ impl App {
 
     fn set_drives(&mut self, d: Vec<Drive>) {
         let changed = d.len() != self.drives.len()
-            || d.iter().zip(&self.drives).any(|(a, b)| a.root != b.root || a.label != b.label || a.ready != b.ready || a.free != b.free || a.total != b.total || a.eject != b.eject || a.kind != b.kind);
+            || d.iter().zip(&self.drives).any(|(a, b)| a.root != b.root || a.label != b.label || a.ready != b.ready || a.free != b.free || a.total != b.total || a.eject != b.eject || a.kind != b.kind || a.bitlocker != b.bitlocker);
         self.drives = d;
         self.dw.mask = mask_of(&self.drives);
         if let Ok(mut n) = NAMES.lock() {
@@ -517,6 +553,146 @@ impl App {
 
     /// Eject a drive (menu "Eject"): the panes inside it let go of it first, the eject runs on a worker thread, and
     /// on success the drive leaves the list at once.
+    /// The BitLocker state of the drive under `p` (from the last drive read).
+    pub fn bde_of(&self, p: &Path) -> fmcore::bitlocker::Bde {
+        let Some(root) = root_of(p) else { return fmcore::bitlocker::Bde::None };
+        self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(&root)).map(|d| fmcore::bitlocker::Bde::from_code(d.bitlocker)).unwrap_or(fmcore::bitlocker::Bde::None)
+    }
+
+    /// The padlock a BitLocker drive shows on its icon (as in Explorer): closed when locked, open when encrypted and
+    /// open to use; None without BitLocker.
+    pub fn bde_glyph(&self, p: &Path) -> Option<u32> {
+        use fmcore::bitlocker::Bde;
+        match self.bde_of(p) {
+            Bde::Locked => Some(0xE72E),
+            Bde::On | Bde::Suspended | Bde::Changing => Some(0xE785),
+            _ => None,
+        }
+    }
+
+    /// A small drawn padlock (the BitLocker mark), centred on (cx, cy), `rad` = half its width, in the accent colour
+    /// like the Windows mark on the system drive: shut when the drive is locked, the shackle lifted when it is open.
+    /// `bg` is the colour of its keyhole.
+    pub fn lock_badge(&mut self, cx: f32, cy: f32, rad: f32, glyph: u32, bg: crate::gfx::C, t: &crate::theme::Theme) {
+        use crate::gfx::Rect;
+        let locked = glyph == 0xE72E;
+        let s = rad * 2.0;
+        let col = t.accent;
+        let line = (s * 0.15).max(1.3);
+        // the body (lower part) and the shackle (an arch above it; lifted when open)
+        let body = Rect::new(cx - s * 0.5, cy - s * 0.08, s, s * 0.58);
+        let (aw, ah) = (s * 0.6, s * 0.66);
+        if locked {
+            // shut: both legs of the shackle go into the body
+            let arch = Rect::new(cx - aw / 2.0, body.y - ah * 0.7, aw, ah);
+            let above = Rect::new(arch.x - line * 2.0, arch.y - line * 2.0, arch.w + line * 4.0, body.y - arch.y + line * 2.0 + 0.5);
+            self.gfx.clip(above);
+            self.gfx.stroke_round(arch, aw / 2.0, col, line);
+            self.gfx.unclip();
+        } else {
+            // open: the shackle is lifted; its right leg stays in the body, its left leg stops short of it, leaving a
+            // gap (Windows' own "unlocked" padlock)
+            let arch = Rect::new(cx - aw / 2.0, body.y - ah * 0.7 - s * 0.2, aw, ah + s * 0.2);
+            let gap = s * 0.2;
+            // the round top and both legs, down to the gap
+            self.gfx.clip(Rect::new(arch.x - line * 2.0, arch.y - line * 2.0, arch.w + line * 4.0, body.y - gap - arch.y + line * 2.0));
+            self.gfx.stroke_round(arch, aw / 2.0, col, line);
+            self.gfx.unclip();
+            // the right leg on, into the body
+            self.gfx.clip(Rect::new(arch.cx(), body.y - gap - 0.5, arch.w / 2.0 + line * 2.0, gap + 1.0));
+            self.gfx.stroke_round(arch, aw / 2.0, col, line);
+            self.gfx.unclip();
+        }
+        self.gfx.fill_round(body, s * 0.16, col);
+        // keyhole
+        self.gfx.ellipse(cx, body.cy() - s * 0.03, (s * 0.09).max(1.0), bg, true, 1.0);
+    }
+
+    /// The BitLocker entries of a drive's menu, as Explorer has them: Turn on BitLocker (off), Unlock drive (locked),
+    /// Lock drive (open data drive), Manage BitLocker. `side`: the sidebar's menu.
+    pub fn bde_items(&self, p: &Path, side: bool) -> Vec<MItem> {
+        use fmcore::bitlocker::{Bde, is_system_drive};
+        let act = |n: u8| if side { Act::SideBde(n) } else { Act::Bde(n) };
+        let state = self.bde_of(p);
+        let root = root_of(p).unwrap_or_default();
+        let mut v = vec![];
+        // (Windows Home reports "off" too but has no BitLocker wizard)
+        if state == Bde::Off && fmcore::bitlocker::can_turn_on() {
+            let mut o = MItem::new("Turn on BitLocker", 0xE72E, act(3)).sep();
+            o.icon = bde_icon(2);
+            v.push(o);
+        }
+        if state == Bde::Locked {
+            let mut u = MItem::new("Unlock drive", 0xE785, act(0)).sep();
+            u.icon = bde_icon(0);
+            v.push(u);
+        }
+        if matches!(state, Bde::On | Bde::Suspended) && !is_system_drive(&root) {
+            let mut l = MItem::new("Lock drive", 0xE72E, act(1)).sep();
+            l.icon = bde_icon(1);
+            v.push(l);
+        }
+        if state.manageable() {
+            let mut m = MItem::new("Manage BitLocker", 0xE8D7, act(2));
+            m.sep = v.is_empty();
+            m.icon = bde_icon(2);
+            v.push(m);
+        }
+        v
+    }
+
+    /// Unlock (Windows' password prompt), lock (administrator prompt, then manage-bde), manage a BitLocker drive or
+    /// turn BitLocker on (3: Windows' wizard).
+    pub fn bde_act(&mut self, p: &Path, what: u8) {
+        let Some(root) = root_of(p) else { return };
+        match what {
+            0 => {
+                if let Err(e) = fmcore::bitlocker::unlock(&root) {
+                    self.toast_err(&e);
+                }
+            }
+            1 => {
+                // the drive is about to vanish from under these panes: let go of it first (as for Eject)
+                for t in 0..self.tabs.len() {
+                    for pn in 0..self.tabs[t].panes.len() {
+                        let inside = self.tabs[t].panes[pn].loc.path().and_then(root_of).is_some_and(|r| r.eq_ignore_ascii_case(&root));
+                        if inside {
+                            self.tabs[t].panes[pn].watch.clear();
+                        }
+                    }
+                }
+                let name = self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(&root)).map(drive_name).unwrap_or_else(|| root.clone());
+                self.spawn(move || match fmcore::bitlocker::lock(&root) {
+                    Ok(true) => Msg::Toast { text: format!("{name} is locked"), undo: false },
+                    Ok(false) => Msg::Toast { text: "Locking was cancelled".into(), undo: false },
+                    Err(e) => Msg::ToastErr(e),
+                });
+            }
+            3 => {
+                // the administrator prompt waits for an answer: not on the window's thread
+                self.spawn(move || match fmcore::bitlocker::turn_on(&root) {
+                    Ok(()) => Msg::Nothing,
+                    Err(e) => Msg::ToastErr(e),
+                });
+            }
+            _ => {
+                if let Err(e) = fmcore::bitlocker::manage(&root) {
+                    self.toast_err(&e);
+                }
+            }
+        }
+    }
+
+    /// A locked BitLocker drive opened (click, Enter): Windows' unlock prompt instead of an empty, unreadable drive.
+    pub fn unlock_instead(&mut self, p: &Path) -> bool {
+        let is_root = root_of(p).is_some_and(|r| p.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(r.trim_end_matches('\\')));
+        if is_root && self.bde_of(p) == fmcore::bitlocker::Bde::Locked {
+            self.bde_act(p, 0);
+            return true;
+        }
+        false
+    }
+
     pub fn eject_drive(&mut self, root: &Path) {
         let Some(root) = root_of(root) else { return };
         if self.is_ejecting(Path::new(&root)) {
@@ -627,7 +803,7 @@ mod tests {
     use super::*;
 
     fn drive(root: &str, kind: &'static str, label: &str, remote: &str) -> Drive {
-        Drive { root: root.into(), label: label.into(), kind, fs: String::new(), free: 0, total: 0, ready: true, remote: remote.into(), timed_out: false, eject: "", read_only: kind == "cdrom" }
+        Drive { root: root.into(), label: label.into(), kind, fs: String::new(), free: 0, total: 0, ready: true, remote: remote.into(), timed_out: false, eject: "", read_only: kind == "cdrom", bitlocker: 0 }
     }
 
     #[test]

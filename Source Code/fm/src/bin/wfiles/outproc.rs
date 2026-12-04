@@ -32,6 +32,25 @@ fn icon(s: &str) -> Option<Icon> {
     Some(Icon { width: w, height: h, bgra })
 }
 
+/// BitLocker states of drive roots ("D:\\", code), read by `wfm bitlocker` (empty when wfm.exe is missing or slow).
+pub fn bitlocker(roots: &[String]) -> Vec<(String, u32)> {
+    let Some(exe) = wfm_exe().filter(|_| !roots.is_empty()) else {
+        return vec![];
+    };
+    let mut c = fmcore::util::hidden_command(&exe);
+    c.arg("bitlocker").args(roots).arg("--json");
+    let Ok(out) = c.output() else {
+        return vec![];
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return vec![];
+    };
+    v["drives"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| Some((d["root"].as_str()?.to_string(), d["code"].as_u64()? as u32))).collect())
+        .unwrap_or_default()
+}
+
 /// The menu's shell entries and (for one file) the apps of its type, with their icons.
 pub fn menu_data(paths: &[PathBuf], ext: Option<&str>) -> (Vec<MenuItem>, Apps) {
     if let Some(exe) = wfm_exe() {

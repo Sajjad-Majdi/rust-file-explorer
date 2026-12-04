@@ -23,6 +23,7 @@
 //! | Recycle Bin list / restore / empty | [`recycle::list_all`], [`recycle::find_item`], [`recycle::restore`], [`recycle::empty_all`] |
 //! | Search without Everything (folder walk) | [`search::walk_search`], [`search::Engine`] |
 //! | Network: shares of a server, mapped drives with a timeout | [`shell::server_shares`], [`shell::drives_within`] |
+//! | BitLocker on a drive: state, unlock prompt, lock, manage | [`bitlocker::state`], [`bitlocker::lock`] |
 //! | Eject a USB stick / card / DVD / mounted ISO, mount a disc image | [`volume::eject`], [`volume::mount_image`] |
 //! | Phones and cameras (MTP) through the Shell namespace | [`namespace::portable_devices`], [`namespace::children`], [`namespace::copy`] |
 //! | Right-click menu with app extensions | [`menu::list`], [`menu::invoke`] |
@@ -40,6 +41,7 @@ pub mod ai;
 pub mod aibrowser;
 pub mod ailogin;
 pub mod aiweb;
+pub mod bitlocker;
 pub mod cleanup;
 pub mod deepseek;
 pub mod mistral;
@@ -67,6 +69,7 @@ pub mod recycle;
 pub mod rx;
 pub mod search;
 pub mod shell;
+pub mod startmenu;
 pub mod sideorder;
 pub mod thumb;
 pub mod update;

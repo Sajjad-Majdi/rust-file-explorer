@@ -155,7 +155,8 @@ pub fn grid_cols(list: Rect, z: f32, g: f32) -> usize {
     (((list.w - 40.0 + sx) / (grid_tile(z, g).0 + sx)).floor() as usize).max(1)
 }
 
-/// This PC page: drive tiles, then the pinned folders, both in a wrapping grid.
+/// This PC page: its sections (Drives, Libraries, Pinned, Recent; each can be turned off in Settings), one after
+/// the other, their tiles in a wrapping grid. A section with no tiles takes no room.
 #[derive(Clone, Copy, Debug)]
 pub struct PcLay {
     pub tw: f32,
@@ -163,13 +164,31 @@ pub struct PcLay {
     pub n_d: usize,
     /// library tiles (after the drives)
     pub n_l: usize,
+    /// pinned folders (after the libraries); the rest are recent items
+    pub n_p: usize,
     pub head_l: f32,
     pub y_l: f32,
     pub head_d: f32,
     pub y_d: f32,
     pub head_p: f32,
     pub y_p: f32,
+    pub head_r: f32,
+    pub y_r: f32,
     pub h: f32,
+}
+
+/// The This PC sections stacked from the top: for (tile count, tile height) of each, its (title y, first tile y),
+/// and the content's height. `cols` tiles to a row.
+pub fn pc_sections(counts: [(usize, f32); 4], cols: usize) -> ([(f32, f32); 4], f32) {
+    let mut y = 10.0;
+    let mut out = [(0.0, 0.0); 4];
+    for (k, (n, th)) in counts.into_iter().enumerate() {
+        out[k] = (y, y + 34.0);
+        if n > 0 {
+            y += 34.0 + n.div_ceil(cols.max(1)) as f32 * (th + 8.0) + 14.0;
+        }
+    }
+    (out, y - 2.0)
 }
 pub const PC_TILE_D: f32 = 68.0;
 pub const PC_TILE_P: f32 = 56.0;
@@ -178,21 +197,16 @@ pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let rows = a.tabs[t].panes[p].rows();
     let n_d = rows.iter().take_while(|i| i.kind == crate::ficons::Kind::Drive).count();
     let n_l = rows.iter().skip(n_d).take_while(|i| lib_tile_id(&i.path).is_some()).count();
-    let n_p = rows.len() - n_d - n_l;
+    // the pinned folders come before the recent items (which never repeat a pinned folder)
+    let pinned = |p: &std::path::Path| a.side.iter().any(|(_, _, _, l)| matches!(l, Loc::Folder(d) if d.as_path() == p));
+    let n_p = if a.look.pc_pinned { rows.iter().skip(n_d + n_l).take_while(|i| pinned(&i.path)).count() } else { 0 };
+    let n_r = rows.len() - n_d - n_l - n_p;
     let avail = (list.w - 40.0).max(120.0);
     // the tiles share the whole width (no empty band on the right)
     let cols = (((avail + 12.0) / (260.0 + 12.0)).floor() as usize).max(1);
     let tw = (avail + 12.0) / cols as f32 - 12.0;
-    let head_d = 10.0;
-    let y_d = head_d + 34.0;
-    let rows_d = n_d.div_ceil(cols);
-    let head_l = y_d + rows_d as f32 * (PC_TILE_D + 8.0) + 14.0;
-    let y_l = head_l + 34.0;
-    let head_p = if n_l == 0 { head_l } else { y_l + n_l.div_ceil(cols) as f32 * (PC_TILE_P + 8.0) + 14.0 };
-    let y_p = head_p + 34.0;
-    let rows_p = n_p.div_ceil(cols);
-    let h = if n_p == 0 { head_p } else { y_p + rows_p as f32 * (PC_TILE_P + 8.0) + 12.0 };
-    PcLay { tw, cols, n_d, n_l, head_l, y_l, head_d, y_d, head_p, y_p, h }
+    let ([(head_d, y_d), (head_l, y_l), (head_p, y_p), (head_r, y_r)], h) = pc_sections([(n_d, PC_TILE_D), (n_l, PC_TILE_P), (n_p, PC_TILE_P), (n_r, PC_TILE_P)], cols);
+    PcLay { tw, cols, n_d, n_l, n_p, head_l, y_l, head_d, y_d, head_p, y_p, head_r, y_r, h }
 }
 
 /// Rect of item `i` in content coordinates: window x, y from the top of the list content (scroll not applied).
@@ -205,8 +219,10 @@ pub fn item_rect(a: &App, t: usize, p: usize, i: usize) -> Rect {
             (i, l.y_d, PC_TILE_D)
         } else if i < l.n_d + l.n_l {
             (i - l.n_d, l.y_l, PC_TILE_P)
-        } else {
+        } else if i < l.n_d + l.n_l + l.n_p {
             (i - l.n_d - l.n_l, l.y_p, PC_TILE_P)
+        } else {
+            (i - l.n_d - l.n_l - l.n_p, l.y_r, PC_TILE_P)
         };
         return Rect::new(list.x + 20.0 + (k % l.cols) as f32 * (l.tw + 12.0), y0 + (k / l.cols) as f32 * (th + 8.0), l.tw, th);
     }
@@ -322,6 +338,11 @@ impl App {
         self.hover == h && !self.shooting
     }
 
+    /// The sidebar (or the rail) is a floating card over the content's surface: no column, no dividing line.
+    pub(crate) fn side_floats(&self) -> bool {
+        self.look.side_float && !self.side_overlay() && self.main_rect().x > 0.0
+    }
+
     pub fn paint(&mut self) {
         let mut rc = windows::Win32::Foundation::RECT::default();
         unsafe {
@@ -366,6 +387,7 @@ impl App {
         // and cards their own steps of the same hue, each drawn ONCE at the panel opacity (Personalize >
         // Transparency), so the Mica / Acrylic backdrop shows evenly through all of them. Text stays opaque.
         let pa = self.panel_alpha();
+        self.side_width_step();
         let sx = self.main_rect().x;
         if self.mica && !self.gfx.offscreen() {
             self.gfx.clear(C(0.0, 0.0, 0.0, 0.0));
@@ -375,11 +397,15 @@ impl App {
         }
         if pa > 0.0 {
             self.gfx.fill(Rect::new(0.0, 0.0, self.w, TITLE_H), t.mica_a.a(pa));
-            self.gfx.fill(Rect::new(0.0, self.top(), sx, self.h - self.top()), t.mica_a.a(pa));
+            // a floating sidebar sits on the content's own surface (no column of its own under it); a docked one has
+            // the window colour
+            let under = if self.side_floats() { t.layer } else { t.mica_a };
+            self.gfx.fill(Rect::new(0.0, self.top(), sx, self.h - self.top()), under.a(pa));
         }
         self.paint_title(&t);
         self.paint_bar(&t);
-        if self.rail() {
+        // the rail only once the sidebar has finished closing to it (the full sidebar slides in and out)
+        if self.rail() && self.sb.width.settled() {
             self.paint_rail(&t);
         } else {
             self.paint_side(&t);
@@ -775,7 +801,14 @@ impl App {
             return (0.0, 0.0, 0.0, 0.0);
         }
         let this_pc = self.pane().loc == Loc::ThisPc;
-        let cleanup = if this_pc { self.toolbar_action_width("Clean up") } else { 0.0 };
+        // the first button: Clean up on This PC, Empty Recycle Bin in the Recycle Bin
+        let cleanup = if this_pc {
+            self.toolbar_action_width("Clean up")
+        } else if self.pane().loc == Loc::RecycleBin {
+            self.toolbar_action_width("Empty Recycle Bin")
+        } else {
+            0.0
+        };
         let new = if this_pc || self.w >= 560.0 { self.toolbar_action_width("New") } else { 0.0 };
         let view = if self.toolbar_compact() { 34.0 } else { 53.0 };
         // inside a library: its settings, next to Quick settings
@@ -881,6 +914,7 @@ impl App {
         // a DVD / mounted ISO folder: nothing to make, cut, paste, rename or delete there
         let ro = loc.path().is_some_and(|p| self.read_only_at(p)) || pane.selected().iter().any(|i| self.read_only_at(&i.path));
         let bin = loc == Loc::RecycleBin;
+        let bin_full = bin && !pane.rows().is_empty();
         let page = matches!(loc, Loc::Settings | Loc::Cleanup);
         let nsel = pane.sel.len();
         let files_only = nsel > 0 && pane.selected().iter().all(|i| !i.is_dir);
@@ -927,6 +961,16 @@ impl App {
             sep(self, &mut x);
             let cw = self.toolbar_action_width("Clean up");
             self.toolbar_action(Rect::new(x, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true, Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            x += cw + 4.0;
+        }
+        // the Recycle Bin page: Empty Recycle Bin and Restore the selected items (as in Explorer)
+        if bin {
+            sep(self, &mut x);
+            let cw = self.toolbar_action_width("Empty Recycle Bin");
+            self.toolbar_action(Rect::new(x, y, cw, 32.0), "Empty Recycle Bin", 0xE74D, bin_full, Hit::Cmd(8), t);
+            x += cw + 4.0;
+            let cw = self.toolbar_action_width("Restore");
+            self.toolbar_action(Rect::new(x, y, cw, 32.0), "Restore", 0xE777, nsel > 0, Hit::Cmd(9), t);
             x += cw + 4.0;
         }
         sep(self, &mut x);
@@ -987,8 +1031,13 @@ impl App {
         let mut nx = o.r() + 10.0;
         let (cw, nw, sw, vw) = self.toolbar_widths();
         if cw > 0.0 {
-            self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true,
-                Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            if self.pane().loc == Loc::RecycleBin {
+                let full = !self.pane().rows().is_empty();
+                self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Empty Recycle Bin", 0xE74D, full, Hit::Cmd(8), t);
+            } else {
+                self.toolbar_action(Rect::new(nx, y, cw, 32.0), "Clean up", crate::cleanup_page::BROOM, true,
+                    Hit::Cleanup(crate::cleanup_page::Target::Entry), t);
+            }
             nx += cw + 4.0;
         }
         if nw > 0.0 {
@@ -1217,7 +1266,10 @@ impl App {
     fn paint_main(&mut self, t: &Theme) {
         let m = self.main_rect();
         self.gfx.fill(m, t.layer.a(self.panel_alpha()));
-        self.gfx.fill(Rect::new(m.x, m.y, 1.0, m.h), t.stroke);
+        // the line between a docked sidebar and the content (a floating one has no edge: the content runs under it)
+        if !self.side_floats() {
+            self.gfx.fill(Rect::new(m.x, m.y, 1.0, m.h), t.stroke);
+        }
         let cur = self.cur;
         if self.pane().loc == Loc::Settings {
             self.paint_settings(t);
@@ -1598,16 +1650,13 @@ impl App {
         };
         let pl = if pc { Some(pc_lay(self, cur, p, list)) } else { None };
         if let Some(l) = pl {
-            // section titles of the This PC page
-            let hy = list.y + l.head_d - scroll + dy;
-            self.gfx.text("Drives", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
-            if l.n_l > 0 {
-                let hy = list.y + l.head_l - scroll + dy;
-                self.gfx.text("Libraries", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
-            }
-            if l.n_d + l.n_l < n {
-                let hy = list.y + l.head_p - scroll + dy;
-                self.gfx.text("Pinned", Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
+            // section titles of the This PC page (a section with nothing in it has none)
+            let n_r = n - l.n_d - l.n_l - l.n_p;
+            for (title, head, count) in [("Drives", l.head_d, l.n_d), ("Libraries", l.head_l, l.n_l), ("Pinned", l.head_p, l.n_p), ("Recent", l.head_r, n_r)] {
+                if count > 0 {
+                    let hy = list.y + head - scroll + dy;
+                    self.gfx.text(title, Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
+                }
             }
         }
         // the shelves' titles (File view on shelves): fold arrow, folder name, how many files; a click folds it
@@ -1674,7 +1723,8 @@ impl App {
                 } else if i < l.n_d + l.n_l {
                     self.paint_lib_tile(r, it, t);
                 } else {
-                    self.item_icon_a(&it.path, &it.name, true, it.attrs, it.modified, Kind::Folder, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), t);
+                    // a pinned folder, or a recent folder or file
+                    self.item_icon_a(&it.path, &it.name, it.is_dir, it.attrs, it.modified, it.kind, Rect::new(r.x + 12.0, r.cy() - 16.0, 32.0, 32.0), t);
                     self.gfx.text(&it.name, Rect::new(r.x + 56.0, r.y + 9.0, r.w - 66.0, 20.0), Font::Ui, fs, 400, Align::Left, t.text);
                     self.gfx.text(&it.folder, Rect::new(r.x + 56.0, r.y + 29.0, r.w - 66.0, 18.0), Font::Ui, fs2, 400, Align::Left, t.text3);
                 }
@@ -1787,10 +1837,21 @@ impl App {
         let root = it.path.to_string_lossy().to_string();
         let d = self.drives.iter().find(|d| d.root.eq_ignore_ascii_case(&root)).cloned();
         self.drive_slab(r.x + 12.0, r.cy() - 14.0, &root, d.as_ref().map_or("fixed", |d| d.kind), t);
+        // BitLocker: a small padlock on the drive's top right, where the Windows mark sits (beside it on the system
+        // drive); shut = locked
+        let bde = self.bde_glyph(&it.path);
+        if let Some(g) = bde {
+            let sys = std::env::var("SystemDrive").map(|s| root.to_lowercase().starts_with(&s.to_lowercase())).unwrap_or(false);
+            let (ix, iy) = (r.x + 12.0, r.cy() - 14.0);
+            self.lock_badge(ix + if sys { 19.5 } else { 32.5 }, iy + 4.0, 5.0, g, t.page, t);
+        }
         let tx = r.x + 64.0;
         let tw = r.w - 64.0 - 14.0;
         self.gfx.text(&it.name, Rect::new(tx, r.y + 8.0, tw, 20.0), Font::Ui, self.look.text(), 400, Align::Left, t.text);
-        if let Some(d) = d.as_ref().filter(|d| d.total > 0 && d.read_only) {
+        if bde == Some(0xE72E) {
+            // a locked drive cannot be read: no size, what to do instead
+            self.gfx.text("Locked by BitLocker",Rect::new(tx, r.y + 31.0, tw, 18.0), Font::Ui, self.look.small_text(), 400, Align::Left, t.text2);
+        } else if let Some(d) = d.as_ref().filter(|d| d.total > 0 && d.read_only) {
             // a DVD or mounted ISO is always "full": its size and no usage bar
             let s = format!("{} \u{00B7} read-only", fmt::size(d.total));
             self.gfx.text(&s, Rect::new(tx, r.y + 31.0, tw, 18.0), Font::Ui, self.look.small_text(), 400, Align::Left, t.text2);
@@ -2405,14 +2466,32 @@ impl App {
         // Default file manager: the text wraps and the buttons go to a second line when the column is narrow, so
         // nothing ever leaves the card
         let st = fmcore::defaultfm::status();
-        let (all, any) = (st.all(), st.parts().iter().any(|p| p.1));
-        let sub = if all {
-            "Rust File Explorer opens folders, This PC and Win+E"
+        let (mut all, any) = (st.all(), st.parts().iter().any(|p| p.1));
+        // another copy of the app (an older folder) is the one Windows runs: Set points it here
+        let other = fmcore::defaultfm::registered_exe().filter(|r| std::env::current_exe().is_ok_and(|me| !fmcore::util::path_eq(r, &me)));
+        let missing: Vec<&str> = st.parts().iter().filter(|p| !p.1).map(|p| match p.0 {
+            "menu" => "the right-click menu",
+            "folders" => "folders",
+            "drives" => "drives",
+            "explore" => "apps that ask to explore",
+            "folder_class" => "special folders",
+            "win_e" => "Win+E",
+            "this_pc" => "This PC",
+            _ => "Win+E at sign-in",
+        }).collect();
+        let sub = if let Some(o) = &other {
+            all = false;
+            format!("Folders open in another copy: {}. Press Set to use this one", o.display())
+        } else if all {
+            "Rust File Explorer opens folders, drives, This PC and Win+E".to_string()
+        } else if any && fmcore::defaultfm::helper_startup_off() && missing == ["Win+E at sign-in"] {
+            "Win+E helper is off in Task Manager > Startup apps. Press Set to turn it on".to_string()
         } else if any {
-            "Partly set: press Set again to add the rest (Win+E)"
+            format!("Partly set ({} missing): press Set again", missing.join(", "))
         } else {
-            "Windows Explorer opens folders and Win+E now"
+            "Windows Explorer opens folders and Win+E now".to_string()
         };
+        let sub = sub.as_str();
         let tx = lx + 70.0;
         let tw = (colw - 70.0 - 16.0).max(40.0);
         let lines = (self.gfx.measure(sub, Font::Ui, 12.0, 400) / tw).ceil().clamp(1.0, 3.0);
@@ -2431,7 +2510,16 @@ impl App {
         self.button(Rect::new(tx, r.y + by, b1w, 32.0), b1l, 0, if all { Btn::Disabled } else { Btn::Accent }, Hit::Set(1), t);
         let (b2x, b2y) = if two_rows { (tx, r.y + by + 40.0) } else { (tx + b1w + 8.0, r.y + by) };
         self.button(Rect::new(b2x, b2y, b2w, 32.0), "Restore Explorer", 0, if any { Btn::Std } else { Btn::Disabled }, Hit::Set(2), t);
-        y = r.b() + 24.0;
+        y = r.b() + 8.0;
+        // while we are the default: File Explorer windows opened any other way (taskbar, Start, other apps) come here
+        if any {
+            let r = Rect::new(lx, y, colw, 52.0);
+            self.set_card(r, t);
+            self.set_row(r.x, r.y, r.w, 52.0, 0xE8A7, "Catch File Explorer windows", "Taskbar, Start and \"Show in folder\" open here too", true, t);
+            self.toggle(Rect::new(r.r() - 16.0 - 40.0, r.y, 40.0, 52.0), fmcore::defaultfm::catch_explorer(), Hit::Set(58), t);
+            y = r.b() + 8.0;
+        }
+        y += 16.0;
         // start page
         y = self.set_section(lx, y, colw, "Start", t);
         let dw = 168.0f32.min(colw * 0.45);
@@ -2601,7 +2689,8 @@ impl App {
         y = r.b() + 24.0;
         // what the sidebar shows, and the columns of the Details view
         for (head, rows) in [
-            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29)]),
+            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29), (0xE90C, "Floating sidebar", lk.side_float, 38)]),
+            ("This PC", vec![(0xEDA2u32, "Drives", lk.pc_drives, 54u8), (0xE8F1, "Libraries", lk.pc_libs, 55), (0xE718, "Pinned", lk.pc_pinned, 56), (0xE81C, "Recent", lk.pc_recent, 57)]),
             ("Columns", vec![(0xE787, "Date modified", lk.col_date, 30), (0xE8EC, "Type", lk.col_type, 31), (0xE9A6, "Size", lk.col_size, 32)]),
         ] {
             y = self.set_section(lx, y, colw, head, t);
@@ -3829,5 +3918,25 @@ pub fn menu_glyph(verb: &str, label: &str) -> u32 {
         0xE724 // send
     } else {
         0xEA86 // puzzle: a verb some extension added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_pc_sections_skip_the_empty_ones() {
+        // 3 drives in 2 columns (2 rows), no libraries, 1 pinned folder, no recent items
+        let (s, h) = pc_sections([(3, PC_TILE_D), (0, PC_TILE_P), (1, PC_TILE_P), (0, PC_TILE_P)], 2);
+        assert_eq!(s[0], (10.0, 44.0));
+        let after_drives = 44.0 + 2.0 * (PC_TILE_D + 8.0) + 14.0;
+        // the empty Libraries section takes no room: Pinned starts where it would have
+        assert_eq!(s[1].0, after_drives);
+        assert_eq!(s[2].0, after_drives);
+        assert_eq!(h, after_drives + 34.0 + PC_TILE_P + 8.0 + 14.0 - 2.0);
+        // only recent items (drives turned off)
+        let (s, _) = pc_sections([(0, PC_TILE_D), (0, PC_TILE_P), (0, PC_TILE_P), (4, PC_TILE_P)], 2);
+        assert_eq!(s[3], (10.0, 44.0));
     }
 }

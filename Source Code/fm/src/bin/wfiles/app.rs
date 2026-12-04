@@ -29,6 +29,8 @@ pub const BAR_H: f32 = 48.0;
 /// the command bar under the address bar (Settings > Layout > Toolbar: Command bar)
 pub const CMD_H: f32 = 44.0;
 pub const RAIL_W: f32 = 52.0;
+/// At most this many recent items on the This PC page.
+pub const PC_RECENT_MAX: usize = 12;
 pub const STATUS_H: f32 = 30.0;
 pub const HEADER_H: f32 = 34.0;
 pub const ROW2_H: f32 = 46.0;
@@ -116,6 +118,8 @@ pub enum Msg {
     PropSaved { path: PathBuf, res: Result<(), String> },
     /// a folder's first pictures (for its preview in Grid view)
     Peek { dir: PathBuf, files: Vec<PathBuf> },
+    /// a worker that has nothing to report (its window opened, e.g. Windows' BitLocker wizard)
+    Nothing,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -232,6 +236,8 @@ pub enum Act {
     /// paste into the selected folder (its own menu only)
     PasteInto,
     Eject,
+    /// BitLocker on the drive: 0 unlock (Windows' prompt), 1 lock, 2 Manage BitLocker
+    Bde(u8),
     EmptyBin,
     Rename,
     Delete,
@@ -258,6 +264,10 @@ pub enum Act {
     Settings,
     Undo,
     Pin,
+    /// "name - Shortcut.lnk" next to the item (or on the desktop where the folder cannot take it)
+    CreateShortcut,
+    /// put the item on the Start menu (All apps and search), or take it off
+    StartMenu,
     Restore,
     ViewMenu,
     SortMenu,
@@ -280,12 +290,15 @@ pub enum Act {
     SideNewTab,
     SideUnpin,
     SideEject,
+    SideBde(u8),
     SideCopyPath,
     SideProps,
     SideEmptyBin,
     /// a library's menu (the library is App::menu_side): edit it, remove it
     LibEdit,
     LibRemove,
+    /// turn a library off (kept, not shown in the sidebar or on This PC; on again in Settings > Libraries)
+    LibHide,
     /// "More options ›" (the shell's other verbs, Send to)
     MoreMenu,
     /// the menu of a text box (the box is App::menu_field), the EDIT control's own entries
@@ -1047,11 +1060,38 @@ impl App {
         self.side_open && (self.side_hidden() || (self.auto_rail() && !self.look.side_collapsed && !self.tab().split()))
     }
 
+    /// The sidebar's width in the layout: while it opens from / closes to the icon rail, the width drawn now.
     pub fn side_w(&self) -> f32 {
+        if self.sb.width.settled() { self.side_w_rest() } else { self.sb.width.value.max(0.0) }
+    }
+
+    /// Moves the sidebar's drawn width on (each frame): the menu button's switch between the full sidebar and the
+    /// rail slides; any other change (a window resize, a drag of the edge) is taken at once.
+    pub fn side_width_step(&mut self) {
+        let target = self.side_w_rest();
+        let kick = std::mem::take(&mut self.sb.width_kick);
+        let f = &mut self.sb.width;
+        if (f.target - target).abs() > 0.5 || !f.settled() {
+            if kick || !f.settled() {
+                if f.settled() {
+                    f.set(f.target);
+                }
+                f.to(target);
+                // quicker than the other springs (about 0.15 s): the whole layout moves with it
+                self.sb.busy |= f.step_at(28.0);
+            } else {
+                f.set(target);
+            }
+        }
+    }
+
+    /// The sidebar's width at rest: none, the rail's, or the full sidebar's.
+    pub fn side_w_rest(&self) -> f32 {
         if self.side_hidden() {
             0.0
         } else if self.rail() {
-            RAIL_W
+            // the floating rail: its card has a margin on the left
+            if self.look.side_float { RAIL_W + 4.0 } else { RAIL_W }
         } else {
             self.look.side_w
         }
@@ -1383,8 +1423,9 @@ impl App {
                 });
             }
             Loc::ThisPc => {
-                let items = self
-                    .drives
+                // the sections the user keeps on this page (Settings > Personalize > This PC)
+                let drives: &[_] = if self.look.pc_drives { &self.drives } else { &[] };
+                let items = drives
                     .iter()
                     .map(|d| {
                         Item {
@@ -1404,10 +1445,12 @@ impl App {
                     })
                     .collect::<Vec<Item>>();
                 let mut items = items;
-                items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
-                if self.look.show_pinned {
-                    let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
-                    for (name, dir) in pins {
+                if self.look.pc_libs {
+                    items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
+                }
+                let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
+                if self.look.pc_pinned {
+                    for (name, dir) in pins.clone() {
                         let (attrs, modified) = self.dir_attrs(&dir);
                         {
                             items.push(Item {
@@ -1425,6 +1468,33 @@ impl App {
                                 count: 0,
                             });
                         }
+                    }
+                }
+                // recently opened items that are still there (a pinned folder shown above is not repeated)
+                if self.look.pc_recent {
+                    let pc_pinned = self.look.pc_pinned;
+                    let shown_pin = |t: &std::path::Path| pc_pinned && pins.iter().any(|(_, d)| d.as_path() == t);
+                    let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(PC_RECENT_MAX).cloned().collect();
+                    for r in recent {
+                        let target = PathBuf::from(&r.target);
+                        if shown_pin(&target) || items.iter().any(|i| i.path == target) {
+                            continue;
+                        }
+                        let (attrs, modified) = if r.is_dir { self.dir_attrs(&target) } else { (0, 0) };
+                        items.push(Item {
+                            name: r.name.clone(),
+                            path: target.clone(),
+                            is_dir: r.is_dir,
+                            size: None,
+                            modified,
+                            attrs,
+                            kind: if r.is_dir { crate::ficons::Kind::Folder } else { crate::ficons::kind_of(&r.name, false) },
+                            folder: target.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                            hl: vec![],
+                            recycled: None,
+                            empty: false,
+                            count: 0,
+                        });
                     }
                 }
                 self.post(Msg::Listed { tab: tab_id, pane: p, seq, res: Ok(items), ms: 0.0 });
@@ -2006,6 +2076,7 @@ impl App {
             }
             Msg::ToastErr(e) => self.toast_err(&e),
             Msg::Refresh => self.refresh_all(),
+            Msg::Nothing => {}
             Msg::ViewerReveal(p) => self.reveal_picture(&p),
             Msg::Props { path, seq, res } => {
                 if seq == self.dp.seq && self.dp.path.as_ref() == Some(&path) {
@@ -3230,6 +3301,8 @@ pub fn run(o: Opts) -> i32 {
         // copy queue worker
         {
             let hw = hwnd.0 as isize;
+            // the administrator prompt for a protected folder (C:\ root) opens over this window, in front
+            fmcore::ops::set_owner_window(hw);
             jobs::start(queue, move || {
                 let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_JOB, WPARAM(0), LPARAM(0));
             });

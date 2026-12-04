@@ -12,7 +12,7 @@ use crate::gfx::{Align, C, Font, Rect};
 use crate::libs::lib_color;
 use crate::model::*;
 use crate::motion::Follow;
-use crate::theme::{R_CTRL, R_SMALL, Theme};
+use crate::theme::{R_CARD, R_CTRL, R_SMALL, Theme};
 use fmcore::sideorder::{self as so, SideOrder};
 use serde_json::json;
 use std::collections::HashMap;
@@ -51,6 +51,9 @@ impl Grp {
     pub fn id(self) -> u8 {
         self as u8
     }
+    pub fn from_id(id: u8) -> Option<Grp> {
+        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent].into_iter().find(|g| g.id() == id)
+    }
     /// Can its items be moved? (Recent is a history, newest first.)
     pub fn sortable(self) -> bool {
         self != Grp::Recent
@@ -65,18 +68,24 @@ pub struct Row {
     pub h: f32,
 }
 
-/// One group as shown: header height (0 on the rail), the rows in the user's order, space below.
+/// One group as shown: header height (0 on the rail), the rows in the user's order, space below, and how open it
+/// is (1 open; less while it folds or opens: its rows take that share of their height).
 #[derive(Clone, Debug)]
 pub struct Group {
     pub g: Grp,
     pub head: f32,
     pub rows: Vec<Row>,
     pub tail: f32,
+    pub open: f32,
 }
 
 impl Group {
-    fn rows_h(&self) -> f32 {
+    /// The rows' full height (open).
+    fn rows_full(&self) -> f32 {
         self.rows.iter().map(|r| r.h).sum()
+    }
+    fn rows_h(&self) -> f32 {
+        self.rows_full() * self.open
     }
     fn h(&self) -> f32 {
         self.head + self.rows_h() + self.tail
@@ -134,6 +143,15 @@ pub struct SideState {
     pub geo: Option<Geo>,
     /// something moved this frame: ask for the next one
     pub busy: bool,
+    /// how open each group of the full sidebar is (0 folded .. 100 open): folding slides its rows away
+    pub open: HashMap<Grp, Follow>,
+    /// the sidebar's drawn width while it opens from / closes to the icon rail (settled: at rest, the layout's own)
+    pub width: Follow,
+    /// the next width change is the menu button's (animate it; a window resize or a drag never is)
+    pub width_kick: bool,
+    /// 0 the full sidebar .. 1 the icon rail: how far the sidebar has turned into the rail while it slides (its rows
+    /// take the rail's heights and places, their text and headers fade, the rail's icons fade in)
+    pub morph: f32,
 }
 
 fn gkey(rail: bool, g: Grp) -> String {
@@ -180,6 +198,22 @@ fn moved_vec<T: Clone>(v: &[T], from: usize, to: usize) -> Vec<T> {
     out
 }
 
+/// How far a group's rows sit to the right of its header in the full sidebar.
+pub const SIDE_INDENT: f32 = 12.0;
+/// The floating sidebar: its card's margin from the window's edges.
+pub const SIDE_MARGIN: f32 = 8.0;
+
+/// Where the full sidebar's card is (floating) or its whole column (not floating): `top` is the content's top,
+/// `sw` the sidebar's width, `h` the window's height. Returns (card, inner padding).
+pub fn side_card(float: bool, top: f32, sw: f32, h: f32) -> (Rect, f32) {
+    if float {
+        let m = SIDE_MARGIN;
+        (Rect::new(m, top + m, (sw - m - 4.0).max(0.0), (h - top - 2.0 * m).max(0.0)), 4.0)
+    } else {
+        (Rect::new(0.0, top, sw, (h - top).max(0.0)), 6.0)
+    }
+}
+
 /// The rail: a divider below every group but the last.
 fn rail_tails(groups: &mut [Group]) {
     let n = groups.len();
@@ -212,6 +246,14 @@ impl App {
             if rows.is_empty() {
                 continue;
             }
+            // a folded group keeps its header (click it to open the group again); the rail always shows every row.
+            // While it folds or opens its rows stay, taking a share of their height.
+            let folded = !rail && self.look.side_folded.iter().any(|f| f == g.name());
+            let open = if rail { 1.0 } else { self.sb.open.get(&g).map(|f| f.value / 100.0).unwrap_or(if folded { 0.0 } else { 1.0 }).clamp(0.0, 1.0) };
+            if folded && open <= 0.001 {
+                out.push(Group { g, head, rows: vec![], tail, open: 1.0 });
+                continue;
+            }
             let rows = match self.sb.order.list(g.name()) {
                 Some(saved) => {
                     let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
@@ -219,10 +261,25 @@ impl App {
                 }
                 None => rows,
             };
-            out.push(Group { g, head, rows, tail });
+            out.push(Group { g, head, rows, tail, open });
         }
         if rail {
             rail_tails(&mut out);
+        }
+        let k = self.sb.morph;
+        if !rail && k > 0.0 {
+            let n = out.len();
+            for (i, g) in out.iter_mut().enumerate() {
+                g.head *= 1.0 - k;
+                // the rail has no Recent: it shrinks away
+                let gone = g.g == Grp::Recent;
+                let rail_tail = if i + 1 < n && !gone { 16.0 } else { 0.0 };
+                g.tail += (rail_tail - g.tail) * k;
+                let to = if gone { 0.0 } else { 38.0 };
+                for r in &mut g.rows {
+                    r.h += (to - r.h) * k;
+                }
+            }
         }
         out
     }
@@ -231,6 +288,24 @@ impl App {
     /// Lay out the groups for this frame: the drop place of a drag, the order shown, and where each group and row is
     /// drawn (springs while something is moving). Returns (shown groups, their drawn tops, drawn row offsets).
     fn side_frame(&mut self, rail: bool, origin: f32, area: Rect, width: f32) -> (Vec<Group>, Vec<f32>, Vec<Vec<f32>>) {
+        // folding / opening groups move on (the first sight of a group stands on its state)
+        if !rail {
+            let mut moving = false;
+            for g in [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent] {
+                let target = if self.look.side_folded.iter().any(|f| f == g.name()) { 0.0 } else { 100.0 };
+                let f = self.sb.open.entry(g).or_insert_with(|| {
+                    let mut f = Follow::default();
+                    f.set(target);
+                    f
+                });
+                if (f.target - target).abs() > 0.01 || !f.settled() {
+                    f.to(target);
+                    // as quick as the sidebar's own slide
+                    moving |= f.step_at(28.0);
+                }
+            }
+            self.sb.busy |= moving;
+        }
         let groups = self.side_groups(rail);
         self.sb.geo = Some(Geo { rail, origin, area, width, groups: groups.clone() });
         // the list can change under a drag (a drive plugged in or out): find the dragged block again by its key
@@ -454,16 +529,47 @@ impl App {
 
     pub fn paint_side(&mut self, t: &Theme) {
         let sw = if self.side_overlay() { self.look.side_w } else { self.side_w() };
-        let x = 6.0;
-        let w = sw - 12.0;
-        let mut y = self.top() + 8.0;
+        // floating: a card with a margin from the window's edges (not over the content, where it is a panel already)
+        let float = self.look.side_float && !self.side_overlay();
+        let (card, pad) = side_card(float, self.top(), sw, self.h);
+        if float {
+            self.gfx.shadow(card, R_CARD, 0.0, 2.0, if t.dark { 0.28 } else { 0.06 });
+            self.gfx.fill_round(card, R_CARD, t.card.a(self.panel_alpha().max(0.6)));
+            self.gfx.stroke_round(card, R_CARD, t.stroke, 1.0);
+        }
+        // while the sidebar opens from / closes to the rail its card is narrower than its content: the rows keep their
+        // full width and the card's edge cuts them (no squeezed text)
+        let full_w = if self.sb.width.settled() { sw } else { self.look.side_w };
+        let (full, _) = side_card(float, self.top(), full_w, self.h);
+        let x = card.x + pad;
+        let w = full.w - 2.0 * pad;
+        let cut = !self.sb.width.settled();
+        if cut {
+            self.gfx.clip(Rect::new(card.x, card.y, card.w, card.h));
+        }
+        // how far it has turned into the rail (0 at rest)
+        let k = if cut {
+            let rail_w = if self.look.side_float { crate::app::RAIL_W + 4.0 } else { crate::app::RAIL_W };
+            ((self.look.side_w - sw) / (self.look.side_w - rail_w).max(1.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.sb.morph = k;
+        let lerp = |a: f32, b: f32| a + (b - a) * k;
+        let calm = k <= 0.0;
+        let mut y = card.y + if float { 4.0 } else { 8.0 };
         // the menu button: collapse to icons (remembered), or close the overlay
         // collapse (or close the overlay): E8A0 reads as an arrow into the edge
         self.icon_btn(Rect::new(x, y, 40.0, 32.0), 0xE8A0, 16.0, t.text2, Hit::Side(usize::MAX), R_CTRL, t);
-        y += 38.0;
-        let bottom_limit = self.h - 8.0 - 32.0 - 8.0;
+        y += lerp(45.0, 38.0);
+        let settings_y = card.b() - if float { 4.0 } else { 8.0 } - 32.0;
+        // thin lines under the menu button and over Settings: the scrolling places sit between them
+        let (lx, lw) = (lerp(x + 4.0, x + 8.0), lerp(w - 8.0, 24.0));
+        self.gfx.fill(Rect::new(lx, y - lerp(7.0, 2.0), lw, 1.0), t.divider);
+        self.gfx.fill(Rect::new(lx, settings_y - 5.0, lw, 1.0), t.divider);
+        let bottom_limit = settings_y - 8.0;
         // everything between the toggle and Settings scrolls (wheel / touchpad with momentum); nothing is dropped
-        let area = Rect::new(0.0, y - 2.0, sw, (bottom_limit - y + 2.0).max(0.0));
+        let area = Rect::new(card.x, y - 2.0, card.w, (bottom_limit - y + 2.0).max(0.0));
         self.side_area = area;
         self.side_edge_scroll(area, false);
         y -= self.rail_scroll;
@@ -474,16 +580,27 @@ impl App {
         // This PC: the start page with the big drive tiles (always first)
         let r = Rect::new(x, y, w, 32.0);
         let sel = self.pane().loc == Loc::ThisPc;
+        if !calm {
+            self.gfx.opacity_layer(r.inset(-2.0, -2.0), 1.0 - k);
+        }
         self.nav_bg(r, sel, Hit::SideThisPc, t);
         self.gfx.glyph(0xE7F8, Rect::new(r.x + 10.0, r.y, 16.0, r.h), 16.0, t.text2);
         self.gfx.text("This PC", Rect::new(r.x + 38.0, r.y, r.w - 46.0, r.h), Font::Ui, fs, 400, Align::Left, t.text);
-        if vis(r) {
+        if !calm {
+            self.gfx.pop_layer();
+            let rr = Rect::new(x, y, 40.0, lerp(32.0, 36.0));
+            self.gfx.opacity_layer(rr.inset(-2.0, -2.0), k);
+            self.nav_bg(rr, sel, Hit::SideThisPc, t);
+            self.gfx.glyph(0xE7F8, rr, 16.0, t.text2);
+            self.gfx.pop_layer();
+        }
+        if vis(r) && calm {
             self.hit(r, Hit::SideThisPc);
         }
-        if sel {
+        if sel && calm {
             reveal = Some(r);
         }
-        let origin = y + 36.0;
+        let origin = y + lerp(36.0, 38.0);
         let (shown, tops_now, offs) = self.side_frame(false, origin, area, sw);
         let lifted = self.side_lifted(false);
         let dragging = self.sb.drag.as_ref().is_some_and(|d| d.live);
@@ -493,23 +610,60 @@ impl App {
             }
             let gy = origin + tops_now[gi];
             if g.head > 0.0 {
-                self.side_head(g.g, Rect::new(x, gy, w, g.head), !dragging && vis(Rect::new(x, gy + 2.0, w, g.head - 4.0)), t);
+                if calm {
+                    self.side_head(g.g, Rect::new(x, gy, w, g.head), !dragging && vis(Rect::new(x, gy + 2.0, w, g.head - 4.0)), t);
+                } else {
+                    // the header fades and flattens away as the rail comes
+                    let hr = Rect::new(x, gy, w, g.head);
+                    self.gfx.opacity_layer(hr, (1.0 - k) * (1.0 - k));
+                    self.side_head(g.g, Rect::new(x, gy - 30.0 + g.head, w, 30.0), false, t);
+                    self.gfx.pop_layer();
+                }
+            }
+            // folding or opening: the rows show through a window as tall as the share that is open, fading with it
+            let folding = g.open < 0.999 && !g.rows.is_empty();
+            if folding {
+                let win = Rect::new(x - 4.0, gy + g.head, w + 8.0, g.rows_h());
+                self.gfx.clip(win);
+                self.gfx.opacity_layer(win, g.open);
             }
             for (ri, row) in g.rows.iter().enumerate() {
                 if lifted.as_ref().is_some_and(|l| *l == What::Item(g.g, row.key.clone())) {
                     continue;
                 }
-                let r = Rect::new(x, gy + offs[gi][ri], w, row.h);
-                if self.side_row(r, row.hit, fs, t) {
+                let r = Rect::new(x + SIDE_INDENT * (1.0 - k), gy + offs[gi][ri], w - SIDE_INDENT, row.h);
+                if !calm {
+                    // the full row fades out and the rail's icon fades in at the same place, both moving to the
+                    // rail's spot
+                    self.gfx.opacity_layer(r.inset(-2.0, -2.0), 1.0 - k);
+                    self.side_row(r, row.hit, fs, t);
+                    self.gfx.pop_layer();
+                    if g.g != Grp::Recent {
+                        let rr = Rect::new(x, r.y, 40.0, (row.h - 2.0).max(0.0));
+                        self.gfx.opacity_layer(rr.inset(-2.0, -2.0), k);
+                        self.rail_row(rr, row.hit, t);
+                        self.gfx.pop_layer();
+                    }
+                    continue;
+                }
+                if self.side_row(r, row.hit, fs, t) && !folding {
                     reveal = Some(r);
                 }
-                if vis(r) {
+                if vis(r) && !folding {
                     self.hit(r, row.hit);
                     // after the row's own hit, so a press on the button is the button's (never opens the bin)
                     if !dragging {
                         self.side_bin_btn(r, row.hit, t);
                     }
                 }
+            }
+            if folding {
+                self.gfx.pop_layer();
+                self.gfx.unclip();
+            }
+            // the rail's thin line under a group fades in
+            if !calm && g.tail > 0.0 && g.g != Grp::Recent && gi + 1 < shown.len() {
+                self.gfx.fill(Rect::new(x + 8.0, gy + g.head + g.rows_h() + lerp(3.0, 6.0), 24.0, 1.0), t.divider.a(t.divider.3 * k));
             }
         }
         // the lifted block over the others
@@ -524,7 +678,7 @@ impl App {
                         self.lift_card(card, k, t);
                         self.side_head(g.g, Rect::new(x, gy, w, g.head), false, t);
                         for (ri, row) in g.rows.iter().enumerate() {
-                            self.side_row(Rect::new(x, gy + offs[gi][ri], w, row.h), row.hit, fs, t);
+                            self.side_row(Rect::new(x + SIDE_INDENT, gy + offs[gi][ri], w - SIDE_INDENT, row.h), row.hit, fs, t);
                         }
                         self.gfx.pop_xf();
                     }
@@ -534,7 +688,7 @@ impl App {
                         && let Some(ri) = shown[gi].rows.iter().position(|r| r.key == *key)
                     {
                         let row = &shown[gi].rows[ri];
-                        let r = Rect::new(x, origin + tops_now[gi] + offs[gi][ri], w, row.h);
+                        let r = Rect::new(x + SIDE_INDENT, origin + tops_now[gi] + offs[gi][ri], w - SIDE_INDENT, row.h);
                         self.lift_card(r, k, t);
                         self.side_row(r, row.hit, fs, t);
                         self.gfx.pop_xf();
@@ -545,25 +699,52 @@ impl App {
         self.gfx.unclip();
         let content = 36.0 + shown.iter().map(|g| g.h()).sum::<f32>() + 4.0;
         self.side_scrolled(area, content, reveal);
-        let r = Rect::new(x, self.h - 8.0 - 32.0, w, 32.0);
+        let r = Rect::new(x, settings_y, w, 32.0);
         let sel = self.pane().loc == Loc::Settings;
+        if !calm {
+            self.gfx.opacity_layer(r.inset(-2.0, -2.0), 1.0 - k);
+        }
         self.nav_bg(r, sel, Hit::SideSettings, t);
         self.gfx.glyph(0xE713, Rect::new(r.x + 10.0, r.y, 16.0, r.h), 16.0, t.text2);
         self.gfx.text("Settings", Rect::new(r.x + 38.0, r.y, r.w - 46.0, r.h), Font::Ui, fs, 400, Align::Left, t.text);
+        if !calm {
+            self.gfx.pop_layer();
+            let rr = Rect::new(x, settings_y - lerp(0.0, 4.0), 40.0, lerp(32.0, 36.0));
+            self.gfx.opacity_layer(rr.inset(-2.0, -2.0), k);
+            self.nav_bg(rr, sel, Hit::SideSettings, t);
+            self.gfx.glyph(0xE713, rr, 16.0, t.text2);
+            self.gfx.pop_layer();
+        }
         self.hit(r, Hit::SideSettings);
+        if cut {
+            self.gfx.unclip();
+        }
         // the edge: drag to resize (double-click: default width)
         let er = Rect::new(sw - 4.0, self.top(), 8.0, self.h - self.top());
         let ek = if self.side_drag.is_some() { 1.0 } else { self.hk(Hit::SideEdge) };
-        self.gfx.fill(Rect::new(sw - 1.0, self.top(), 2.0, self.h - self.top()), t.accent.a(0.6 * ek));
+        let ex = if float { card.r() + 1.0 } else { sw - 1.0 };
+        self.gfx.fill(Rect::new(ex, card.y, 2.0, card.h), t.accent.a(0.6 * ek));
         self.hit(er, Hit::SideEdge);
     }
 
-    /// A group's header: its name (the handle that moves the whole group).
+    /// A group's header: its name and a chevron (a click folds or opens the group; the handle that moves the
+    /// whole group).
     fn side_head(&mut self, g: Grp, r: Rect, hit: bool, t: &Theme) {
         let h = Hit::SideGroup(g.id());
         let hr = Rect::new(r.x, r.y + 4.0, r.w, r.h - 6.0);
-        self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * 0.6 * self.hk(h)));
-        self.gfx.text(g.title(), Rect::new(r.x + 12.0, r.y + 10.0, r.w - 12.0, 18.0), Font::Ui, 12.0, 600, Align::Left, t.text3);
+        let hk = self.hk(h);
+        self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * 0.6 * hk));
+        // the title in the middle of its hover box (with the chevron), not on its bottom edge
+        self.gfx.text(g.title(), Rect::new(r.x + 12.0, hr.y, r.w - 40.0, hr.h), Font::Ui, 12.0, 600, Align::Left, t.text3);
+        // down when open, right when folded (it turns as the group folds); faint until the pointer is on the header,
+        // always shown when folded
+        let folded = self.look.side_folded.iter().any(|f| f == g.name());
+        let open = self.sb.open.get(&g).map(|f| f.value / 100.0).unwrap_or(if folded { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
+        let a = 0.45 + 0.55 * hk.max(1.0 - open);
+        let cr = Rect::new(r.r() - 30.0, hr.y, 22.0, hr.h);
+        self.gfx.push_rotate(cr.cx(), cr.cy(), -90.0 * (1.0 - open));
+        self.gfx.glyph(0xE70D, cr, 10.0, t.text3.a(t.text3.3 * a));
+        self.gfx.pop_xf();
         if hit {
             self.hit(hr, h);
         }
@@ -604,7 +785,17 @@ impl App {
                     _ => 0xEDA2,
                 };
                 self.gfx.glyph(glyph, Rect::new(r.x + 10.0, l1.y, 16.0, l1.h), 16.0, t.text2);
-                let free = if d.total > 0 && !d.read_only { format!("{} free", fmt::size(d.free)) } else { String::new() };
+                let bde = self.bde_glyph(std::path::Path::new(&d.root));
+                if let Some(g) = bde {
+                    self.lock_badge(r.x + 24.0, l1.y + 4.0, 4.0, g, t.card, t);
+                }
+                let free = if bde == Some(0xE72E) {
+                    "Locked".to_string()
+                } else if d.total > 0 && !d.read_only {
+                    format!("{} free", fmt::size(d.free))
+                } else {
+                    String::new()
+                };
                 let fw = if r.w > 170.0 { self.gfx.measure(&free, Font::Ui, 12.0, 400) } else { 0.0 };
                 self.gfx.text(&name, Rect::new(r.x + 38.0, l1.y, r.w - 38.0 - fw - 16.0, l1.h), Font::Ui, fs, 400, Align::Left, t.text);
                 if fw > 0.0 {
@@ -616,10 +807,11 @@ impl App {
                     if d.total > 0 {
                         self.gfx.text(&format!("{} \u{00B7} read-only", fmt::size(d.total)), Rect::new(mr.x, mr.y - 4.0, mr.w, 14.0), Font::Ui, 11.0, 400, Align::Left, t.text3);
                     }
-                } else {
+                } else if bde != Some(0xE72E) {
                     self.gfx.fill_round(mr, 2.0, t.track);
                 }
-                if d.total > 0 && !d.read_only {
+                // a locked drive: no usage bar (its size cannot be read until it is unlocked)
+                if d.total > 0 && !d.read_only && bde != Some(0xE72E) {
                     let used = 1.0 - d.free as f32 / d.total as f32;
                     self.gfx.fill_round(Rect::new(mr.x, mr.y, (mr.w * used).max(4.0), 4.0), 2.0, if used > 0.9 { t.danger } else { t.accent });
                 }
@@ -680,6 +872,9 @@ impl App {
                 self.gfx.fill_round(chip, R_SMALL, t.layer2);
                 self.gfx.stroke_round(chip, R_SMALL, t.stroke, 1.0);
                 self.gfx.text(d.root.trim_end_matches('\\'), chip, Font::Ui, 12.0, 600, Align::Center, t.text2);
+                if let Some(g) = self.bde_glyph(std::path::Path::new(&d.root)) {
+                    self.lock_badge(chip.r() - 1.0, chip.y + 1.0, 4.0, g, t.card, t);
+                }
             }
             Hit::SideLib(i) => {
                 let Some(l) = fmcore::libraries::all().get(i).cloned() else { return };
@@ -692,18 +887,30 @@ impl App {
     }
 
     pub fn paint_rail(&mut self, t: &Theme) {
+        self.sb.morph = 0.0;
         if self.side_hidden() {
             return;
         }
-        let x = 6.0;
-        let mut y = self.top() + 8.0;
+        let float = self.look.side_float;
+        let x = if float { SIDE_MARGIN + 4.0 } else { 6.0 };
+        if float {
+            let card = Rect::new(SIDE_MARGIN, self.top() + SIDE_MARGIN, 48.0, (self.h - self.top() - 2.0 * SIDE_MARGIN).max(0.0));
+            self.gfx.shadow(card, R_CARD, 0.0, 2.0, if t.dark { 0.28 } else { 0.06 });
+            self.gfx.fill_round(card, R_CARD, t.card.a(self.panel_alpha().max(0.6)));
+            self.gfx.stroke_round(card, R_CARD, t.stroke, 1.0);
+        }
+        let bottom = self.h - if float { SIDE_MARGIN + 4.0 } else { 8.0 };
+        let mut y = self.top() + if float { SIDE_MARGIN + 4.0 } else { 8.0 };
         let r = Rect::new(x, y, 40.0, 36.0);
         // the menu button: full sidebar / rail
         // expand: E89F reads as an arrow out of the edge
         self.icon_btn(r, 0xE89F, 16.0, t.text2, Hit::Side(usize::MAX), R_CTRL, t);
         y += 38.0;
+        // thin lines under the menu button and over Settings (as on the full sidebar)
+        self.gfx.fill(Rect::new(x + 8.0, y - 2.0, 24.0, 1.0), t.divider);
+        self.gfx.fill(Rect::new(x + 8.0, bottom - 40.0, 24.0, 1.0), t.divider);
         // everything between the menu button and Settings scrolls when the window is short (nothing is dropped)
-        let limit = self.h - 8.0 - 40.0;
+        let limit = bottom - 40.0;
         let area = Rect::new(0.0, y, x + 46.0, (limit - y).max(0.0));
         self.side_area = area;
         self.side_edge_scroll(area, true);
@@ -729,7 +936,8 @@ impl App {
             self.hit(r, Hit::SideThisPc);
         }
         let origin = y + 38.0;
-        let (shown, tops_now, offs) = self.side_frame(true, origin, area, RAIL_W);
+        let rw = self.side_w();
+        let (shown, tops_now, offs) = self.side_frame(true, origin, area, rw);
         let lifted = self.side_lifted(true);
         for (gi, g) in shown.iter().enumerate() {
             let gy = origin + tops_now[gi];
@@ -778,7 +986,7 @@ impl App {
         if self.rail_scroll < max - 0.5 {
             self.gfx.glyph(0xE70D, Rect::new(x, area.b() - 8.0, 40.0, 10.0), 8.0, t.text3);
         }
-        let r = Rect::new(x, self.h - 8.0 - 36.0, 40.0, 36.0);
+        let r = Rect::new(x, bottom - 36.0, 40.0, 36.0);
         let sel = self.pane().loc == Loc::Settings;
         self.nav_bg(r, sel, Hit::SideSettings, t);
         self.gfx.glyph(0xE713, r, 16.0, t.text2);
@@ -850,6 +1058,7 @@ impl App {
             match d.hit {
                 Hit::Side(i) => self.side_click(i),
                 Hit::SideLib(i) => self.lib_side_click(i),
+                Hit::SideGroup(id) => self.side_fold(id),
                 _ => {}
             }
             return true;
@@ -862,6 +1071,15 @@ impl App {
         }
         self.side_settle(d);
         true
+    }
+
+    /// Fold a sidebar group to its header, or open it again (remembered in the settings).
+    pub fn side_fold(&mut self, id: u8) {
+        let Some(g) = Grp::from_id(id) else { return };
+        let was = self.look.side_folded.iter().any(|f| f == g.name());
+        self.look.set(if was { "unfold" } else { "fold" }, g.name());
+        self.look_changed();
+        self.invalidate();
     }
 
     /// Esc, a right-click or a lost capture during a drag: the block goes back to its place.
@@ -976,7 +1194,7 @@ mod tests {
     use super::*;
 
     fn grp(g: Grp, n: usize, h: f32) -> Group {
-        Group { g, head: 30.0, rows: (0..n).map(|i| Row { key: format!("{i}"), hit: Hit::Side(i), h }).collect(), tail: 6.0 }
+        Group { g, head: 30.0, rows: (0..n).map(|i| Row { key: format!("{i}"), hit: Hit::Side(i), h }).collect(), tail: 6.0, open: 1.0 }
     }
 
     #[test]
@@ -991,6 +1209,16 @@ mod tests {
         assert_eq!(tops(&m), vec![0.0, 132.0, 352.0]);
         assert_eq!(moved_vec(&[1, 2, 3], 0, 9), vec![2, 3, 1]);
         assert_eq!(moved_vec(&[1, 2, 3], 7, 0), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn floating_card_keeps_a_margin() {
+        let (c, pad) = side_card(true, 100.0, 260.0, 800.0);
+        assert_eq!((c.x, c.y, c.r(), c.b(), pad), (SIDE_MARGIN, 100.0 + SIDE_MARGIN, 256.0, 800.0 - SIDE_MARGIN, 4.0));
+        let (c, pad) = side_card(false, 100.0, 260.0, 800.0);
+        assert_eq!((c.x, c.y, c.w, c.h, pad), (0.0, 100.0, 260.0, 700.0, 6.0));
+        assert_eq!(Grp::from_id(Grp::Pinned.id()), Some(Grp::Pinned));
+        assert_eq!(Grp::from_id(9), None);
     }
 
     #[test]

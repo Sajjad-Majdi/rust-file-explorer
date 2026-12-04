@@ -241,7 +241,10 @@ pub fn hand_back(target: &str) -> bool {
             _ if g.load(std::sync::atomic::Ordering::SeqCst) => false,
             Verdict::Navigate(..) => wb.map(|wb| unsafe { wb.Navigate2(&VARIANT::from(target.as_str()), None, None, None, None) }.is_ok()).unwrap_or(false),
             // Explorer's own verb, kept next to ours by `defaultfm::set` (never ours, so no loop)
-            Verdict::NewWindow => crate::shell::open_verb(Path::new(&target), "openinexplorer", "").is_ok(),
+            Verdict::NewWindow => {
+                allow_explorer_window();
+                crate::shell::open_verb(Path::new(&target), "openinexplorer", "").is_ok()
+            }
             Verdict::Here(_) => false,
         };
         let _ = tx.send(done);
@@ -429,6 +432,7 @@ pub fn to_explorer(place: &str) -> bool {
         return false;
     }
     let _c = com();
+    allow_explorer_window();
     let how = if open_in_explorer_verb(place) {
         "Explorer (openinexplorer verb)"
     } else if open_in_explorer_delegate(place) {
@@ -496,6 +500,7 @@ fn open_in_explorer_delegate(place: &str) -> bool {
 /// "Open in Windows File Explorer" from our own menu: always Windows' Explorer, whatever the default is.
 pub fn open_in_explorer(place: &str) -> Res<()> {
     let _c = com();
+    allow_explorer_window();
     if open_in_explorer_verb(place) || open_in_explorer_delegate(place) || std::process::Command::new(explorer_exe()).arg(place).spawn().is_ok() {
         Ok(())
     } else {
@@ -558,12 +563,119 @@ pub fn find_shell_window(place: &str) -> Vec<String> {
     out
 }
 
+// ------------------------------------------------------------------ catching File Explorer windows
+
+/// What the Win+E helper does with a File Explorer window that just opened (while we are the default and
+/// "Catch File Explorer windows" is on): the taskbar's File Explorer button, Start's File Explorer, apps that run
+/// explorer.exe or "Show in folder" all end up in such a window, and none of them asks the folder verbs first.
+#[derive(Debug, PartialEq)]
+pub enum Catch {
+    /// the window does not show a place yet (Explorer is still opening it): look again a moment later
+    Wait,
+    /// a place this app does not show (Control Panel, Network, libraries, phones, several tabs): Explorer keeps it
+    Leave,
+    /// close it and start RustFileExplorer.exe with these arguments (none: the start page)
+    Take(Vec<String>),
+}
+
+/// Home (Windows 11) and Quick access (Windows 10): the start page here.
+const HOME_PLACES: [&str; 2] = ["::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", "::{679f85cb-0220-4080-b29b-5540cc05aab6}"];
+
+/// The plan for a new File Explorer window from its tabs ([`window_tabs`]); `is_dir` checks a folder on disk.
+/// One item selected in the folder shown (what "Show in folder" and `explorer /select,` leave) opens selected.
+pub fn catch_plan(tabs: &[ExplorerTab], is_dir: impl Fn(&str) -> bool) -> Catch {
+    let t = match tabs {
+        [] => return Catch::Wait,
+        [t] => t,
+        _ => return Catch::Leave,
+    };
+    let raw = t.raw.trim();
+    if raw.is_empty() {
+        return Catch::Wait;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if HOME_PLACES.contains(&lower.as_str()) {
+        return Catch::Take(vec![]);
+    }
+    if is_our_special(raw) {
+        return Catch::Take(vec![raw.to_string()]);
+    }
+    if t.location.is_empty() || !is_dir(&t.location) {
+        return Catch::Leave;
+    }
+    if let [one] = t.selected.as_slice()
+        && Path::new(one).parent().is_some_and(|p| norm(&p.to_string_lossy()) == norm(&t.location))
+    {
+        return Catch::Take(vec![format!("/select,{one}")]);
+    }
+    Catch::Take(vec![t.location.clone()])
+}
+
+/// The tabs of one File Explorer window (empty while Explorer has not listed it yet).
+pub fn window_tabs(hwnd: isize) -> Vec<ExplorerTab> {
+    tabs(Some(hwnd)).map(|v| v.into_iter().map(|(_, t)| t).collect()).unwrap_or_default()
+}
+
+fn pass_mark() -> std::path::PathBuf {
+    std::env::temp_dir().join("wfm-explorer-pass.txt")
+}
+
+/// This app is about to open a Windows File Explorer window on purpose ("Open in Windows File Explorer", places
+/// only Explorer shows): the helper leaves the windows of the next few seconds alone.
+pub fn allow_explorer_window() {
+    let _ = std::fs::write(pass_mark(), now_ms().to_string());
+}
+
+/// Was [`allow_explorer_window`] called less than 4 s before `now` (ms)? `mark` is the file's text.
+pub fn pass_fresh(mark: Option<&str>, now: u128) -> bool {
+    mark.and_then(|s| s.trim().parse::<u128>().ok()).is_some_and(|t| now.saturating_sub(t) < 4000)
+}
+
+/// May the File Explorer window that just opened stay (this app asked for it)?
+pub fn explorer_window_allowed() -> bool {
+    pass_fresh(std::fs::read_to_string(pass_mark()).ok().as_deref(), now_ms())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tab(loc: &str, sel: &[&str]) -> ExplorerTab {
         ExplorerTab { location: loc.into(), selected: sel.iter().map(|s| s.to_string()).collect(), active: true, ..Default::default() }
+    }
+
+    fn placed(raw: &str, loc: &str, sel: &[&str]) -> ExplorerTab {
+        ExplorerTab { raw: raw.into(), ..tab(loc, sel) }
+    }
+
+    #[test]
+    fn catch_plan_takes_folders_and_our_pages_only() {
+        let dir = |p: &str| p.starts_with(r"C:\");
+        assert_eq!(catch_plan(&[], dir), Catch::Wait);
+        assert_eq!(catch_plan(&[placed("", "", &[])], dir), Catch::Wait);
+        // the taskbar button: Home (or Quick access) is the start page
+        assert_eq!(catch_plan(&[placed("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "", &[])], dir), Catch::Take(vec![]));
+        assert_eq!(catch_plan(&[placed("::{679f85cb-0220-4080-b29b-5540cc05aab6}", "", &[])], dir), Catch::Take(vec![]));
+        let pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        assert_eq!(catch_plan(&[placed(pc, "", &[])], dir), Catch::Take(vec![pc.into()]));
+        // a folder; "Show in folder" leaves one item selected
+        assert_eq!(catch_plan(&[placed(r"C:\Data", r"C:\Data", &[])], dir), Catch::Take(vec![r"C:\Data".into()]));
+        assert_eq!(catch_plan(&[placed(r"C:\Data", r"C:\Data", &[r"C:\Data\a b.txt"])], dir), Catch::Take(vec![r"/select,C:\Data\a b.txt".into()]));
+        assert_eq!(catch_plan(&[placed(r"C:\Data", r"C:\Data", &[r"C:\Data\a", r"C:\Data\b"])], dir), Catch::Take(vec![r"C:\Data".into()]));
+        // Control Panel, a library, a phone, a gone folder, a window with tabs: Explorer keeps them
+        assert_eq!(catch_plan(&[placed("::{26EE0668-A00A-44D7-9371-BEB064C98683}", "", &[])], dir), Catch::Leave);
+        assert_eq!(catch_plan(&[placed(r"\\?\usb#phone", "", &[])], dir), Catch::Leave);
+        assert_eq!(catch_plan(&[placed(r"Z:\gone", r"Z:\gone", &[])], dir), Catch::Leave);
+        let two = [placed(r"C:\a", r"C:\a", &[]), placed(r"C:\b", r"C:\b", &[])];
+        assert_eq!(catch_plan(&two, dir), Catch::Leave);
+    }
+
+    #[test]
+    fn pass_mark_lasts_four_seconds() {
+        assert!(pass_fresh(Some("10000"), 13999));
+        assert!(!pass_fresh(Some("10000"), 14000));
+        assert!(!pass_fresh(Some("junk"), 10));
+        assert!(!pass_fresh(None, 10));
     }
 
     #[test]

@@ -192,28 +192,59 @@ fn unzip_raw(archive: &Path, dir: &Path) -> Res<PathBuf> {
         f.read_exact(&mut m).ok().map(|_| m == [0x50, 0x4b, 0x03, 0x04] || m == [0x50, 0x4b, 0x05, 0x06])
     }) == Some(true);
     let plain = ascii(archive.as_os_str()) && ascii(dir.as_os_str()) && (!is_zip || zip_names_ascii(&archive) == Some(true));
-    let r = if plain || !is_zip {
-        let args: Vec<std::ffi::OsString> = vec!["-x".into(), "-f".into(), archive.clone().into_os_string(), "-C".into(), dir.clone().into_os_string()];
-        run_tar(&args)
-    } else {
-        let script = format!(
-            "$ErrorActionPreference='Stop'\nAdd-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem\n\
-             $dir = [System.IO.Path]::GetFullPath({}) + '\\'\n\
-             $z = [System.IO.Compression.ZipFile]::OpenRead({})\n\
-             try {{ foreach ($e in $z.Entries) {{\n\
-               $dest = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dir, $e.FullName))\n\
-               if (-not $dest.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) {{ throw ('unsafe path in the zip: ' + $e.FullName) }}\n\
-               if ($e.FullName.EndsWith('/')) {{ [void][System.IO.Directory]::CreateDirectory($dest); continue }}\n\
-               [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($dest))\n\
-               [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)\n\
-             }} }} finally {{ $z.Dispose() }}\n",
-            psq(&dir.to_string_lossy()),
-            psq(&archive.to_string_lossy())
-        );
-        run_ps(&script)
-    };
-    r?;
-    Ok(dir)
+    // Each way in turn, until one works: tar.exe (fast; crashes on non-ASCII names, cannot read Deflate64 or some
+    // zips made by other tools), .NET's ZipArchive (zips only), then Windows' own zip folder (what File Explorer's
+    // "Extract all" uses; reads Deflate64 too). A later way overwrites what an earlier one left half done.
+    let mut ways: Vec<fn(&Path, &Path) -> Res<()>> = vec![];
+    if plain || !is_zip {
+        ways.push(unzip_tar);
+    }
+    if is_zip {
+        ways.push(unzip_dotnet);
+    }
+    ways.push(unzip_shell);
+    let mut first_err = None;
+    for way in ways {
+        match way(&archive, &dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| "cannot extract".into()))
+}
+
+fn unzip_tar(archive: &Path, dir: &Path) -> Res<()> {
+    let args: Vec<std::ffi::OsString> = vec!["-x".into(), "-f".into(), archive.as_os_str().to_owned(), "-C".into(), dir.as_os_str().to_owned()];
+    run_tar(&args)
+}
+
+fn unzip_dotnet(archive: &Path, dir: &Path) -> Res<()> {
+    let script = format!(
+        "$ErrorActionPreference='Stop'\nAdd-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem\n\
+         $dir = [System.IO.Path]::GetFullPath({}) + '\\'\n\
+         $z = [System.IO.Compression.ZipFile]::OpenRead({})\n\
+         try {{ foreach ($e in $z.Entries) {{\n\
+           $dest = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dir, $e.FullName))\n\
+           if (-not $dest.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) {{ throw ('unsafe path in the zip: ' + $e.FullName) }}\n\
+           if ($e.FullName.EndsWith('/')) {{ [void][System.IO.Directory]::CreateDirectory($dest); continue }}\n\
+           [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($dest))\n\
+           [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)\n\
+         }} }} finally {{ $z.Dispose() }}\n",
+        psq(&dir.to_string_lossy()),
+        psq(&archive.to_string_lossy())
+    );
+    run_ps(&script).map_err(|e| e.replacen("zip failed", "extract failed", 1))
+}
+
+/// Windows' own zip folder: copy everything inside the archive into `dir` with no UI (overwrites).
+fn unzip_shell(archive: &Path, dir: &Path) -> Res<()> {
+    let items: Vec<String> = crate::namespace::children(&archive.to_string_lossy())?.into_iter().map(|e| e.parsing).collect();
+    if items.is_empty() {
+        return Err(format!("Windows cannot open {} as a folder", archive.display()));
+    }
+    crate::namespace::copy(&items, &dir.to_string_lossy())
 }
 
 /// Extract `archive` into `dir` (made when missing) with no undo record. Existing files may be replaced: callers
@@ -248,7 +279,10 @@ pub fn extract_safe(archive: &Path, parent: &Path, stem: &str, here: bool) -> Re
     let want = parent.join(stem);
     if !here {
         let target = if crate::journal::exists(&want) { crate::ops::unique_name(&want) } else { want.clone() };
-        let out = unzip_raw(archive, &target)?;
+        // a failed run leaves nothing behind: the folder is new, made by this run
+        let out = unzip_raw(archive, &target).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&target);
+        })?;
         let mut op = crate::journal::Op::new("unzip");
         op.created.push(out.clone());
         crate::journal::record_quiet(op);
@@ -256,7 +290,9 @@ pub fn extract_safe(archive: &Path, parent: &Path, stem: &str, here: bool) -> Re
     }
     let tmp = parent.join(format!(".rfe-extract-{}", std::process::id()));
     let tmp = if crate::journal::exists(&tmp) { crate::ops::unique_name(&tmp) } else { tmp };
-    unzip_raw(archive, &tmp)?;
+    unzip_raw(archive, &tmp).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp);
+    })?;
     let names: Vec<String> = crate::list::list_dir(&tmp, true)?.into_iter().map(|e| e.name).collect();
     let clash = names.iter().any(|n| crate::journal::exists(&parent.join(n)));
     let mut op = crate::journal::Op::new("unzip");

@@ -59,6 +59,7 @@ Open
   reveal <path>                           show it selected in a folder window
   menu <path...> [--extended]             the right-click menu, with app extensions (7-Zip, Terminal, ...)
   menu <path...> --invoke VERB            run one entry (by verb or by its text)
+  bitlocker [<drive>...]                  BitLocker state of drives; bitlocker lock|unlock|manage <drive>
   eject <drive>                           eject as Explorer does: dismount an ISO / VHD, safely remove a USB
                                           stick or disk, eject a DVD or card
   mount <image.iso>                       mount a disc image (as Explorer's Mount) and print its drive
@@ -268,6 +269,7 @@ fn run(a: &Args) -> R {
         "menu-data" => cmd_menu_data(a),
         "icon" => cmd_icon(a),
         "eject" => cmd_eject(a),
+        "bitlocker" => cmd_bitlocker(a),
         "mount" => cmd_mount(a),
         "ai-status" => cmd_ai_status(),
         "ai-login" => cmd_ai_login(a),
@@ -624,6 +626,49 @@ fn cmd_icon(a: &Args) -> R {
     thumb::save_png(&thumb::Image { width: icon.width, height: icon.height, bgra: px_ }, Path::new(out)).map_err(fail)?;
     Ok(Out { v: json!({"ok": true, "file": out, "size": [icon.width, icon.height], "arrow_drawn_by_shell": arrow}), text: format!("saved {out} ({}x{})
 ", icon.width, icon.height) })
+}
+
+fn cmd_bitlocker(a: &Args) -> R {
+    use fmcore::bitlocker as bde;
+    let act = a.pos.get(1).map(|s| s.to_ascii_lowercase());
+    let drive = |n: usize| -> Result<String, (i32, String)> {
+        let d = a.arg(n, "needs a drive letter, e.g. D:")?.trim_end_matches('\\').to_string();
+        Ok(format!("{d}\\"))
+    };
+    match act.as_deref() {
+        Some("lock") => {
+            let d = drive(2)?;
+            let done = bde::lock(&d).map_err(fail)?;
+            let text = if done { format!("{d} is locked\n") } else { "cancelled at the administrator prompt\n".to_string() };
+            Ok(Out { v: json!({"ok": done, "drive": d, "locked": done}), text })
+        }
+        Some("unlock") => {
+            let d = drive(2)?;
+            bde::unlock(&d).map_err(fail)?;
+            Ok(Out { v: json!({"ok": true, "drive": d, "prompt": "unlock"}), text: format!("Windows' unlock prompt for {d} is open\n") })
+        }
+        Some("manage") => {
+            let d = drive(2)?;
+            bde::manage(&d).map_err(fail)?;
+            Ok(Out { v: json!({"ok": true, "drive": d, "page": "manage"}), text: format!("BitLocker settings for {d} are open\n") })
+        }
+        _ => {
+            // the drives given, else every fixed or removable drive
+            let roots: Vec<String> = if a.pos.len() > 1 {
+                a.pos[1..].iter().map(|s| format!("{}\\", s.trim_end_matches('\\'))).collect()
+            } else {
+                shell::drives_fast().into_iter().filter(|x| matches!(x.kind, "fixed" | "removable")).map(|x| x.root).collect()
+            };
+            let mut t = String::new();
+            let mut arr = vec![];
+            for r in roots {
+                let code = bde::protection_code(&r);
+                t += &format!("{:<5} {:?} ({code})\n", r, bde::Bde::from_code(code));
+                arr.push(json!({"root": r, "code": code, "state": format!("{:?}", bde::Bde::from_code(code)).to_lowercase()}));
+            }
+            Ok(Out { v: json!({"ok": true, "drives": arr}), text: t })
+        }
+    }
 }
 
 fn cmd_eject(a: &Args) -> R {

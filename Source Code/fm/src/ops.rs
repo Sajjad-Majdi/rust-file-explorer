@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, HANDLE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_NOT_SAME_DEVICE, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND};
 use windows::Win32::Storage::FileSystem::{
     COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPYFILE_FLAGS, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
     MOVE_FILE_FLAGS, MOVEFILE_COPY_ALLOWED, MoveFileExW, MoveFileWithProgressW, PROGRESS_CANCEL, PROGRESS_CONTINUE,
@@ -84,6 +84,14 @@ pub struct Report {
     pub cancelled: bool,
     /// Undo journal id (0 = nothing recorded).
     pub journal_id: u64,
+    /// (source, target) of top-level items Windows refused for lack of permission, such as a file put straight
+    /// into C:\ or Program Files. `shell_transfer` can do them with the administrator prompt, as Explorer does.
+    pub denied: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Is this "Access is denied" (or a missing privilege): the kind of failure an administrator prompt can fix?
+pub fn is_denied(code: windows::core::HRESULT) -> bool {
+    code == E_ACCESSDENIED || code == ERROR_PRIVILEGE_NOT_HELD.to_hresult()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +138,16 @@ impl Ctx<'_> {
 
     fn err(&mut self, e: String) {
         self.rep.errors.push(e);
+    }
+
+    /// A failure on one item: a top-level item refused for lack of permission is kept aside for the administrator
+    /// prompt (see `shell_transfer`); everything else is an error.
+    fn fail(&mut self, src: &Path, dst: &Path, record: bool, denied: bool, msg: String) {
+        if record && denied {
+            self.rep.denied.push((src.to_path_buf(), dst.to_path_buf()));
+        } else {
+            self.err(msg);
+        }
     }
 
     /// Get `dst` out of the way (Replace): Recycle Bin when the drive has one, else delete. Recorded for undo.
@@ -211,14 +229,14 @@ impl Ctx<'_> {
                     }
                     Err(e) if e.code() == ERROR_NOT_SAME_DEVICE.to_hresult() => {}
                     Err(e) => {
-                        self.err(win_err(&format!("cannot move {}", src.display()), &e));
+                        self.fail(src, &dst, record, is_denied(e.code()), win_err(&format!("cannot move {}", src.display()), &e));
                         return Ok(());
                     }
                 }
                 // Another volume.
                 if src_dir {
                     if let Err(e) = std::fs::create_dir(&dst) {
-                        self.err(format!("cannot create {}: {e}", dst.display()));
+                        self.fail(src, &dst, record, e.kind() == std::io::ErrorKind::PermissionDenied, format!("cannot create {}: {e}", dst.display()));
                         return Ok(());
                     }
                     if record {
@@ -226,7 +244,7 @@ impl Ctx<'_> {
                     }
                     self.children(src, &dst, false)?;
                     let _ = std::fs::remove_dir(src);
-                } else if self.file_transfer(src, &dst, smd.len())? {
+                } else if self.file_transfer(src, &dst, smd.len(), record)? {
                     if record {
                         self.op.moved.push((src.to_path_buf(), dst.clone()));
                     }
@@ -235,14 +253,14 @@ impl Ctx<'_> {
             Mode::Copy => {
                 if src_dir {
                     if let Err(e) = std::fs::create_dir(&dst) {
-                        self.err(format!("cannot create {}: {e}", dst.display()));
+                        self.fail(src, &dst, record, e.kind() == std::io::ErrorKind::PermissionDenied, format!("cannot create {}: {e}", dst.display()));
                         return Ok(());
                     }
                     if record {
                         self.op.created.push(dst.clone());
                     }
                     self.children(src, &dst, false)?;
-                } else if self.file_transfer(src, &dst, smd.len())? && record {
+                } else if self.file_transfer(src, &dst, smd.len(), record)? && record {
                     self.op.created.push(dst.clone());
                 }
             }
@@ -281,7 +299,7 @@ impl Ctx<'_> {
     }
 
     /// Copy (or cross-volume move) one file with progress. Ok(true) when done.
-    fn file_transfer(&mut self, src: &Path, dst: &Path, size: u64) -> Result<bool, Cancelled> {
+    fn file_transfer(&mut self, src: &Path, dst: &Path, size: u64, record: bool) -> Result<bool, Cancelled> {
         let (a, b) = (wide_path(src), wide_path(dst));
         self.file_base = self.p.bytes_done;
         let data = self as *mut Ctx as *const core::ffi::c_void;
@@ -308,7 +326,8 @@ impl Ctx<'_> {
                 if self.ctl.cancelled() {
                     return Err(Cancelled);
                 }
-                self.err(win_err(&format!("cannot {} {}", if self.mode == Mode::Copy { "copy" } else { "move" }, src.display()), &e));
+                let msg = win_err(&format!("cannot {} {}", if self.mode == Mode::Copy { "copy" } else { "move" }, src.display()), &e);
+                self.fail(src, dst, record, is_denied(e.code()), msg);
                 Ok(false)
             }
         }
@@ -446,6 +465,7 @@ fn run(mode: Mode, srcs: &[PathBuf], dest: &Path, conflict: Conflict, ctl: &Cont
     for (s, t) in &pairs {
         let before_err = ctx.rep.errors.len();
         let before_skip = ctx.rep.skipped.len();
+        let before_denied = ctx.rep.denied.len();
         match ctx.item(s, t, true) {
             Ok(()) => {}
             Err(Cancelled) => {
@@ -453,7 +473,7 @@ fn run(mode: Mode, srcs: &[PathBuf], dest: &Path, conflict: Conflict, ctl: &Cont
                 break;
             }
         }
-        if ctx.rep.errors.len() == before_err && ctx.rep.skipped.len() == before_skip {
+        if ctx.rep.errors.len() == before_err && ctx.rep.skipped.len() == before_skip && ctx.rep.denied.len() == before_denied {
             // Report the real target (keep-both may have picked another name).
             let real = ctx
                 .op
@@ -486,6 +506,50 @@ pub fn copy(srcs: &[PathBuf], dest: &Path, conflict: Conflict, ctl: &Control, on
 /// Move files and folders (rename within a volume, copy + remove across volumes). Recorded for undo.
 pub fn move_items(srcs: &[PathBuf], dest: &Path, conflict: Conflict, ctl: &Control, on: &mut dyn FnMut(&Progress)) -> Res<Report> {
     run(Mode::Move, srcs, dest, conflict, ctl, on, Some("move"))
+}
+
+static OWNER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The app's main window: the administrator prompt of `shell_transfer` opens over it, in front, not behind.
+pub fn set_owner_window(hwnd: isize) {
+    OWNER.store(hwnd, Ordering::Relaxed);
+}
+
+/// Copy or move items with Windows' own file operation (IFileOperation), for the items `copy` / `move_items` put in
+/// `Report::denied`. Windows then shows its "You'll need to provide administrator permission" prompt, exactly as
+/// File Explorer does for the root of C:\ or Program Files, and does the work elevated after Continue. `pairs` are
+/// (source, final target). Returns the pairs that are in place afterwards (none when the prompt was cancelled).
+pub fn shell_transfer(pairs: &[(PathBuf, PathBuf)], is_move: bool) -> Res<Vec<(PathBuf, PathBuf)>> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::{FOF_NOCONFIRMMKDIR, FOFX_NOMINIMIZEBOX, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IFileOperationProgressSink};
+    if pairs.is_empty() {
+        return Ok(vec![]);
+    }
+    let _c = com();
+    let verb = if is_move { "move" } else { "copy" };
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| win_err(&format!("cannot start the {verb}"), &e))?;
+        let owner = OWNER.load(Ordering::Relaxed);
+        if owner != 0 {
+            let _ = op.SetOwnerWindow(HWND(owner as *mut core::ffi::c_void));
+        }
+        op.SetOperationFlags(FOF_NOCONFIRMMKDIR | FOFX_SHOWELEVATIONPROMPT | FOFX_NOMINIMIZEBOX).map_err(|e| win_err(&format!("cannot start the {verb}"), &e))?;
+        for (src, dst) in pairs {
+            let (Some(parent), Some(name)) = (dst.parent(), dst.file_name()) else { continue };
+            let s = crate::namespace::item(&src.to_string_lossy())?;
+            let d = crate::namespace::item(&parent.to_string_lossy())?;
+            let n = wide(name);
+            let r = if is_move {
+                op.MoveItem(&s, &d, PCWSTR(n.as_ptr()), None::<&IFileOperationProgressSink>)
+            } else {
+                op.CopyItem(&s, &d, PCWSTR(n.as_ptr()), None::<&IFileOperationProgressSink>)
+            };
+            r.map_err(|e| win_err(&format!("cannot {verb} {}", src.display()), &e))?;
+        }
+        // An error here can still mean part of it was done (or the prompt was cancelled): what exists decides.
+        let _ = op.PerformOperations();
+    }
+    Ok(pairs.iter().filter(|(s, d)| journal::exists(d) && (!is_move || !journal::exists(s))).cloned().collect())
 }
 
 /// Move `from` back to `to` without journaling (used by undo). Folders merge back into an existing folder.
