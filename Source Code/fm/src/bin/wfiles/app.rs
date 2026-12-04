@@ -88,7 +88,9 @@ pub enum Msg {
     /// something changed in Windows' Recent folder
     RecentDirty,
     /// an archive needs its password (again, when `wrong`): show the password box
-    AskPassword { archive: PathBuf, dir: PathBuf, stem: String, here: bool, wrong: bool },
+    AskPassword { name: String, then: PwThen, wrong: bool },
+    /// a file taken out of an archive (to the temp folder) is ready: open it
+    OpenTemp(PathBuf),
     Thumb { path: PathBuf, img: Option<(u32, u32, Vec<u8>)> },
     /// a real shell icon (cache key, pixel size, premultiplied pixels)
     Icon { key: String, px: u32, img: Option<crate::sicons::Img> },
@@ -234,6 +236,10 @@ pub enum Act {
     Preview,
     ExtractTo,
     ExtractHere,
+    /// inside an archive: extract the picked items (or all of it) next to the archive
+    ArcExtractSel,
+    /// the Compress box (format, level, password)
+    CompressDlg,
     WhatIs,
     CopyPath,
     Cut,
@@ -488,16 +494,39 @@ pub enum FieldId {
     Lib(u8),
 }
 
-/// The password box for an archive that needs one (Extract to / Extract here): what to extract where, and the typed
-/// password (masked; never logged or kept).
+/// What the password box goes on with once a password is typed.
+#[derive(Clone, Debug)]
+pub enum PwThen {
+    /// run this Extract job again with the password
+    Job(crate::jobs::ArcJob),
+    /// list the inside of an archive whose names are encrypted
+    Browse { archive: PathBuf, inner: String },
+    /// open one file from inside an archive
+    Open { archive: PathBuf, inside: String },
+}
+
+/// The password box for an archive that needs one. The typed password is masked and never logged; once it opens the
+/// archive it is kept in memory for that archive while the window runs (never on disk).
 pub struct PwAsk {
-    pub archive: PathBuf,
-    pub dir: PathBuf,
-    pub stem: String,
-    pub here: bool,
+    /// the archive's file name, shown in the box
+    pub name: String,
+    pub then: PwThen,
     pub field: Field,
     /// the last password did not open it
     pub wrong: bool,
+}
+
+/// The "Compress" box: format, level, optional password (ZIP / 7z) and, for 7z, encrypted names.
+pub struct CompDlg {
+    pub srcs: Vec<PathBuf>,
+    pub dir: PathBuf,
+    pub stem: String,
+    /// 0 ZIP, 1 7z, 2 tar.gz, 3 tar.zst
+    pub fmt: u8,
+    /// 0 store, 1 fast, 2 normal, 3 smallest
+    pub level: u8,
+    pub pw: Field,
+    pub names: bool,
 }
 
 /// Where a text box's text was drawn this frame (the text area, not the border) and its font size.
@@ -677,6 +706,7 @@ pub struct App {
     pub set_cat: u8,
     pub confirm: Option<(String, Act)>,
     pub pw_ask: Option<PwAsk>,
+    pub comp: Option<CompDlg>,
     pub pending_rename: Option<PathBuf>,
     pub toast_job: Option<u64>,
     pub shot_hover: bool,
@@ -1321,6 +1351,20 @@ impl App {
                 self.pane_mut().want = Some(p);
                 self.pane_mut().back_anim = true;
             }
+            // inside an archive: one folder up, or out to the archive's own folder with the archive selected
+            Loc::Archive(a, inner) => {
+                let inner = fmcore::archive::norm(&inner);
+                let want = Some(crate::arcview::virtual_path(&a, &inner));
+                if inner.is_empty() {
+                    self.go(a.parent().map(|d| Loc::Folder(d.to_path_buf())).unwrap_or(Loc::ThisPc));
+                    self.pane_mut().want = Some(a.clone());
+                } else {
+                    let up = inner.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+                    self.go(Loc::Archive(a, up));
+                    self.pane_mut().want = want;
+                }
+                self.pane_mut().back_anim = true;
+            }
             Loc::Cleanup => {}
             Loc::ThisPc => {}
         }
@@ -1400,6 +1444,20 @@ impl App {
                     };
                     let res = res.map_err(|e| if e.contains("not running") { "Libraries need Everything (voidtools), and it is not running".to_string() } else { e });
                     Msg::Listed { tab: tab_id, pane: p, seq, res, ms: s.elapsed().as_secs_f64() * 1000.0 }
+                });
+            }
+            Loc::Archive(archive, inner) => {
+                let (archive, inner) = (archive.clone(), inner.clone());
+                self.spawn(move || {
+                    let s = Instant::now();
+                    match crate::arcview::children(&archive, &inner, None) {
+                        Err(e @ (fmcore::archive::Error::NeedPassword | fmcore::archive::Error::WrongPassword)) => Msg::AskPassword {
+                            name: fmcore::archive::file_name(&archive),
+                            then: PwThen::Browse { archive, inner },
+                            wrong: e == fmcore::archive::Error::WrongPassword,
+                        },
+                        res => Msg::Listed { tab: tab_id, pane: p, seq, res: res.map_err(|e| crate::arcview::say(&e)), ms: s.elapsed().as_secs_f64() * 1000.0 },
+                    }
                 });
             }
             Loc::Folder(dir) | Loc::Lib(_, Some(dir)) => {
@@ -2025,10 +2083,16 @@ impl App {
                 }
             }
             Msg::RecentDirty => self.timer(T_RECENT, 300),
-            Msg::AskPassword { archive, dir, stem, here, wrong } => {
+            Msg::AskPassword { name, then, wrong } => {
                 self.toast = None;
-                self.pw_ask = Some(PwAsk { archive, dir, stem, here, field: Field::default(), wrong });
+                self.pw_ask = Some(PwAsk { name, then, field: Field::default(), wrong });
                 self.invalidate();
+            }
+            Msg::OpenTemp(p) => {
+                self.toast = None;
+                if let Err(e) = fmcore::shell::open_file(&p) {
+                    self.toast_err(&e);
+                }
             }
             Msg::Thumb { path, img } => {
                 self.thumbs.insert(path.clone(), img);
@@ -3181,6 +3245,7 @@ pub fn run(o: Opts) -> i32 {
             set_cat: 0,
             confirm: None,
             pw_ask: None,
+            comp: None,
             pending_rename: None,
             toast_job: None,
             shot_hover: false,

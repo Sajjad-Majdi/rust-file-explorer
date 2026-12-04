@@ -8,6 +8,7 @@
 //! A crash writes %TEMP%\wfiles-crash.log (there is no console to print to).
 use fmcore::{ai, models};
 mod app;
+mod arcview;
 mod ask;
 mod cleanup_page;
 mod drives;

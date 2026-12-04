@@ -11,6 +11,29 @@ use std::time::Instant;
 pub enum Kind {
     Copy,
     Move,
+    /// unpack an archive (all of it, or the items picked while browsing inside it)
+    Extract,
+    /// make a new archive
+    Compress,
+}
+
+/// What an Extract / Compress job does (the archive engine runs it on the queue's worker).
+#[derive(Clone, Debug)]
+pub struct ArcJob {
+    /// Extract: the archive. Compress: unused.
+    pub archive: PathBuf,
+    /// Compress: the files and folders to pack.
+    pub sources: Vec<PathBuf>,
+    /// Extract: the folder the new folder goes into (or the items, with `here`). Compress: the new archive file.
+    pub out: PathBuf,
+    /// Extract: the new folder's name ("Extract to"), or the name used when `here` meets a clash.
+    pub stem: String,
+    pub here: bool,
+    /// Extract: only these inside paths (None = all), written from inside folder `strip` down.
+    pub select: Option<Vec<String>>,
+    pub strip: String,
+    pub password: Option<String>,
+    pub create: Option<fmcore::archive::CreateOpts>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -57,16 +80,30 @@ pub struct Job {
     pub errors: Vec<String>,
     pub results: Vec<PathBuf>,
     pub started: Option<Instant>,
+    /// Extract / Compress: what to do
+    pub arc: Option<ArcJob>,
+    /// the job stopped for a password: Some(false) = none was given, Some(true) = the one given is wrong
+    pub need_pw: Option<bool>,
+    /// Extract: names that had to change on disk (inside path -> name used)
+    pub renamed: usize,
 }
 
 impl Job {
     pub fn title(&self) -> String {
         let n = self.srcs.len();
+        if let Some(a) = &self.arc {
+            let done = matches!(self.state, State::Done | State::Undone);
+            return match self.kind {
+                Kind::Compress => format!("{} {}", if done { "Compressed into" } else { "Compressing into" }, fmcore::archive::file_name(&a.out)),
+                _ => format!("{} {}", if done { "Extracted" } else { "Extracting" }, fmcore::archive::file_name(&a.archive)),
+            };
+        }
         let verb = match (self.kind, &self.state) {
             (Kind::Copy, State::Done | State::Undone) => "Copied",
             (Kind::Move, State::Done | State::Undone) => "Moved",
             (Kind::Copy, _) => "Copying",
             (Kind::Move, _) => "Moving",
+            (_, _) => "Working on",
         };
         format!("{verb} {n} item{}", if n == 1 { "" } else { "s" })
     }
@@ -119,8 +156,20 @@ pub fn add(q: &Shared, kind: Kind, srcs: Vec<PathBuf>, dest: PathBuf) -> u64 {
         errors: vec![],
         results: vec![],
         started: None,
+        arc: None,
+        need_pw: None,
+        renamed: 0,
     });
     cv.notify_all();
+    id
+}
+
+/// Add an Extract or Compress job.
+pub fn add_arc(q: &Shared, kind: Kind, a: ArcJob) -> u64 {
+    let srcs = if kind == Kind::Compress { a.sources.clone() } else { vec![a.archive.clone()] };
+    let dest = if kind == Kind::Compress { a.out.parent().map(Path::to_path_buf).unwrap_or_default() } else { a.out.clone() };
+    let id = add(q, kind, srcs, dest);
+    set(q, id, |j| j.arc = Some(a));
     id
 }
 
@@ -240,7 +289,68 @@ fn set<F: FnOnce(&mut Job)>(q: &Shared, id: u64, f: F) {
     }
 }
 
+/// Extract / Compress on a helper thread; this worker copies its progress into the job (and repaints) meanwhile.
+fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
+    use fmcore::archive::{Error, Opts, Progress as AP};
+    let id = job.id;
+    let a = job.arc.clone().unwrap();
+    let prog = Arc::new(Mutex::new(AP::default()));
+    let p2 = prog.clone();
+    let opts = Opts { password: a.password.clone(), cancel: job.ctl.cancel.clone(), progress: Some(Arc::new(move |p: &AP| *p2.lock().unwrap() = p.clone())) };
+    let kind = job.kind;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = if kind == Kind::Compress {
+            let co = a.create.clone().unwrap_or(fmcore::archive::CreateOpts { format: fmcore::archive::CreateFormat::Zip, level: 6, password: None, encrypt_names: false });
+            fmcore::archive::create(&a.sources, &a.out, &co, &opts).map(|out| (out, fmcore::archive::Report::default()))
+        } else {
+            fmcore::zip::extract_engine(&a.archive, &a.out, &a.stem, a.here, a.select.as_deref(), &a.strip, &opts).map(|(out, _, rep)| (out, rep))
+        };
+        let _ = tx.send(r);
+    });
+    let t0 = Instant::now();
+    let r = loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(120)) {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let p = prog.lock().unwrap().clone();
+                set(q, id, |j| {
+                    j.done = p.done;
+                    j.total = p.total.max(p.done);
+                    let s = t0.elapsed().as_secs_f64();
+                    j.speed = if s > 0.5 { p.done as f64 / s } else { 0.0 };
+                    j.eta = (j.speed > 0.0 && j.total > j.done).then(|| ((j.total - j.done) as f64 / j.speed) as u64);
+                });
+                notify();
+            }
+            Err(_) => break Err(Error::Other("the archive worker stopped".into())),
+        }
+    };
+    set(q, id, |j| match r {
+        Ok((out, rep)) => {
+            j.done = j.total;
+            j.results = vec![out];
+            j.errors = rep.failed.iter().map(|(p, why)| format!("{p}: {why}")).collect();
+            j.renamed = rep.renamed.len();
+            j.state = State::Done;
+        }
+        Err(Error::Cancelled) => j.state = State::Cancelled,
+        Err(Error::NeedPassword) => {
+            j.need_pw = Some(false);
+            j.state = State::Failed("password".into());
+        }
+        Err(Error::WrongPassword) => {
+            j.need_pw = Some(true);
+            j.state = State::Failed("password".into());
+        }
+        Err(e) => j.state = State::Failed(crate::arcview::say(&e)),
+    });
+}
+
 fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
+    if job.arc.is_some() {
+        return run_arc(q, job, notify);
+    }
     let id = job.id;
     let dest = job.dest.clone();
     // 1. find clashes
@@ -315,6 +425,8 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
         let r = match job.kind {
             Kind::Copy => ops::copy(srcs, &dest, policy, &ctl, &mut on),
             Kind::Move => ops::move_items(srcs, &dest, policy, &ctl, &mut on),
+            // archive jobs never get here (run_arc)
+            Kind::Extract | Kind::Compress => Err("not a copy job".into()),
         };
         if let Ok(rep) = &r {
             base += rep.bytes;

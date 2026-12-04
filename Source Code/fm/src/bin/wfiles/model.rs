@@ -15,6 +15,8 @@ pub enum Loc {
     /// a library (its id): every folder of the PC that holds its kind of file; with a folder, that folder's files
     /// of that kind only
     Lib(String, Option<PathBuf>),
+    /// inside an archive (the archive file, the folder inside it with `/`; "" = its top), read with our own engine
+    Archive(PathBuf, String),
 }
 
 impl Loc {
@@ -27,6 +29,7 @@ impl Loc {
             Loc::Cleanup => "Cleanup".into(),
             Loc::Lib(_, Some(p)) => folder_title(p),
             Loc::Lib(id, None) => lib_name(id),
+            Loc::Archive(a, inner) => inner.rsplit('/').find(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| folder_title(a)),
         }
     }
     pub fn path(&self) -> Option<&Path> {
@@ -38,6 +41,7 @@ impl Loc {
     pub fn display(&self) -> String {
         match self {
             Loc::Folder(p) | Loc::Lib(_, Some(p)) => p.display().to_string(),
+            Loc::Archive(a, inner) => crate::arcview::virtual_path(a, inner).display().to_string(),
             other => other.title(),
         }
     }
@@ -180,7 +184,7 @@ impl Item {
         fmcore::util::ext_of(&self.name)
     }
     pub fn is_archive(&self) -> bool {
-        matches!(self.ext().as_str(), "zip" | "tar" | "tgz" | "gz" | "xz" | "7z" | "rar" | "bz2")
+        matches!(self.ext().as_str(), "zip" | "tar" | "tgz" | "gz" | "xz" | "7z" | "rar" | "bz2" | "zst" | "lz4" | "cab" | "tbz2" | "tbz" | "txz" | "tzst" | "001")
     }
 }
 

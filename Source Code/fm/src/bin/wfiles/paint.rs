@@ -438,7 +438,7 @@ impl App {
             self.anim();
         }
         // caret blink only while a text field has focus
-        let field = self.pw_ask.is_some() || self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
+        let field = self.pw_ask.is_some() || self.comp.is_some() || self.path_edit.is_some() || self.search_focus || self.inline.is_some() || self.palette.is_some() || self.rename.is_some() || self.key_focus || self.accent_field.is_some() || self.dp.edit.is_some() || self.lib_edit.is_some();
         if field && !self.caret_timer {
             self.caret_timer = true;
             self.timer(T_CARET, 530);
@@ -2829,7 +2829,7 @@ impl App {
     fn paint_tip(&mut self, t: &Theme) {
         let Some((_, text, x, y)) = self.tip.clone() else { return };
         // never over a menu, dialog, palette or preview
-        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.pw_ask.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() || self.lib_edit.is_some() {
+        if self.menu.is_some() || self.drop.is_some() || self.sub.is_some() || self.palette.is_some() || self.confirm.is_some() || self.pw_ask.is_some() || self.comp.is_some() || self.cleanup.modal() || self.pv.is_some() || self.rename.is_some() || self.lib_edit.is_some() {
             self.tip = None;
             return;
         }
@@ -2888,6 +2888,9 @@ impl App {
         }
         if self.pw_ask.is_some() {
             self.paint_pw(t);
+        }
+        if self.comp.is_some() {
+            self.paint_comp(t);
         }
         if self.cleanup.modal() {
             self.paint_cleanup_confirm(t);
@@ -3297,6 +3300,8 @@ impl App {
                 crate::jobs::State::Done | crate::jobs::State::Undone => (0xE73E, t.ok),
                 crate::jobs::State::Failed(_) | crate::jobs::State::Cancelled => (0xE7BA, t.warn),
                 _ if j.kind == crate::jobs::Kind::Move => (0xE8DE, t.accent_text),
+                _ if j.kind == crate::jobs::Kind::Extract => (0xE8B5, t.accent_text),
+                _ if j.kind == crate::jobs::Kind::Compress => (0xF012, t.accent_text),
                 _ => (0xE8C8, t.accent_text),
             };
             self.gfx.glyph(g, ic, 15.0, gc);
