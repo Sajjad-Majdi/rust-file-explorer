@@ -1914,8 +1914,7 @@ impl App {
         let m = self.main_rect();
         let c = content_rect(self);
         let y = m.b() - STATUS_H;
-        // under a floating sidebar the status bar (and its line) runs the full width; the card ends above it
-        let r = if self.side_floats() { Rect::new(0.0, y, c.r(), STATUS_H) } else { Rect::new(m.x + 1.0, y, c.w, STATUS_H) };
+        let r = Rect::new(m.x + 1.0, y, c.w, STATUS_H);
         self.gfx.fill(Rect::new(r.x, y, r.w, 1.0), t.divider);
         let pane = self.pane();
         let mut x = r.x + 18.0;
