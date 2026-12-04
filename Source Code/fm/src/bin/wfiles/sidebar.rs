@@ -208,7 +208,8 @@ pub const SIDE_MARGIN: f32 = 8.0;
 pub fn side_card(float: bool, top: f32, sw: f32, h: f32) -> (Rect, f32) {
     if float {
         let m = SIDE_MARGIN;
-        (Rect::new(m, top + m, (sw - m - 4.0).max(0.0), (h - top - 2.0 * m).max(0.0)), 4.0)
+        // it ends above the status bar, which runs the full width under it (Sajjad, 2026-12-04)
+        (Rect::new(m, top + m, (sw - m - 4.0).max(0.0), (h - top - 2.0 * m - crate::app::STATUS_H).max(0.0)), 4.0)
     } else {
         (Rect::new(0.0, top, sw, (h - top).max(0.0)), 6.0)
     }
@@ -894,12 +895,12 @@ impl App {
         let float = self.look.side_float;
         let x = if float { SIDE_MARGIN + 4.0 } else { 6.0 };
         if float {
-            let card = Rect::new(SIDE_MARGIN, self.top() + SIDE_MARGIN, 48.0, (self.h - self.top() - 2.0 * SIDE_MARGIN).max(0.0));
+            let card = Rect::new(SIDE_MARGIN, self.top() + SIDE_MARGIN, 48.0, (self.h - self.top() - 2.0 * SIDE_MARGIN - crate::app::STATUS_H).max(0.0));
             self.gfx.shadow(card, R_CARD, 0.0, 2.0, if t.dark { 0.28 } else { 0.06 });
             self.gfx.fill_round(card, R_CARD, t.card.a(self.panel_alpha().max(0.6)));
             self.gfx.stroke_round(card, R_CARD, t.stroke, 1.0);
         }
-        let bottom = self.h - if float { SIDE_MARGIN + 4.0 } else { 8.0 };
+        let bottom = self.h - if float { SIDE_MARGIN + 4.0 + crate::app::STATUS_H } else { 8.0 };
         let mut y = self.top() + if float { SIDE_MARGIN + 4.0 } else { 8.0 };
         let r = Rect::new(x, y, 40.0, 36.0);
         // the menu button: full sidebar / rail
@@ -1214,7 +1215,7 @@ mod tests {
     #[test]
     fn floating_card_keeps_a_margin() {
         let (c, pad) = side_card(true, 100.0, 260.0, 800.0);
-        assert_eq!((c.x, c.y, c.r(), c.b(), pad), (SIDE_MARGIN, 100.0 + SIDE_MARGIN, 256.0, 800.0 - SIDE_MARGIN, 4.0));
+        assert_eq!((c.x, c.y, c.r(), c.b(), pad), (SIDE_MARGIN, 100.0 + SIDE_MARGIN, 256.0, 800.0 - SIDE_MARGIN - crate::app::STATUS_H, 4.0));
         let (c, pad) = side_card(false, 100.0, 260.0, 800.0);
         assert_eq!((c.x, c.y, c.w, c.h, pad), (0.0, 100.0, 260.0, 700.0, 6.0));
         assert_eq!(Grp::from_id(Grp::Pinned.id()), Some(Grp::Pinned));
