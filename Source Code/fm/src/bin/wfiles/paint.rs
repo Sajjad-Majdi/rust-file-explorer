@@ -2745,22 +2745,53 @@ impl App {
         y = r.b() + 24.0;
         // Recent: how many, and which kinds (folders off by default)
         y = self.set_section(lx, y, colw, "Recent", t);
-        // the kinds are small chips on one row, so the card stays two rows high (Sajjad, 2026-12-05)
-        let r = Rect::new(lx, y, colw, 48.0 + 84.0);
+        // how many: a stepped slider (4..16) with the number beside it; which kinds: chips that wrap, so the card
+        // stays small at any width (Sajjad, 2026-12-05)
+        let kinds = crate::look::RECENT_KINDS;
+        let widths: Vec<f32> = kinds.iter().map(|(_, l)| self.gfx.measure(l, Font::Ui, 12.0, 400) + 40.0).collect();
+        let (cx0, cmax) = (lx + 46.0, lx + colw - 16.0);
+        let mut pos = vec![];
+        let (mut cx, mut line) = (cx0, 0usize);
+        for w in &widths {
+            if cx + w > cmax && cx > cx0 {
+                cx = cx0;
+                line += 1;
+            }
+            pos.push((cx, line));
+            cx += w + 6.0;
+        }
+        let chips_h = 38.0 + (line + 1) as f32 * 36.0 + 6.0;
+        let r = Rect::new(lx, y, colw, 48.0 + chips_h);
         self.set_card(r, t);
         self.set_row(r.x, r.y, r.w, 48.0, 0xE81C, "Items shown", "", true, t);
-        let cw = 76.0;
-        self.dropdown(Rect::new(r.r() - 16.0 - cw, r.y + 8.0, cw, 32.0), &lk.recent_n.clamp(4, 16).to_string(), Hit::Set(59), t, Font::Ui);
+        let n = lk.recent_n.clamp(4, 16);
+        let tw = (r.w * 0.34).clamp(140.0, 240.0);
+        let track = Rect::new(r.r() - 16.0 - 10.0 - tw, r.y + 22.0, tw, 4.0);
+        let f = (n - 4) as f32 / 12.0;
+        let kx = track.x + f * track.w;
+        self.gfx.text(&n.to_string(), Rect::new(track.x - 54.0, r.y, 30.0, 48.0), Font::Ui, 14.0, 600, Align::Right, t.text);
+        self.gfx.fill_round(track, 2.0, if t.dark { t.text.a(0.16) } else { t.field_bottom.a(0.45) });
+        self.gfx.fill_round(Rect::new(track.x, track.y, kx - track.x, track.h), 2.0, t.accent);
+        for i in 0..=12 {
+            let tx = track.x + i as f32 / 12.0 * track.w;
+            let c = if tx <= kx { t.on_accent.a(0.7) } else { t.text2.a(0.5) };
+            self.gfx.ellipse(tx, track.cy(), 1.3, c, true, 1.0);
+        }
+        let grab = self.qs_drag == Some(crate::quick::Q_RECENT) || self.hov(Hit::Set(59));
+        self.gfx.ellipse(kx, track.cy(), 9.0, t.layer2, true, 1.0);
+        self.gfx.ellipse(kx, track.cy(), 9.0, t.stroke, false, 1.0);
+        self.gfx.ellipse(kx, track.cy(), if grab { 6.0 } else { 4.5 }, t.accent, true, 1.0);
+        self.recent_track = track;
+        self.hit(Rect::new(track.x - 12.0, r.y + 6.0, track.w + 24.0, 36.0), Hit::Set(59));
         let ry = r.y + 48.0;
         self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
         self.gfx.glyph(0xE71C, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
         self.gfx.text("Show", Rect::new(r.x + 46.0, ry + 8.0, 200.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
-        let mut cx = r.x + 46.0;
-        for (i, (g, label)) in crate::look::RECENT_KINDS.iter().enumerate() {
+        for (i, ((g, label), (cx, line))) in kinds.iter().zip(pos).enumerate() {
             let on = lk.recent_kinds & (1 << i) != 0;
             let h = Hit::Set(60 + i as u8);
-            let cw = self.gfx.measure(label, Font::Ui, 12.0, 400) + 40.0;
-            let cr = Rect::new(cx, ry + 38.0, cw, 30.0);
+            let cw = widths[i];
+            let cr = Rect::new(cx, ry + 38.0 + line as f32 * 36.0, cw, 30.0);
             if on {
                 self.gfx.fill_round(cr, 15.0, if self.hov(h) { t.accent2 } else { t.accent });
             } else {
@@ -2771,7 +2802,6 @@ impl App {
             self.gfx.glyph(*g, Rect::new(cr.x + 10.0, cr.y, 14.0, cr.h), 12.0, fg);
             self.gfx.text(label, Rect::new(cr.x + 28.0, cr.y, cw - 34.0, cr.h), Font::Ui, 12.0, 400, Align::Left, fg);
             self.hit(cr, h);
-            cx += cw + 6.0;
         }
         y = r.b() + 24.0;
         // the columns of the Details view

@@ -661,6 +661,8 @@ pub struct App {
     /// the size slider's track as last drawn (Quick settings or the View menu)
     pub size_track: Rect,
     pub gap_track: Rect,
+    /// Settings > Recent > Items shown: its track as last drawn
+    pub recent_track: Rect,
     pub inline: Option<Inline>,
     /// where the rename box was drawn this frame, and when it last refused a character (the tip under it)
     pub inline_rect: Rect,
@@ -3216,6 +3218,7 @@ pub fn run(o: Opts) -> i32 {
             upd: None,
             upd_note: None,
             size_track: Rect::default(),
+            recent_track: Rect::default(),
             gap_track: Rect::default(),
             inline: None,
             inline_rect: Rect::default(),

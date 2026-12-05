@@ -24,6 +24,8 @@ pub const Q_DETAILS: u8 = 0;
 pub const Q_GRID: u8 = 1;
 pub const Q_SIZE: u8 = 2;
 pub const Q_GAP: u8 = 3;
+/// not a Quick settings row: Settings > Recent > Items shown, dragged like the sliders here
+pub const Q_RECENT: u8 = 250;
 pub const Q_SORT: u8 = 10; // 10..=13: Name, Date, Type, Size
 pub const Q_DIR: u8 = 14;
 pub const Q_PANE: u8 = 20;
@@ -114,6 +116,19 @@ impl App {
 
     /// Slider `k` from a point on its track (a press or a drag), live. Near the standard mark it snaps to it, so the
     /// default is easy to get back.
+    /// Settings > Recent > Items shown, from a point on its track: 4..16 in whole steps, live.
+    pub fn recent_at(&mut self, x: f32) {
+        let tr = self.recent_track;
+        if tr.w <= 0.0 {
+            return;
+        }
+        let n = (4.0 + ((x - tr.x) / tr.w).clamp(0.0, 1.0) * 12.0).round() as u8;
+        if n != self.look.recent_n {
+            self.look.recent_n = n;
+            self.invalidate();
+        }
+    }
+
     pub fn slider_at(&mut self, k: u8, x: f32) {
         let track = if k == Q_GAP { self.gap_track } else { self.size_track };
         if !self.qs_size_on() || track.w <= 0.0 {
