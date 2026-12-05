@@ -229,6 +229,8 @@ pub enum Hit {
 pub enum Act {
     Cleanup(crate::cleanup_page::Command),
     Open,
+    /// search results and libraries: the file's own folder, with the file selected
+    OpenLocation,
     OpenNewTab,
     /// "Open in Windows File Explorer" (folders and drives): always Windows' own Explorer
     OpenInExplorer,

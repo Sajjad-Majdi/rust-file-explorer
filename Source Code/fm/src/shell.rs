@@ -36,7 +36,21 @@ pub fn open_verb(path: &Path, verb: &str, args: &str) -> Res<()> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| win_err(&format!("cannot open {}", path.display()), &e))
+    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| win_err(&format!("cannot open {}", path.display()), &e))?;
+    if verb.is_empty() || verb == "open" || verb == "edit" {
+        add_recent(&path);
+    }
+    Ok(())
+}
+
+/// Put a file into Windows' Recent items, as Explorer does when it opens one. ShellExecute does not do it by
+/// itself, so files opened from here never reached Recents (FM is the default Explorer; 2026-12-05).
+pub fn add_recent(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let w = wide(abs(path).as_os_str());
+    unsafe { windows::Win32::UI::Shell::SHAddToRecentDocs(windows::Win32::UI::Shell::SHARD_PATHW.0 as u32, Some(w.as_ptr() as *const _)) };
 }
 
 /// An app that can open a file type ("Open with").
@@ -106,6 +120,7 @@ pub fn open_with_neighbors_wait(path: &Path, sort_prop: &str, descending: bool, 
     let Some(kinds) = neighbor_kinds(&ext_of(&path.to_string_lossy())) else {
         return open(&path);
     };
+    add_recent(&path);
     let Some(dir) = path.parent().map(|d| d.to_path_buf()) else {
         return open(&path);
     };
@@ -298,6 +313,7 @@ pub fn open_with(path: &Path, app: &str) -> Res<Handler> {
         let dobj: IDataObject = item.BindToHandler(None, &BHID_DataObject).map_err(|e| win_err("cannot open item", &e))?;
         pick.1.Invoke(&dobj).map_err(|e| win_err(&format!("{} failed", pick.0.ui_name), &e))?;
     }
+    add_recent(&path);
     Ok(pick.0.clone())
 }
 

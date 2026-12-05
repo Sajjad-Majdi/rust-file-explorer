@@ -580,6 +580,11 @@ impl App {
                 }
             }
             Act::Preview => self.preview_open(),
+            Act::OpenLocation => {
+                if let Some(p) = paths.first().cloned() {
+                    self.reveal_picture(&p);
+                }
+            }
             Act::WhatIs => self.whatis_open(),
             Act::CopyPath => {
                 let s = if paths.is_empty() { dir.map(|d| d.display().to_string()).unwrap_or_default() } else { paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join("\r\n") };
@@ -3626,6 +3631,10 @@ impl App {
         if sel.iter().any(|i| i.is_dir) {
             items.push(MItem::new("Open in new tab", 0xE8A7, Act::OpenNewTab).keys("Ctrl+Enter"));
             items.push(explorer_item());
+        }
+        // search results and libraries mix folders: the file's own folder, file selected (Sajjad, 2026-12-05)
+        if one && (self.pane().searching() || matches!(self.pane().loc, Loc::Lib(..))) {
+            items.push(MItem::new("Open file location", 0xE838, Act::OpenLocation));
         }
         items.push(MItem::new("Preview", 0xE7B3, Act::Preview).keys("Space"));
         // one archive, or several parts of one multi-part set (extracted once, as one set)
