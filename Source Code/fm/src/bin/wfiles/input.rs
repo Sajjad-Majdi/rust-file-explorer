@@ -4463,7 +4463,7 @@ impl App {
             // Sign in with DeepSeek / Mistral, or Sign out (only on the user's click)
             18 | 19 => self.ai_sign(k - 18),
             // Personalize: dropdowns
-            20..=26 | 33..=36 => {
+            20..=26 | 33..=36 | 59 => {
                 let r = self.hits.iter().find(|h| h.1 == Hit::Set(k)).map(|h| h.0).unwrap_or_default();
                 self.open_drop(DropKind::Look(k), r, r.w.max(170.0));
             }
@@ -4473,6 +4473,11 @@ impl App {
             29 => self.look.show_recent = !self.look.show_recent,
             37 => self.look.show_libs = !self.look.show_libs,
             38 => self.look.side_float = !self.look.side_float,
+            60..=65 => {
+                self.look.recent_kinds ^= 1 << (k - 60);
+                self.look_changed();
+                self.recent_reload();
+            }
             // the groups of the This PC page
             54 => self.look.pc_drives = !self.look.pc_drives,
             55 => self.look.pc_libs = !self.look.pc_libs,
@@ -4601,6 +4606,7 @@ impl App {
             34 => (STRENGTHS.iter().map(|s| s.to_string()).collect(), lk.strength as usize),
             35 => (PICTURE_OPENERS.iter().map(|s| s.to_string()).collect(), if self.ui.viewer { 0 } else { 1 }),
             36 => (TOOLBARS.iter().map(|s| s.to_string()).collect(), lk.toolbar as usize),
+            59 => ((4..=16).map(|n| n.to_string()).collect(), lk.recent_n.clamp(4, 16) as usize - 4),
             26 => {
                 let ws = SIDEBAR_WIDTHS;
                 let cur = if lk.side_collapsed { 0 } else { ws.iter().position(|w| (w.1 - lk.side_w).abs() < 1.0).unwrap_or(usize::MAX) };
@@ -4658,6 +4664,12 @@ impl App {
             25 => self.look.square = i == 1,
             34 => self.look.strength = i as u8,
             36 => self.look.toolbar = i.min(1) as u8,
+            59 => {
+                self.look.recent_n = (i + 4).clamp(4, 16) as u8;
+                self.look_changed();
+                self.recent_reload();
+                return;
+            }
             26 => {
                 let w = crate::look::SIDEBAR_WIDTHS[i.min(crate::look::SIDEBAR_WIDTHS.len() - 1)].1;
                 if w < 1.0 {

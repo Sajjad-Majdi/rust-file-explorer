@@ -2699,7 +2699,7 @@ impl App {
         y = r.b() + 24.0;
         // layout: density, text and icon size, sidebar width, toolbar
         y = self.set_section(lx, y, colw, "Layout", t);
-        let r = Rect::new(lx, y, colw, 48.0 * 5.0);
+        let r = Rect::new(lx, y, colw, 48.0 * 6.0);
         self.set_card(r, t);
         let dd = |a: &mut App, ry: f32, glyph: u32, title: &str, val: &str, id: u8, first: bool| {
             a.set_row(r.x, ry, r.w, 48.0, glyph, title, "", first, t);
@@ -2716,11 +2716,66 @@ impl App {
         dd(self, ry, 0xE700, "Sidebar width", &sw_label, 26, false);
         ry += 48.0;
         dd(self, ry, 0xE712, "Toolbar", crate::look::TOOLBARS[lk.toolbar as usize % 2], 36, false);
+        ry += 48.0;
+        self.set_row(r.x, ry, r.w, 48.0, 0xE90C, "Floating sidebar", "", false, t);
+        self.toggle(Rect::new(r.r() - 16.0 - 40.0, ry, 40.0, 48.0), lk.side_float, Hit::Set(38), t);
         y = r.b() + 24.0;
-        // what the sidebar shows, and the columns of the Details view
+        // what the sidebar and This PC show: one card, a switch column for each (Sajjad, 2026-12-05)
+        y = self.set_section(lx, y, colw, "Sections", t);
+        let rows = [
+            (0xEDA2u32, "Drives", lk.show_drives, 28u8, lk.pc_drives, 54u8),
+            (0xE8F1, "Libraries", lk.show_libs, 37, lk.pc_libs, 55),
+            (0xE718, "Pinned", lk.show_pinned, 27, lk.pc_pinned, 56),
+            (0xE81C, "Recent", lk.show_recent, 29, lk.pc_recent, 57),
+        ];
+        let head_h = 40.0;
+        let r = Rect::new(lx, y, colw, head_h + 48.0 * rows.len() as f32);
+        self.set_card(r, t);
+        let c2 = r.r() - 16.0 - 20.0;
+        let c1 = c2 - 96.0;
+        for (c, label) in [(c1, "Sidebar"), (c2, "This PC")] {
+            self.gfx.text(label, Rect::new(c - 44.0, r.y, 88.0, head_h), Font::Ui, 12.0, 600, Align::Center, t.text2);
+        }
+        for (i, (g, title, side_on, side_id, pc_on, pc_id)) in rows.iter().enumerate() {
+            let ry = r.y + head_h + 48.0 * i as f32;
+            self.set_row(r.x, ry, r.w, 48.0, *g, title, "", false, t);
+            self.toggle(Rect::new(c1 - 20.0, ry, 40.0, 48.0), *side_on, Hit::Set(*side_id), t);
+            self.toggle(Rect::new(c2 - 20.0, ry, 40.0, 48.0), *pc_on, Hit::Set(*pc_id), t);
+        }
+        y = r.b() + 24.0;
+        // Recent: how many, and which kinds (folders off by default)
+        y = self.set_section(lx, y, colw, "Recent", t);
+        // the kinds are small chips on one row, so the card stays two rows high (Sajjad, 2026-12-05)
+        let r = Rect::new(lx, y, colw, 48.0 + 84.0);
+        self.set_card(r, t);
+        self.set_row(r.x, r.y, r.w, 48.0, 0xE81C, "Items shown", "", true, t);
+        let cw = 76.0;
+        self.dropdown(Rect::new(r.r() - 16.0 - cw, r.y + 8.0, cw, 32.0), &lk.recent_n.clamp(4, 16).to_string(), Hit::Set(59), t, Font::Ui);
+        let ry = r.y + 48.0;
+        self.gfx.fill(Rect::new(r.x, ry, r.w, 1.0), t.divider);
+        self.gfx.glyph(0xE71C, Rect::new(r.x + 16.0, ry + 8.0, 18.0, 20.0), 16.0, t.text2);
+        self.gfx.text("Show", Rect::new(r.x + 46.0, ry + 8.0, 200.0, 20.0), Font::Ui, 13.0, 400, Align::Left, t.text);
+        let mut cx = r.x + 46.0;
+        for (i, (g, label)) in crate::look::RECENT_KINDS.iter().enumerate() {
+            let on = lk.recent_kinds & (1 << i) != 0;
+            let h = Hit::Set(60 + i as u8);
+            let cw = self.gfx.measure(label, Font::Ui, 12.0, 400) + 40.0;
+            let cr = Rect::new(cx, ry + 38.0, cw, 30.0);
+            if on {
+                self.gfx.fill_round(cr, 15.0, if self.hov(h) { t.accent2 } else { t.accent });
+            } else {
+                self.gfx.fill_round(cr, 15.0, if self.hov(h) { t.layer2.mix(t.text2, 0.08) } else { t.layer2 });
+                self.gfx.stroke_round(cr, 15.0, t.field_bottom, 1.0);
+            }
+            let fg = if on { t.on_accent } else { t.text2 };
+            self.gfx.glyph(*g, Rect::new(cr.x + 10.0, cr.y, 14.0, cr.h), 12.0, fg);
+            self.gfx.text(label, Rect::new(cr.x + 28.0, cr.y, cw - 34.0, cr.h), Font::Ui, 12.0, 400, Align::Left, fg);
+            self.hit(cr, h);
+            cx += cw + 6.0;
+        }
+        y = r.b() + 24.0;
+        // the columns of the Details view
         for (head, rows) in [
-            ("Sidebar", vec![(0xEDA2u32, "Drives", lk.show_drives, 28u8), (0xE8F1, "Libraries", lk.show_libs, 37), (0xE718, "Pinned", lk.show_pinned, 27), (0xE81C, "Recent", lk.show_recent, 29), (0xE90C, "Floating sidebar", lk.side_float, 38)]),
-            ("This PC", vec![(0xEDA2u32, "Drives", lk.pc_drives, 54u8), (0xE8F1, "Libraries", lk.pc_libs, 55), (0xE718, "Pinned", lk.pc_pinned, 56), (0xE81C, "Recent", lk.pc_recent, 57)]),
             ("Columns", vec![(0xE787, "Date modified", lk.col_date, 30), (0xE8EC, "Type", lk.col_type, 31), (0xE9A6, "Size", lk.col_size, 32)]),
         ] {
             y = self.set_section(lx, y, colw, head, t);

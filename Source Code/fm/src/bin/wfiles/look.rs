@@ -12,6 +12,27 @@ pub const SIZES3: [&str; 3] = ["Small", "Medium", "Large"];
 pub const CORNERS: [&str; 2] = ["Rounded", "Square"];
 /// Settings > Layout > Toolbar: New / Sort / View at the right of the address bar, or Explorer's command bar under it
 pub const TOOLBARS: [&str; 2] = ["Compact", "Command bar"];
+
+/// The kinds of item Recent can show (settings switches, glyph, label), bit i = RECENT_KINDS[i].
+pub const RECENT_KINDS: [(u32, &str); 6] =
+    [(0xE8B7, "Folders"), (0xE8A5, "Documents"), (0xEB9F, "Pictures"), (0xE714, "Videos"), (0xE8D6, "Music"), (0xE7C3, "Other files")];
+/// Everything but folders: Windows adds a folder each time a file in it is opened.
+pub const RECENT_KINDS_DEFAULT: u8 = 0b11_1110;
+
+/// The RECENT_KINDS bit of a recent item.
+pub fn recent_kind(is_dir: bool, target: &str) -> u8 {
+    if is_dir {
+        return 0;
+    }
+    let ext = std::path::Path::new(target).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf" | "txt" | "md" | "csv" | "epub" => 1,
+        "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "webp" | "heic" | "heif" | "avif" | "tif" | "tiff" | "ico" | "svg" | "dng" | "raw" => 2,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "3gp" | "flv" | "ts" => 3,
+        "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "wma" | "opus" => 4,
+        _ => 5,
+    }
+}
 /// Accent presets (name, colour). The first entry of the picker is "Windows accent".
 pub const ACCENTS: [(&str, u32); 9] = [
     ("Blue", 0x2563EB),
@@ -70,6 +91,10 @@ pub struct Look {
     pub show_pinned: bool,
     pub show_drives: bool,
     pub show_recent: bool,
+    /// how many recent items the sidebar and This PC show (4..=16)
+    pub recent_n: u8,
+    /// which kinds Recent shows, one bit each in RECENT_KINDS order (folders off by default; Sajjad, 2026-12-05)
+    pub recent_kinds: u8,
     /// the Libraries group of the sidebar
     pub show_libs: bool,
     /// the sidebar is a card with a small margin from the window's edges (Personalize > Layout)
@@ -128,6 +153,8 @@ impl Default for Look {
             show_pinned: true,
             show_drives: true,
             show_recent: true,
+            recent_n: 8,
+            recent_kinds: RECENT_KINDS_DEFAULT,
             show_libs: true,
             side_float: true,
             side_folded: vec![],
@@ -187,6 +214,8 @@ impl Look {
             show_pinned: b("show_pinned", true),
             show_drives: b("show_drives", true),
             show_recent: b("show_recent", true),
+            recent_n: v["recent_count"].as_u64().map(|n| n.clamp(4, 16) as u8).unwrap_or(8),
+            recent_kinds: v["recent_kinds"].as_u64().map(|n| (n & 0x3F) as u8).unwrap_or(RECENT_KINDS_DEFAULT),
             show_libs: b("show_libraries", true),
             side_float: b("floating_sidebar", true),
             side_folded: v["sidebar_folded"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect()).unwrap_or_default(),
@@ -225,7 +254,7 @@ impl Look {
             "accent": if self.desktop { Some("desktop".to_string()) } else { self.accent.map(|c| format!("#{c:06X}")) },
             "density": self.density, "font": self.font, "icons": self.icons, "side_width": self.side_w.round(), "sidebar_collapsed": self.side_collapsed,
             "corners": if self.square { "square" } else { "rounded" },
-            "show_pinned": self.show_pinned, "show_drives": self.show_drives, "show_recent": self.show_recent, "show_libraries": self.show_libs,
+            "show_pinned": self.show_pinned, "show_drives": self.show_drives, "show_recent": self.show_recent, "recent_count": self.recent_n, "recent_kinds": self.recent_kinds, "show_libraries": self.show_libs,
             "floating_sidebar": self.side_float, "sidebar_folded": self.side_folded,
             "pc_drives": self.pc_drives, "pc_libraries": self.pc_libs, "pc_pinned": self.pc_pinned, "pc_recent": self.pc_recent,
             "column_date": self.col_date, "column_size": self.col_size, "column_type": self.col_type,
@@ -330,6 +359,10 @@ impl Look {
             "pinned" => self.show_pinned = on(val),
             "drives" => self.show_drives = on(val),
             "recent" => self.show_recent = on(val),
+            "recent_count" => match val.parse::<u8>() {
+                Ok(n) if (4..=16).contains(&n) => self.recent_n = n,
+                _ => return false,
+            },
             "libraries" => self.show_libs = on(val),
             "float" | "floating_sidebar" => self.side_float = on(val),
             "pc_drives" => self.pc_drives = on(val),

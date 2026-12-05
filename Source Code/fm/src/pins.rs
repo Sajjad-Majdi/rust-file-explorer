@@ -123,9 +123,10 @@ pub fn recent_in(dir: &Path, top: usize) -> Res<Vec<Recent>> {
     let mut lnks: Vec<crate::list::Entry> = crate::list::list_dir(dir, true)?.into_iter().filter(|e| !e.is_dir() && e.ext() == "lnk").collect();
     lnks.sort_by(|a, b| b.modified.cmp(&a.modified));
     let _com = com();
-    let mut out = vec![];
+    let mut out: Vec<Recent> = vec![];
     for e in lnks {
-        if out.len() >= top {
+        // a few extra, so a folder moved down below its file does not push a real item out
+        if out.len() >= top + 8 {
             break;
         }
         let Some(li) = crate::info::read_shortcut(&dir.join(&e.name)) else { continue };
@@ -142,5 +143,28 @@ pub fn recent_in(dir: &Path, top: usize) -> Res<Vec<Recent>> {
             target: li.target,
         });
     }
-    Ok(out)
+    // Opening a file makes Windows touch two shortcuts: the file's and its folder's, the folder's a moment later.
+    // So the folder came out on top of the file just opened (2026-12-05). Such a folder sorts right after the
+    // newest file inside it that was opened within 10 s of it.
+    const TEN_S: u64 = 10 * 10_000_000;
+    let key: Vec<u64> = out
+        .iter()
+        .map(|r| {
+            if !r.is_dir {
+                return r.used;
+            }
+            let dir = r.target.trim_end_matches(['\\', '/']).to_lowercase();
+            out.iter()
+                .filter(|f| !f.is_dir && f.used <= r.used && r.used - f.used <= TEN_S)
+                .filter(|f| Path::new(&f.target).parent().is_some_and(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == dir))
+                .map(|f| f.used.saturating_sub(1))
+                .max()
+                .unwrap_or(r.used)
+        })
+        .collect();
+    let mut idx: Vec<usize> = (0..out.len()).collect();
+    idx.sort_by(|a, b| key[*b].cmp(&key[*a]));
+    let mut sorted: Vec<Recent> = idx.into_iter().map(|i| out[i].clone()).collect();
+    sorted.truncate(top);
+    Ok(sorted)
 }

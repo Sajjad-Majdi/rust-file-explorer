@@ -29,8 +29,6 @@ pub const BAR_H: f32 = 48.0;
 /// the command bar under the address bar (Settings > Layout > Toolbar: Command bar)
 pub const CMD_H: f32 = 44.0;
 pub const RAIL_W: f32 = 52.0;
-/// At most this many recent items on the This PC page.
-pub const PC_RECENT_MAX: usize = 12;
 pub const STATUS_H: f32 = 30.0;
 pub const HEADER_H: f32 = 34.0;
 pub const ROW2_H: f32 = 46.0;
@@ -1573,7 +1571,7 @@ impl App {
                 if self.look.pc_recent {
                     let pc_pinned = self.look.pc_pinned;
                     let shown_pin = |t: &std::path::Path| pc_pinned && pins.iter().any(|(_, d)| d.as_path() == t);
-                    let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(PC_RECENT_MAX).cloned().collect();
+                    let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(self.look.recent_n.clamp(4, 16) as usize).cloned().collect();
                     for r in recent {
                         let target = PathBuf::from(&r.target);
                         if shown_pin(&target) || items.iter().any(|i| i.path == target) {
@@ -2302,7 +2300,12 @@ impl App {
             let (bg, hw) = (self.bg.clone(), self.hwnd.0 as isize);
             self.recent_watch = fmcore::watch::Watcher::start(&d, false, move |_c| post_bg(&bg, hw, Msg::RecentDirty)).ok();
         }
-        self.spawn(|| Msg::Recent(fmcore::pins::recent(4).unwrap_or_default()));
+        let (n, kinds) = (self.look.recent_n.clamp(4, 16) as usize, self.look.recent_kinds);
+        self.spawn(move || {
+            // read more than shown: the kinds switched off are dropped first
+            let all = fmcore::pins::recent(48).unwrap_or_default();
+            Msg::Recent(all.into_iter().filter(|r| kinds & (1 << crate::look::recent_kind(r.is_dir, &r.target)) != 0).take(n).collect())
+        });
     }
 
     pub fn refresh_all(&mut self) {
