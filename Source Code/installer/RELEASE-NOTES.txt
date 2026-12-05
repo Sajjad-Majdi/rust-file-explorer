@@ -1,4 +1,13 @@
-Rust File Explorer 0.2.12: a fast file manager for Windows 10/11.
+Rust File Explorer 2.4.0: a fast file manager for Windows 10/11.
+
+New in 2.4.0
+- Its own archive engine: open, browse and extract RAR (4 and 5), 7z, ZIP, TAR, GZ, BZ2, XZ, ZST, LZ4, ISO and CAB
+  without other apps, including password-protected archives and multi-part sets (open any part of a 50-part set).
+- Compress... box: ZIP or 7z, compression level, and a password (AES-256). Compress to RAR... when WinRAR is installed.
+- Recent: files opened here now go to Windows' Recent items; choose how many show (4 to 16) and which kinds
+  (folders, documents, pictures, videos, music, other files); a folder no longer jumps above the file just opened.
+- Open file location in the right-click menu of search results and libraries.
+- Settings > Appearance: Sidebar and This PC switches side by side in one card; Floating sidebar moved to Layout.
 
 New in 0.2.12
 - Rust File Explorer: Libraries. Videos, Music and Pictures gather one kind of file from the whole PC; make,
