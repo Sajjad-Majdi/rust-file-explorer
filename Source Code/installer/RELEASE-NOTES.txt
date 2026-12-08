@@ -2,7 +2,10 @@ Rust File Explorer 2.5.1: a fast file manager for Windows 10/11.
 
 New in 2.5.1
 - This PC: Libraries, Recent, Frequent and Pinned are flat tabs like Windows File Explorer's: the chosen one in the
-  accent colour with a short line under it.
+  accent colour with a line under it as wide as the tab.
+- Sidebar: a click on the title of Libraries, Pinned, Recent or Frequent opens that group's own page in its own tab,
+  like a folder; a second click goes back to that tab.
+- Sidebar: Frequent can be a group too (Settings > Appearance > Sections, off by default).
 
 New in 2.5.0
 - Sidebar: This PC is a group like the others; open it to see the drives under it.
