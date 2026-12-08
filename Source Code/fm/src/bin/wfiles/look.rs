@@ -107,7 +107,8 @@ pub struct Look {
     pub pc_pinned: bool,
     pub pc_recent: bool,
     pub pc_frequent: bool,
-    /// the tab shown on This PC: 0 Recent, 1 Frequent, 2 Pinned (Sajjad, 2026-12-08: side by side, like Explorer)
+    /// the tab shown on This PC: 0 Recent, 1 Frequent, 2 Pinned, 3 Libraries (Sajjad, 2026-12-08: side by side in one
+    /// segmented button, like Explorer; Libraries joined them the same day)
     pub pc_tab: u8,
     pub col_date: bool,
     pub col_size: bool,
@@ -231,7 +232,7 @@ impl Look {
             // the tabs came in 2.5.0: Recent shows again once (it was its own long section before, off by default)
             pc_recent: if v["pc_tab"].is_null() { true } else { b("pc_recent", true) },
             pc_frequent: b("pc_frequent", true),
-            pc_tab: v["pc_tab"].as_u64().map(|n| (n % 3) as u8).unwrap_or(0),
+            pc_tab: v["pc_tab"].as_u64().map(|n| (n % 4) as u8).unwrap_or(0),
             col_date: b("column_date", true),
             col_size: b("column_size", true),
             col_type: b("column_type", false),
@@ -336,7 +337,7 @@ impl Look {
     /// Set one value by name (for `wfm gui look KEY VALUE` and tests). Returns false for an unknown key or value.
     /// This PC's tabs that are on: (tab, label, glyph), in their order.
     pub fn pc_tabs(&self) -> Vec<(u8, &'static str, u32)> {
-        [(0u8, "Recent", 0xE81C, self.pc_recent), (1, "Frequent", 0xE734, self.pc_frequent), (2, "Pinned", 0xE718, self.pc_pinned)]
+        [(3u8, "Libraries", 0xE8F1, self.pc_libs), (0, "Recent", 0xE81C, self.pc_recent), (1, "Frequent", 0xE734, self.pc_frequent), (2, "Pinned", 0xE718, self.pc_pinned)]
             .into_iter()
             .filter(|t| t.3)
             .map(|t| (t.0, t.1, t.2))
@@ -401,7 +402,7 @@ impl Look {
             "pc_pinned" => self.pc_pinned = on(val),
             "pc_recent" => self.pc_recent = on(val),
             "pc_frequent" => self.pc_frequent = on(val),
-            "pc_tab" => match ["recent", "frequent", "pinned"].iter().position(|x| *x == val) {
+            "pc_tab" => match ["recent", "frequent", "pinned", "libraries"].iter().position(|x| *x == val) {
                 Some(k) => self.pc_tab = k as u8,
                 None => return false,
             },
@@ -449,12 +450,13 @@ mod tests {
         let mut l = Look::default();
         assert!(l.side_float && l.pc_drives && l.pc_libs && l.pc_pinned && l.pc_recent && l.pc_frequent);
         // This PC's tabs: the chosen one, or the first that is on
-        assert_eq!(l.pc_tabs().iter().map(|t| t.1).collect::<Vec<_>>(), ["Recent", "Frequent", "Pinned"]);
+        assert_eq!(l.pc_tabs().iter().map(|t| t.1).collect::<Vec<_>>(), ["Libraries", "Recent", "Frequent", "Pinned"]);
+        assert_eq!(l.pc_quick_tab(), Some(0));
         assert!(l.set("pc_tab", "pinned") && !l.set("pc_tab", "nope"));
         assert_eq!(l.pc_quick_tab(), Some(2));
         assert!(l.set("pc_pinned", "off"));
-        assert_eq!(l.pc_quick_tab(), Some(0));
-        assert!(l.set("pc_recent", "off") && l.set("pc_frequent", "off"));
+        assert_eq!(l.pc_quick_tab(), Some(3));
+        assert!(l.set("pc_libraries", "off") && l.set("pc_recent", "off") && l.set("pc_frequent", "off"));
         assert_eq!(l.pc_quick_tab(), None);
         assert_eq!(l.to_json()["pc_tab"], 2);
         assert!(l.set("pc_pinned", "on"));

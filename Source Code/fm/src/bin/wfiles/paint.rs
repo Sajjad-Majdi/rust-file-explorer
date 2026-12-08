@@ -51,7 +51,13 @@ pub fn content_rect(a: &App) -> Rect {
     } else {
         0.0
     };
-    Rect::new(m.x + 1.0, m.y, m.w - 1.0 - wi, (m.h - STATUS_H).max(0.0))
+    Rect::new(m.x + 1.0, m.y, m.w - 1.0 - wi, (m.h - status_h(a)).max(0.0))
+}
+
+/// The status bar's height: none on This PC (Sajjad, 2026-12-08: no item count there), unless it shows search results.
+pub fn status_h(a: &App) -> f32 {
+    let p = a.pane();
+    if p.loc == Loc::ThisPc && !p.searching() { 0.0 } else { STATUS_H }
 }
 
 /// The pane shows the This PC page (drive tiles + pinned folders).
@@ -206,7 +212,8 @@ pub const PC_TILE_P: f32 = 56.0;
 pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let rows = a.tabs[t].panes[p].rows();
     let n_d = rows.iter().take_while(|i| i.kind == crate::ficons::Kind::Drive).count();
-    let n_l = rows.iter().skip(n_d).take_while(|i| lib_tile_id(&i.path).is_some()).count();
+    // the libraries are one of the tabs now (Sajjad, 2026-12-08), never their own section
+    let n_l = 0;
     // the pinned folders come before the recent items (which never repeat a pinned folder)
     // the rest is the tab shown (Recent, Frequent or Pinned); the tabs stay with nothing under them
     let quick = a.look.pc_quick_tab().is_some();
@@ -1281,7 +1288,7 @@ impl App {
         }
     }
 
-    /// This PC's tabs: Recent, Frequent and Pinned as one segmented button (Sajjad, 2026-12-08). The chosen
+    /// This PC's tabs: Libraries, Recent, Frequent and Pinned as one segmented button (Sajjad, 2026-12-08). The chosen
     /// segment is an accent block that slides inside the button to the segment clicked; thin lines part the others.
     /// `hy` is the window y of the section's title row; `n` how many tiles the tab has (none: a line says what shows
     /// there).
@@ -1316,7 +1323,8 @@ impl App {
             }
         }
         let slide = Rect::new(self.pc_tab_f.0.value, py + pad, self.pc_tab_f.1.value, ph - 2.0 * pad);
-        let (ro, ri) = (R_CTRL + 3.0, R_CTRL);
+        // fully round ends (Sajjad, 2026-12-08: rounder corners)
+        let (ro, ri) = (ph / 2.0, ph / 2.0 - pad);
         self.gfx.fill_round(outer, ro, t.card);
         self.gfx.stroke_round(outer, ro, t.stroke, 1.0);
         let cover = |r: Rect| ((slide.r().min(r.r()) - slide.x.max(r.x)) / r.w).clamp(0.0, 1.0);
@@ -1348,6 +1356,7 @@ impl App {
             let line = match cur {
                 Some(0) => "Files you open show up here",
                 Some(1) => "Folders you open often show up here",
+                Some(3) => "No libraries are shown (Settings > Libraries)",
                 _ => "Pin a folder (right-click it, Pin to sidebar) to see it here",
             };
             self.gfx.text(line, Rect::new(list.x + 22.0, hy + PC_HEAD_H, list.w - 44.0, PC_EMPTY_H - 8.0), Font::Ui, 13.0, 400, Align::Left, t.text3);
@@ -1412,7 +1421,9 @@ impl App {
                 }
             }
         }
-        self.paint_status(t);
+        if status_h(self) > 0.0 {
+            self.paint_status(t);
+        }
         if self.details_shown() {
             self.paint_details(t);
         } else if self.whatis.is_some() && !self.tab().split() && content_rect(self).w < m.w - 2.0 {
@@ -1869,7 +1880,8 @@ impl App {
             if let Some(l) = pl {
                 if i < l.n_d {
                     self.paint_drive_tile(r, it, t);
-                } else if i < l.n_d + l.n_l {
+                } else if i < l.n_d + l.n_l || lib_tile_id(&it.path).is_some() {
+                    // a library (in the Libraries tab)
                     self.paint_lib_tile(r, it, t);
                 } else {
                     // a pinned folder, or a recent folder or file

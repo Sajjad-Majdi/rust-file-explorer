@@ -628,7 +628,9 @@ pub struct App {
     /// watches Windows' Recent folder, so a file opened anywhere shows up at once (no restart)
     pub recent_watch: Option<fmcore::watch::Watcher>,
     pub frequent: Vec<PathBuf>,
-    /// This PC opened from a sidebar group title: scroll to its section once it is listed (1 Libraries, 3 the tabs)
+    /// folders opened count for Frequent (off while the window starts and brings back its tabs)
+    pub counting: bool,
+    /// This PC opened from a sidebar group title: scroll to its section once it is listed (3 the tabs; 0 the top)
     pub pc_jump: Option<u8>,
     /// when This PC's tab last changed (its tiles fade in), and the chosen tab's highlight (x, width) sliding
     pub pc_tab_at: Instant,
@@ -1240,6 +1242,22 @@ impl App {
         }
     }
 
+    /// A folder the user opened (in place or in a new tab) counts for This PC's Frequent tab; the list is written and
+    /// read again off the UI thread, and every This PC that shows Frequent is listed again. Tabs brought back at
+    /// start do not count.
+    pub fn count_visit(&self, loc: &Loc) {
+        if !self.counting {
+            return;
+        }
+        if let Loc::Folder(d) = loc {
+            let (d, n) = (d.clone(), self.look.recent_n.clamp(4, 16) as usize);
+            self.spawn(move || {
+                let _ = fmcore::frequent::bump(&d);
+                Msg::Frequent(fmcore::frequent::top(n))
+            });
+        }
+    }
+
     pub fn new_tab(&mut self, loc: Loc) {
         if loc == Loc::Cleanup && let Some(i) = self.tabs.iter().position(|t| t.pane().loc == Loc::Cleanup) {
             self.select_tab(i);
@@ -1255,6 +1273,7 @@ impl App {
         self.select_tab(at);
         self.path_edit = None;
         self.load(self.cur, 0, false);
+        self.count_visit(&loc);
     }
 
     pub fn close_tab(&mut self, i: usize) {
@@ -1404,14 +1423,9 @@ impl App {
 
     pub(crate) fn after_move(&mut self, t: usize, p: usize, search: Option<Box<SearchView>>) {
         let restored = search.is_some();
-        // every folder opened counts for This PC's Frequent tab (written off the UI thread)
-        if let Loc::Folder(d) = &self.tabs[t].panes[p].loc {
-            let (d, n) = (d.clone(), self.look.recent_n.clamp(4, 16) as usize);
-            self.spawn(move || {
-                let _ = fmcore::frequent::bump(&d);
-                Msg::Frequent(fmcore::frequent::top(n))
-            });
-        }
+        // every folder opened counts for This PC's Frequent tab
+        let loc = self.tabs[t].panes[p].loc.clone();
+        self.count_visit(&loc);
         {
             let pane = &mut self.tabs[t].panes[p];
             pane.search = None;
@@ -1564,9 +1578,6 @@ impl App {
                     })
                     .collect::<Vec<Item>>();
                 let mut items = items;
-                if self.look.pc_libs {
-                    items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
-                }
                 // Recent, Frequent or Pinned: the items of the tab shown (This PC > the tabs, like Explorer's Home)
                 let dir_item = |a: &mut App, name: String, dir: PathBuf| {
                     let (attrs, modified) = a.dir_attrs(&dir);
@@ -1586,6 +1597,7 @@ impl App {
                     }
                 };
                 match self.look.pc_quick_tab() {
+                    Some(3) => items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile)),
                     Some(0) => {
                         // recently opened items that are still there
                         let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(self.look.recent_n.clamp(4, 16) as usize).cloned().collect();
@@ -2359,7 +2371,8 @@ impl App {
         self.peeks.retain(|_, v| v.is_none());
         for t in 0..self.tabs.len() {
             for p in 0..self.tabs[t].panes.len() {
-                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_))) {
+                // (This PC too: its Recent and Frequent tabs follow what was just opened)
+                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_)) | Loc::ThisPc) {
                     self.load(t, p, true);
                 }
             }
@@ -3234,6 +3247,7 @@ pub fn run(o: Opts) -> i32 {
             recent: vec![],
             recent_watch: None,
             frequent: vec![],
+            counting: false,
             pc_jump: None,
             pc_tab_at: Instant::now().checked_sub(std::time::Duration::from_secs(5)).unwrap_or_else(Instant::now),
             pc_tab_f: Default::default(),
@@ -3408,6 +3422,7 @@ pub fn run(o: Opts) -> i32 {
                 app.cur = cur;
             }
         }
+        app.counting = true;
         trace(&format!("{:.1} ms: side + tab", started.elapsed().as_secs_f64() * 1000.0));
         app.tabs[0].panes[0].want = select;
         // drives (with a time limit for dead network shares) and recent files, off the UI thread

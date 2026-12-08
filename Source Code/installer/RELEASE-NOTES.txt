@@ -1,10 +1,11 @@
-Rust File Explorer 2.5.1: a fast file manager for Windows 10/11.
+Rust File Explorer 2.5.0: a fast file manager for Windows 10/11.
 
-New in 2.5.1
+New in 2.5.0
 - Sidebar: This PC is a group like the others; open it to see the drives under it.
 - Sidebar: a click on a group's title (This PC, Libraries, Pinned, Recent) opens it in the window; only the arrow
   next to the title folds or opens the group, as in Windows File Explorer.
-- This PC: Recent, Frequent and Pinned in one segmented button, side by side. Frequent lists the folders you open most.
+- This PC: Libraries, Recent, Frequent and Pinned in one segmented button, side by side. Frequent lists the
+  folders you open most.
 
 New in 2.4.0
 - Its own archive engine: open, browse and extract RAR (4 and 5), 7z, ZIP, TAR, GZ, BZ2, XZ, ZST, LZ4, ISO and CAB

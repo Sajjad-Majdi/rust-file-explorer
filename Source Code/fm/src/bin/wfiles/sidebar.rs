@@ -736,8 +736,16 @@ impl App {
         let (hk, fk, fpk) = (self.hk(h), self.hk(fh), self.pk(fh));
         self.nav_bg(tr, sel, h, t);
         let tc = if sel { t.text } else { t.text3.mix(t.text, hk * 0.6) };
-        // the title in the middle of its hover box, not on its bottom edge
-        self.gfx.text(g.title(), Rect::new(r.x + 12.0, hr.y, tr.w - 14.0, hr.h), Font::Ui, 12.0, 600, Align::Left, tc);
+        // an icon before the title (it is a place that opens, like the rows; Sajjad, 2026-12-08), the title in the
+        // middle of its hover box, not on its bottom edge
+        let glyph = match g {
+            Grp::Drives => 0xE7F8,
+            Grp::Libs => 0xE8F1,
+            Grp::Pinned => 0xE718,
+            Grp::Recent => 0xE81C,
+        };
+        self.gfx.glyph(glyph, Rect::new(r.x + 10.0, hr.y, 16.0, hr.h), 14.0, tc);
+        self.gfx.text(g.title(), Rect::new(r.x + 34.0, hr.y, (tr.w - 36.0).max(0.0), hr.h), Font::Ui, 12.0, 600, Align::Left, tc);
         if can_fold {
             // the chevron's own hover and press (it is its own button)
             self.gfx.fill_round(cr, R_SMALL, t.hover.a(t.hover.3 * fk));
@@ -1091,14 +1099,15 @@ impl App {
         self.invalidate();
     }
 
-    /// A group's title was clicked: open its page. This PC for This PC; This PC at its libraries for Libraries;
-    /// This PC at the Pinned or Recent tab for those (Explorer opens the group's content the same way).
+    /// A group's title was clicked: open its page. This PC for This PC; This PC at the Libraries, Pinned or Recent
+    /// tab for those (Explorer opens the group's content the same way).
     pub fn side_open_group(&mut self, id: u8) {
         let Some(g) = Grp::from_id(id) else { return };
         let tab = match g {
-            Grp::Pinned => Some(2u8),
+            Grp::Libs => Some(3u8),
+            Grp::Pinned => Some(2),
             Grp::Recent => Some(0),
-            _ => None,
+            Grp::Drives => None,
         };
         let tab_on = tab.is_some_and(|k| self.look.pc_tabs().iter().any(|x| x.0 == k));
         let changed = match tab {
@@ -1110,12 +1119,8 @@ impl App {
             }
             _ => false,
         };
-        self.pc_jump = match g {
-            Grp::Libs if self.look.pc_libs => Some(1),
-            Grp::Pinned | Grp::Recent if tab_on => Some(3),
-            // This PC itself: its top
-            _ => Some(0),
-        };
+        // This PC itself (or a tab that is off): its top
+        self.pc_jump = if tab_on { Some(3) } else { Some(0) };
         if self.pane().loc == Loc::ThisPc {
             if changed {
                 self.relist_pc();
