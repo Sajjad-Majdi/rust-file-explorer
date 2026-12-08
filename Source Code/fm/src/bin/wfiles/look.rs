@@ -97,6 +97,8 @@ pub struct Look {
     pub recent_kinds: u8,
     /// the Libraries group of the sidebar
     pub show_libs: bool,
+    /// the Frequent group of the sidebar (off by default; Sajjad, 2026-12-08)
+    pub show_frequent: bool,
     /// the sidebar is a card with a small margin from the window's edges (Personalize > Layout)
     pub side_float: bool,
     /// sidebar groups folded to their header ("drives", "libraries", "pinned", "recent")
@@ -160,6 +162,7 @@ impl Default for Look {
             recent_n: 8,
             recent_kinds: RECENT_KINDS_DEFAULT,
             show_libs: true,
+            show_frequent: false,
             side_float: true,
             side_folded: vec![],
             pc_drives: true,
@@ -223,6 +226,7 @@ impl Look {
             recent_n: v["recent_count"].as_u64().map(|n| n.clamp(4, 16) as u8).unwrap_or(8),
             recent_kinds: v["recent_kinds"].as_u64().map(|n| (n & 0x3F) as u8).unwrap_or(RECENT_KINDS_DEFAULT),
             show_libs: b("show_libraries", true),
+            show_frequent: b("show_frequent", false),
             side_float: b("floating_sidebar", true),
             side_folded: v["sidebar_folded"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(8).collect()).unwrap_or_default(),
             pc_drives: b("pc_drives", true),
@@ -259,7 +263,7 @@ impl Look {
     pub fn to_json(&self) -> Value {
         // (a second object: one json! this big hits serde_json's macro recursion limit)
         let mut v = self.to_json_main();
-        if let (Some(o), Value::Object(more)) = (v.as_object_mut(), json!({"pc_frequent": self.pc_frequent, "pc_tab": self.pc_tab})) {
+        if let (Some(o), Value::Object(more)) = (v.as_object_mut(), json!({"pc_frequent": self.pc_frequent, "pc_tab": self.pc_tab, "show_frequent": self.show_frequent})) {
             o.extend(more);
         }
         v
@@ -396,6 +400,7 @@ impl Look {
                 _ => return false,
             },
             "libraries" => self.show_libs = on(val),
+            "frequent" => self.show_frequent = on(val),
             "float" | "floating_sidebar" => self.side_float = on(val),
             "pc_drives" => self.pc_drives = on(val),
             "pc_libraries" => self.pc_libs = on(val),
@@ -408,7 +413,7 @@ impl Look {
             },
             // "fold drives" / "unfold drives"
             "fold" | "unfold" => {
-                if !["drives", "libraries", "pinned", "recent"].contains(&val) {
+                if !["drives", "libraries", "pinned", "recent", "frequent"].contains(&val) {
                     return false;
                 }
                 self.side_folded.retain(|g| g != val);

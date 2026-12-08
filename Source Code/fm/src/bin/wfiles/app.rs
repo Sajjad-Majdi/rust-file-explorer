@@ -2145,7 +2145,7 @@ impl App {
                 if !same {
                     self.recent = r;
                     // This PC lists them too: list it again where it is open
-                    if self.look.pc_recent && self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc == Loc::ThisPc)) {
+                    if self.tabs.iter().any(|t| t.panes.iter().any(|p| (p.loc == Loc::ThisPc && self.look.pc_recent) || p.loc == Loc::Quick(0))) {
                         self.timer(T_RELIST, 60);
                     }
                     self.invalidate();
@@ -2155,7 +2155,7 @@ impl App {
             Msg::Frequent(f) => {
                 if f != self.frequent {
                     self.frequent = f;
-                    if self.look.pc_quick_tab() == Some(1) && self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc == Loc::ThisPc)) {
+                    if self.tabs.iter().any(|t| t.panes.iter().any(|p| (p.loc == Loc::ThisPc && self.look.pc_quick_tab() == Some(1)) || p.loc == Loc::Quick(1))) {
                         self.timer(T_RELIST, 60);
                     }
                     self.invalidate();
@@ -2375,7 +2375,7 @@ impl App {
         for t in 0..self.tabs.len() {
             for p in 0..self.tabs[t].panes.len() {
                 // (This PC too: its Recent and Frequent tabs follow what was just opened)
-                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_)) | Loc::ThisPc) {
+                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_)) | Loc::ThisPc | Loc::Quick(_)) {
                     self.load(t, p, true);
                 }
             }

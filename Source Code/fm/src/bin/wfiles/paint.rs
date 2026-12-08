@@ -2853,8 +2853,8 @@ impl App {
             (0xE8F1, "Libraries", lk.show_libs, 37, lk.pc_libs, 55),
             (0xE718, "Pinned", lk.show_pinned, 27, lk.pc_pinned, 56),
             (0xE81C, "Recent", lk.show_recent, 29, lk.pc_recent, 57),
-            // only a tab of This PC (the sidebar has no Frequent group)
-            (0xE734, "Frequent", false, 0, lk.pc_frequent, 70),
+            // the sidebar's Frequent group is off by default (Sajjad, 2026-12-08)
+            (0xE734, "Frequent", lk.show_frequent, 71, lk.pc_frequent, 70),
         ];
         let head_h = 40.0;
         let r = Rect::new(lx, y, colw, head_h + 48.0 * rows.len() as f32);

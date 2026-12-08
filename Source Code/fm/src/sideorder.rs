@@ -8,7 +8,7 @@ use crate::util::Res;
 use serde_json::{Value, json};
 
 /// The groups that can be moved, in their first order.
-pub const GROUPS: [&str; 4] = ["drives", "libraries", "pinned", "recent"];
+pub const GROUPS: [&str; 5] = ["drives", "libraries", "pinned", "recent", "frequent"];
 
 /// Most keys kept per list (old ones beyond this fall off the end).
 const MAX_KEYS: usize = 200;
@@ -254,17 +254,17 @@ mod tests {
     #[test]
     fn group_order_and_moves() {
         let mut o = SideOrder::default();
-        assert_eq!(o.group_order(), vec!["drives", "libraries", "pinned", "recent"]);
+        assert_eq!(o.group_order(), vec!["drives", "libraries", "pinned", "recent", "frequent"]);
         // Libraries to the top (Recent hidden: not shown, keeps its place after Pinned)
         o.move_group(&["drives", "libraries", "pinned"], 1, 0);
-        assert_eq!(o.group_order(), vec!["libraries", "drives", "pinned", "recent"]);
+        assert_eq!(o.group_order(), vec!["libraries", "drives", "pinned", "recent", "frequent"]);
         // unknown names in the file are ignored, missing ones come after
         let o2 = SideOrder::from_json(&json!({"groups": ["pinned", "bogus", "pinned"]}));
-        assert_eq!(o2.group_order(), vec!["pinned", "drives", "libraries", "recent"]);
+        assert_eq!(o2.group_order(), vec!["pinned", "drives", "libraries", "recent", "frequent"]);
         // a hidden group keeps its neighbours: Drives hidden, Pinned moved above Libraries
         let mut o3 = SideOrder::default();
         o3.move_group(&["libraries", "pinned", "recent"], 1, 0);
-        assert_eq!(o3.group_order(), vec!["drives", "pinned", "libraries", "recent"]);
+        assert_eq!(o3.group_order(), vec!["drives", "pinned", "libraries", "recent", "frequent"]);
     }
 
     #[test]

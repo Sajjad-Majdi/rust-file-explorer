@@ -26,6 +26,7 @@ pub enum Grp {
     Libs,
     Pinned,
     Recent,
+    Frequent,
 }
 
 impl Grp {
@@ -36,6 +37,7 @@ impl Grp {
             Grp::Libs => "libraries",
             Grp::Pinned => "pinned",
             Grp::Recent => "recent",
+            Grp::Frequent => "frequent",
         }
     }
     pub fn title(self) -> &'static str {
@@ -44,20 +46,25 @@ impl Grp {
             Grp::Libs => "Libraries",
             Grp::Pinned => "Pinned",
             Grp::Recent => "Recent",
+            Grp::Frequent => "Frequent",
         }
     }
     pub fn from_name(s: &str) -> Option<Grp> {
-        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent].into_iter().find(|g| g.name() == s)
+        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent, Grp::Frequent].into_iter().find(|g| g.name() == s)
     }
     pub fn id(self) -> u8 {
         self as u8
     }
     pub fn from_id(id: u8) -> Option<Grp> {
-        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent].into_iter().find(|g| g.id() == id)
+        [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent, Grp::Frequent].into_iter().find(|g| g.id() == id)
     }
     /// Can its items be moved? (Recent is a history, newest first.)
     pub fn sortable(self) -> bool {
-        self != Grp::Recent
+        !matches!(self, Grp::Recent | Grp::Frequent)
+    }
+    /// A list that only the full sidebar shows (the rail has no history lists).
+    pub fn history(self) -> bool {
+        matches!(self, Grp::Recent | Grp::Frequent)
     }
 }
 
@@ -242,6 +249,7 @@ impl App {
                     .map(|(i, s)| Row { key: if s.3 == Loc::RecycleBin { "bin".into() } else { so::path_key(&s.3.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()) }, hit: Hit::Side(i), h: rh(32.0) })
                     .collect(),
                 Grp::Recent if !rail && self.look.show_recent => self.recent.iter().enumerate().map(|(i, _)| Row { key: format!("{i}"), hit: Hit::Side(sn + self.drives.len() + i), h: 32.0 }).collect(),
+                Grp::Frequent if !rail && self.look.show_frequent => self.frequent.iter().enumerate().map(|(i, p)| Row { key: so::path_key(&p.to_string_lossy()), hit: Hit::Side(sn + self.drives.len() + self.recent.len() + i), h: 32.0 }).collect(),
                 _ => vec![],
             };
             // This PC (the drives' group) stays as a header with its drives switched off: its title opens This PC
@@ -274,7 +282,7 @@ impl App {
             for (i, g) in out.iter_mut().enumerate() {
                 g.head *= 1.0 - k;
                 // the rail has no Recent: it shrinks away
-                let gone = g.g == Grp::Recent;
+                let gone = g.g.history();
                 let rail_tail = if i + 1 < n && !gone { 16.0 } else { 0.0 };
                 g.tail += (rail_tail - g.tail) * k;
                 let to = if gone { 0.0 } else { 38.0 };
@@ -293,7 +301,7 @@ impl App {
         // folding / opening groups move on (the first sight of a group stands on its state)
         if !rail {
             let mut moving = false;
-            for g in [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent] {
+            for g in [Grp::Drives, Grp::Libs, Grp::Pinned, Grp::Recent, Grp::Frequent] {
                 let target = if self.look.side_folded.iter().any(|f| f == g.name()) { 0.0 } else { 100.0 };
                 let f = self.sb.open.entry(g).or_insert_with(|| {
                     let mut f = Follow::default();
@@ -631,7 +639,7 @@ impl App {
                     self.gfx.opacity_layer(r.inset(-2.0, -2.0), 1.0 - k);
                     self.side_row(r, row.hit, fs, t);
                     self.gfx.pop_layer();
-                    if g.g != Grp::Recent {
+                    if !g.g.history() {
                         let rr = Rect::new(x, r.y, 40.0, (row.h - 2.0).max(0.0));
                         self.gfx.opacity_layer(rr.inset(-2.0, -2.0), k);
                         self.rail_row(rr, row.hit, t);
@@ -655,7 +663,7 @@ impl App {
                 self.gfx.unclip();
             }
             // the rail's thin line under a group fades in
-            if !calm && g.tail > 0.0 && g.g != Grp::Recent && gi + 1 < shown.len() {
+            if !calm && g.tail > 0.0 && !g.g.history() && gi + 1 < shown.len() {
                 self.gfx.fill(Rect::new(x + 8.0, gy + g.head + g.rows_h() + lerp(3.0, 6.0), 24.0, 1.0), t.divider.a(t.divider.3 * k));
             }
         }
@@ -743,6 +751,7 @@ impl App {
             Grp::Libs => 0xE8F1,
             Grp::Pinned => 0xE718,
             Grp::Recent => 0xE81C,
+            Grp::Frequent => 0xE734,
         };
         self.gfx.glyph(glyph, Rect::new(r.x + 10.0, hr.y, 16.0, hr.h), 14.0, tc);
         self.gfx.text(g.title(), Rect::new(r.x + 34.0, hr.y, (tr.w - 36.0).max(0.0), hr.h), Font::Ui, 12.0, 600, Align::Left, tc);
@@ -832,6 +841,16 @@ impl App {
                     let used = 1.0 - d.free as f32 / d.total as f32;
                     self.gfx.fill_round(Rect::new(mr.x, mr.y, (mr.w * used).max(4.0), 4.0), 2.0, if used > 0.9 { t.danger } else { t.accent });
                 }
+                sel
+            }
+            Hit::Side(i) if i >= sn + dn + self.recent.len() => {
+                let Some(p) = self.frequent.get(i - sn - dn - self.recent.len()).cloned() else { return false };
+                let sel = matches!(&self.pane().loc, Loc::Folder(d) if *d == p);
+                self.nav_bg(r, sel, h, t);
+                let (a, m) = self.dir_attrs(&p);
+                self.item_icon_a(&p, "", true, a, m, Kind::Folder, Rect::new(r.x + 10.0, r.cy() - 8.0, 16.0, 16.0), t);
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
+                self.gfx.text(&name, Rect::new(r.x + 38.0, r.y, r.w - 46.0, r.h), Font::Ui, fs, 400, Align::Left, t.text);
                 sel
             }
             Hit::Side(i) => {
@@ -1108,6 +1127,7 @@ impl App {
             Grp::Libs => Loc::Quick(3),
             Grp::Pinned => Loc::Quick(2),
             Grp::Recent => Loc::Quick(0),
+            Grp::Frequent => Loc::Quick(1),
             Grp::Drives => Loc::ThisPc,
         };
         // a group's page opens in its own tab (or goes back to it); This PC opens in place

@@ -1012,6 +1012,8 @@ impl App {
             Loc::Folder(PathBuf::from(&self.drives[i - side_n].root))
         } else if let Some(r) = self.recent.get(i - side_n - self.drives.len()) {
             Loc::Folder(PathBuf::from(&r.target))
+        } else if let Some(p) = self.frequent.get(i - side_n - self.drives.len() - self.recent.len()) {
+            Loc::Folder(p.clone())
         } else {
             return;
         };
@@ -2449,6 +2451,8 @@ impl App {
                 self.go(Loc::Folder(parent.to_path_buf()));
                 self.pane_mut().want = Some(p);
             }
+        } else if let Some(p) = self.frequent.get(i - side_n - drives_n - self.recent.len()).cloned() {
+            self.go(Loc::Folder(p));
         }
     }
 
@@ -4488,6 +4492,7 @@ impl App {
             28 => self.look.show_drives = !self.look.show_drives,
             29 => self.look.show_recent = !self.look.show_recent,
             37 => self.look.show_libs = !self.look.show_libs,
+            71 => self.look.show_frequent = !self.look.show_frequent,
             38 => self.look.side_float = !self.look.side_float,
             60..=65 => {
                 self.look.recent_kinds ^= 1 << (k - 60);
@@ -5542,7 +5547,7 @@ impl App {
                 } else if i < sn + dn {
                     Some(PathBuf::from(&self.drives[i - sn].root))
                 } else {
-                    self.recent.get(i - sn - dn).map(|r| PathBuf::from(&r.target)).filter(|p| p.is_dir())
+                    self.recent.get(i - sn - dn).map(|r| PathBuf::from(&r.target)).filter(|p| p.is_dir()).or_else(|| self.frequent.get(i - sn - dn - self.recent.len()).cloned())
                 };
                 p.map(lit).unwrap_or(none)
             }
@@ -6214,7 +6219,7 @@ fn ipc_inner(a: &mut App, line: &str) -> String {
             match (it.next(), it.next()) {
                 (Some(k), Some(v)) if !k.is_empty() => {
                     if !a.look.set(k, v.trim()) {
-                        return err("look KEY VALUE (backdrop, transparency, theme, accent, density, font, icons, sidebar, corners, pinned, drives, recent, libraries, date, size, type, start)");
+                        return err("look KEY VALUE (backdrop, transparency, theme, accent, density, font, icons, sidebar, corners, pinned, drives, recent, frequent, libraries, date, size, type, start)");
                     }
                     a.look_changed();
                 }
