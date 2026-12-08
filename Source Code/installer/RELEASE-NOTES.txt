@@ -1,4 +1,8 @@
-Rust File Explorer 2.5.0: a fast file manager for Windows 10/11.
+Rust File Explorer 2.5.1: a fast file manager for Windows 10/11.
+
+New in 2.5.1
+- This PC: Libraries, Recent, Frequent and Pinned are flat tabs like Windows File Explorer's: the chosen one in the
+  accent colour with a short line under it.
 
 New in 2.5.0
 - Sidebar: This PC is a group like the others; open it to see the drives under it.

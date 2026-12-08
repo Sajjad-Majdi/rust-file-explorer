@@ -1288,69 +1288,60 @@ impl App {
         }
     }
 
-    /// This PC's tabs: Libraries, Recent, Frequent and Pinned as one segmented button (Sajjad, 2026-12-08). The chosen
-    /// segment is an accent block that slides inside the button to the segment clicked; thin lines part the others.
-    /// `hy` is the window y of the section's title row; `n` how many tiles the tab has (none: a line says what shows
-    /// there).
+    /// This PC's tabs: Libraries, Recent, Frequent and Pinned, flat like Explorer's own tabs (Sajjad, 2026-12-08: the
+    /// raised segmented button stood out on the calm page). Icon + label in the section-title size, on the same left
+    /// edge as "Drives", so the row reads as the section's header. The chosen tab is accent-coloured with a short
+    /// round accent line under it that slides to the tab clicked; the others are grey, with a faint hover only.
+    /// `hy` is the window y of the section's title row; `n` how many tiles the tab has (none: a line says what
+    /// shows there).
     fn pc_tabs_bar(&mut self, list: Rect, hy: f32, n: usize, t: &Theme) {
         let tabs = self.look.pc_tabs();
         let cur = self.look.pc_quick_tab();
-        let ph = 34.0;
-        let py = hy + (PC_HEAD_H - 6.0 - ph) / 2.0;
-        let pad = 3.0;
-        let x0 = list.x + 20.0;
-        let mut x = x0 + pad;
+        let th = 30.0;
+        let pad = 8.0;
+        // the first tab's icon sits where the "Drives" title starts
+        let mut x = list.x + 22.0 - pad;
         let mut segs = vec![];
         for (k, label, glyph) in &tabs {
-            let w = 14.0 + 16.0 + 8.0 + self.gfx.measure(label, Font::Ui, 13.0, 600) + 16.0;
-            segs.push((*k, *label, *glyph, Rect::new(x, py + pad, w, ph - 2.0 * pad)));
-            x += w;
+            let w = pad + 16.0 + 7.0 + self.gfx.measure(label, Font::Ui, 14.0, 600) + pad;
+            segs.push((*k, *label, *glyph, Rect::new(x, hy, w, th)));
+            x += w + 10.0;
         }
-        let outer = Rect::new(x0, py, x + pad - x0, ph);
-        // the chosen segment's block slides (x, width) to the segment clicked
+        // the accent line slides (centre, width) to the tab clicked
+        const LINE_W: f32 = 20.0;
         if let Some((_, _, _, r)) = segs.iter().find(|r| Some(r.0) == cur) {
             let (fx, fw) = &mut self.pc_tab_f;
+            let cx = r.cx();
             if fw.value <= 0.0 || self.shooting {
-                fx.set(r.x);
-                fw.set(r.w);
+                fx.set(cx);
+                fw.set(LINE_W);
             } else {
-                fx.to(r.x);
-                fw.to(r.w);
+                fx.to(cx);
+                fw.to(LINE_W);
             }
             let moving = fx.step() | fw.step();
             if moving {
                 self.anim();
             }
         }
-        let slide = Rect::new(self.pc_tab_f.0.value, py + pad, self.pc_tab_f.1.value, ph - 2.0 * pad);
-        // fully round ends (Sajjad, 2026-12-08: rounder corners)
-        let (ro, ri) = (ph / 2.0, ph / 2.0 - pad);
-        self.gfx.fill_round(outer, ro, t.card);
-        self.gfx.stroke_round(outer, ro, t.stroke, 1.0);
-        let cover = |r: Rect| ((slide.r().min(r.r()) - slide.x.max(r.x)) / r.w).clamp(0.0, 1.0);
-        for (i, (k, _, _, r)) in segs.iter().enumerate() {
+        let (lcx, lw) = (self.pc_tab_f.0.value, self.pc_tab_f.1.value);
+        let visible = |r: Rect| r.b() > list.y && r.y < list.b();
+        for (k, label, glyph, r) in &segs {
             let h = Hit::PcTab(*k);
             let (hk, pk) = (self.hk(h), self.pk(h));
-            self.gfx.fill_round(*r, ri, t.hover.a(t.hover.3 * hk));
-            self.gfx.fill_round(*r, ri, t.press.a(t.press.3 * pk * 0.7));
-            // a thin line between two segments, gone where the block is
-            if i > 0 {
-                let near = cover(segs[i - 1].3).max(cover(*r));
-                self.gfx.fill(Rect::new(r.x - 0.5, r.y + 7.0, 1.0, r.h - 14.0), t.divider.a(t.divider.3 * (1.0 - near)));
+            self.gfx.fill_round(*r, R_CTRL, t.hover.a(t.hover.3 * 0.6 * hk));
+            self.gfx.fill_round(*r, R_CTRL, t.press.a(t.press.3 * 0.5 * pk));
+            // how near the line is: the tab turns accent as it arrives
+            let near = if cur.is_some() { (1.0 - (lcx - r.cx()).abs() / r.w).clamp(0.0, 1.0) } else { 0.0 };
+            let fg = t.text2.mix(t.text, hk * 0.5).mix(t.accent, near);
+            self.gfx.glyph(*glyph, Rect::new(r.x + pad, r.y, 16.0, r.h), 15.0, fg);
+            self.gfx.text(label, Rect::new(r.x + pad + 23.0, r.y, r.w - pad * 2.0 - 21.0, r.h), Font::Ui, 14.0, 600, Align::Left, fg);
+            if visible(*r) {
+                self.hit(Rect::new(r.x, r.y.max(list.y), r.w, (r.b().min(list.b()) - r.y.max(list.y)).max(0.0)), h);
             }
         }
         if cur.is_some() {
-            self.gfx.fill_round(slide, ri, t.accent);
-        }
-        let visible = |r: Rect| r.b() > list.y && r.y < list.b();
-        for (k, label, glyph, r) in &segs {
-            // the words turn to the on-accent colour as the block arrives
-            let fg = t.text.mix(t.on_accent, cover(*r));
-            self.gfx.glyph(*glyph, Rect::new(r.x + 14.0, r.y, 16.0, r.h), 15.0, fg);
-            self.gfx.text(label, Rect::new(r.x + 38.0, r.y, r.w - 50.0, r.h), Font::Ui, 13.0, 600, Align::Left, fg);
-            if visible(*r) {
-                self.hit(Rect::new(r.x, r.y.max(list.y), r.w, (r.b().min(list.b()) - r.y.max(list.y)).max(0.0)), Hit::PcTab(*k));
-            }
+            self.gfx.fill_round(Rect::new(lcx - lw / 2.0, hy + th, lw, 3.0), 1.5, t.accent);
         }
         if n == 0 {
             let line = match cur {
