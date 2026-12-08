@@ -106,6 +106,9 @@ pub struct Look {
     pub pc_libs: bool,
     pub pc_pinned: bool,
     pub pc_recent: bool,
+    pub pc_frequent: bool,
+    /// the tab shown on This PC: 0 Recent, 1 Frequent, 2 Pinned (Sajjad, 2026-12-08: side by side, like Explorer)
+    pub pc_tab: u8,
     pub col_date: bool,
     pub col_size: bool,
     pub col_type: bool,
@@ -161,7 +164,9 @@ impl Default for Look {
             pc_drives: true,
             pc_libs: true,
             pc_pinned: true,
-            pc_recent: false,
+            pc_recent: true,
+            pc_frequent: true,
+            pc_tab: 0,
             col_date: true,
             col_size: true,
             col_type: false,
@@ -223,7 +228,10 @@ impl Look {
             pc_libs: b("pc_libraries", true),
             // (before these switches, This PC's pinned folders followed the sidebar's Pinned switch)
             pc_pinned: v["pc_pinned"].as_bool().unwrap_or_else(|| b("show_pinned", true)),
-            pc_recent: b("pc_recent", false),
+            // the tabs came in 2.5.0: Recent shows again once (it was its own long section before, off by default)
+            pc_recent: if v["pc_tab"].is_null() { true } else { b("pc_recent", true) },
+            pc_frequent: b("pc_frequent", true),
+            pc_tab: v["pc_tab"].as_u64().map(|n| (n % 3) as u8).unwrap_or(0),
             col_date: b("column_date", true),
             col_size: b("column_size", true),
             col_type: b("column_type", false),
@@ -248,6 +256,15 @@ impl Look {
     }
 
     pub fn to_json(&self) -> Value {
+        // (a second object: one json! this big hits serde_json's macro recursion limit)
+        let mut v = self.to_json_main();
+        if let (Some(o), Value::Object(more)) = (v.as_object_mut(), json!({"pc_frequent": self.pc_frequent, "pc_tab": self.pc_tab})) {
+            o.extend(more);
+        }
+        v
+    }
+
+    fn to_json_main(&self) -> Value {
         json!({
             "backdrop": self.backdrop, "transparency": self.transparency, "theme": self.theme,
             "colour_strength": self.strength,
@@ -317,6 +334,20 @@ impl Look {
     }
 
     /// Set one value by name (for `wfm gui look KEY VALUE` and tests). Returns false for an unknown key or value.
+    /// This PC's tabs that are on: (tab, label, glyph), in their order.
+    pub fn pc_tabs(&self) -> Vec<(u8, &'static str, u32)> {
+        [(0u8, "Recent", 0xE81C, self.pc_recent), (1, "Frequent", 0xE734, self.pc_frequent), (2, "Pinned", 0xE718, self.pc_pinned)]
+            .into_iter()
+            .filter(|t| t.3)
+            .map(|t| (t.0, t.1, t.2))
+            .collect()
+    }
+    /// The tab This PC shows now: the chosen one, or the first that is on (None: all are off).
+    pub fn pc_quick_tab(&self) -> Option<u8> {
+        let tabs = self.pc_tabs();
+        tabs.iter().find(|t| t.0 == self.pc_tab).or(tabs.first()).map(|t| t.0)
+    }
+
     pub fn set(&mut self, key: &str, val: &str) -> bool {
         let pick = |list: &[&str], v: &str| list.iter().position(|x| x.eq_ignore_ascii_case(v) || x.replace(' ', "-").eq_ignore_ascii_case(v)).or_else(|| v.parse::<usize>().ok().filter(|i| *i < list.len()));
         let on = |v: &str| matches!(v, "on" | "true" | "1" | "show" | "yes");
@@ -369,6 +400,11 @@ impl Look {
             "pc_libraries" => self.pc_libs = on(val),
             "pc_pinned" => self.pc_pinned = on(val),
             "pc_recent" => self.pc_recent = on(val),
+            "pc_frequent" => self.pc_frequent = on(val),
+            "pc_tab" => match ["recent", "frequent", "pinned"].iter().position(|x| *x == val) {
+                Some(k) => self.pc_tab = k as u8,
+                None => return false,
+            },
             // "fold drives" / "unfold drives"
             "fold" | "unfold" => {
                 if !["drives", "libraries", "pinned", "recent"].contains(&val) {
@@ -411,7 +447,17 @@ mod tests {
     #[test]
     fn sidebar_and_this_pc_switches_are_kept() {
         let mut l = Look::default();
-        assert!(l.side_float && l.pc_drives && l.pc_libs && l.pc_pinned && !l.pc_recent);
+        assert!(l.side_float && l.pc_drives && l.pc_libs && l.pc_pinned && l.pc_recent && l.pc_frequent);
+        // This PC's tabs: the chosen one, or the first that is on
+        assert_eq!(l.pc_tabs().iter().map(|t| t.1).collect::<Vec<_>>(), ["Recent", "Frequent", "Pinned"]);
+        assert!(l.set("pc_tab", "pinned") && !l.set("pc_tab", "nope"));
+        assert_eq!(l.pc_quick_tab(), Some(2));
+        assert!(l.set("pc_pinned", "off"));
+        assert_eq!(l.pc_quick_tab(), Some(0));
+        assert!(l.set("pc_recent", "off") && l.set("pc_frequent", "off"));
+        assert_eq!(l.pc_quick_tab(), None);
+        assert_eq!(l.to_json()["pc_tab"], 2);
+        assert!(l.set("pc_pinned", "on"));
         assert!(l.set("fold", "libraries") && l.set("fold", "recent") && l.set("fold", "libraries"));
         assert_eq!(l.side_folded, vec!["recent".to_string(), "libraries".to_string()]);
         assert!(l.set("unfold", "recent") && !l.set("fold", "nothing"));

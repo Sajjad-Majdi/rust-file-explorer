@@ -1,5 +1,6 @@
-//! The sidebar and the icon rail: This PC on top, then the groups (Drives, Libraries, Pinned, Recent) in the user's
-//! order, Settings at the bottom. Items inside Drives, Libraries and Pinned, and whole groups by their header, are
+//! The sidebar and the icon rail: the groups (This PC with the drives, Libraries, Pinned, Recent) in the user's
+//! order, Settings at the bottom. A group's title opens its page (like Explorer's navigation pane); only its chevron
+//! folds or opens the group (Sajjad, 2026-12-08). The rail keeps a This PC icon on top. Items inside Drives, Libraries and Pinned, and whole groups by their header, are
 //! moved by dragging: the item lifts and follows the pointer, the others slide aside to show where it lands, and it
 //! settles into its place on release. Esc, a release outside the sidebar or a lost mouse capture puts it back.
 //! A press without a move is still a click (it opens on release). The order itself is `fmcore::sideorder`
@@ -39,7 +40,7 @@ impl Grp {
     }
     pub fn title(self) -> &'static str {
         match self {
-            Grp::Drives => "Drives",
+            Grp::Drives => "This PC",
             Grp::Libs => "Libraries",
             Grp::Pinned => "Pinned",
             Grp::Recent => "Recent",
@@ -243,7 +244,8 @@ impl App {
                 Grp::Recent if !rail && self.look.show_recent => self.recent.iter().enumerate().map(|(i, _)| Row { key: format!("{i}"), hit: Hit::Side(sn + self.drives.len() + i), h: 32.0 }).collect(),
                 _ => vec![],
             };
-            if rows.is_empty() {
+            // This PC (the drives' group) stays as a header with its drives switched off: its title opens This PC
+            if rows.is_empty() && (rail || g != Grp::Drives) {
                 continue;
             }
             // a folded group keeps its header (click it to open the group again); the rail always shows every row.
@@ -577,30 +579,17 @@ impl App {
         let vis = |r: Rect| r.b() > area.y + 1.0 && r.y < area.b() - 1.0;
         let mut reveal: Option<Rect> = None;
         let fs = self.look.ui_text();
-        // This PC: the start page with the big drive tiles (always first)
-        let r = Rect::new(x, y, w, 32.0);
-        let sel = self.pane().loc == Loc::ThisPc;
+        // This PC is the drives' group now (its title opens This PC). While the sidebar turns into the rail, the
+        // rail's This PC icon fades in above the groups.
+        let pc_sel = self.pane().loc == Loc::ThisPc;
         if !calm {
-            self.gfx.opacity_layer(r.inset(-2.0, -2.0), 1.0 - k);
-        }
-        self.nav_bg(r, sel, Hit::SideThisPc, t);
-        self.gfx.glyph(0xE7F8, Rect::new(r.x + 10.0, r.y, 16.0, r.h), 16.0, t.text2);
-        self.gfx.text("This PC", Rect::new(r.x + 38.0, r.y, r.w - 46.0, r.h), Font::Ui, fs, 400, Align::Left, t.text);
-        if !calm {
-            self.gfx.pop_layer();
             let rr = Rect::new(x, y, 40.0, lerp(32.0, 36.0));
             self.gfx.opacity_layer(rr.inset(-2.0, -2.0), k);
-            self.nav_bg(rr, sel, Hit::SideThisPc, t);
+            self.nav_bg(rr, pc_sel, Hit::SideThisPc, t);
             self.gfx.glyph(0xE7F8, rr, 16.0, t.text2);
             self.gfx.pop_layer();
         }
-        if vis(r) && calm {
-            self.hit(r, Hit::SideThisPc);
-        }
-        if sel && calm {
-            reveal = Some(r);
-        }
-        let origin = y + lerp(36.0, 38.0);
+        let origin = y + lerp(0.0, 38.0);
         let (shown, tops_now, offs) = self.side_frame(false, origin, area, sw);
         let lifted = self.side_lifted(false);
         let dragging = self.sb.drag.as_ref().is_some_and(|d| d.live);
@@ -611,7 +600,11 @@ impl App {
             let gy = origin + tops_now[gi];
             if g.head > 0.0 {
                 if calm {
-                    self.side_head(g.g, Rect::new(x, gy, w, g.head), !dragging && vis(Rect::new(x, gy + 2.0, w, g.head - 4.0)), t);
+                    let hr = Rect::new(x, gy, w, g.head);
+                    self.side_head(g.g, hr, !dragging && vis(Rect::new(x, gy + 2.0, w, g.head - 4.0)), t);
+                    if pc_sel && g.g == Grp::Drives {
+                        reveal = Some(hr);
+                    }
                 } else {
                     // the header fades and flattens away as the rail comes
                     let hr = Rect::new(x, gy, w, g.head);
@@ -727,26 +720,42 @@ impl App {
         self.hit(er, Hit::SideEdge);
     }
 
-    /// A group's header: its name and a chevron (a click folds or opens the group; the handle that moves the
-    /// whole group).
+    /// A group's header: its title (a click opens the group's page: This PC, or This PC at the libraries / the
+    /// Pinned or Recent tab; the handle that moves the whole group) and its chevron (a click folds or opens the
+    /// group), like the navigation pane of Explorer.
     fn side_head(&mut self, g: Grp, r: Rect, hit: bool, t: &Theme) {
         let h = Hit::SideGroup(g.id());
+        let fh = Hit::SideFold(g.id());
         let hr = Rect::new(r.x, r.y + 4.0, r.w, r.h - 6.0);
-        let hk = self.hk(h);
-        self.gfx.fill_round(hr, R_CTRL, t.hover.a(t.hover.3 * 0.6 * hk));
-        // the title in the middle of its hover box (with the chevron), not on its bottom edge
-        self.gfx.text(g.title(), Rect::new(r.x + 12.0, hr.y, r.w - 40.0, hr.h), Font::Ui, 12.0, 600, Align::Left, t.text3);
-        // down when open, right when folded (it turns as the group folds); faint until the pointer is on the header,
-        // always shown when folded
-        let folded = self.look.side_folded.iter().any(|f| f == g.name());
-        let open = self.sb.open.get(&g).map(|f| f.value / 100.0).unwrap_or(if folded { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
-        let a = 0.45 + 0.55 * hk.max(1.0 - open);
-        let cr = Rect::new(r.r() - 30.0, hr.y, 22.0, hr.h);
-        self.gfx.push_rotate(cr.cx(), cr.cy(), -90.0 * (1.0 - open));
-        self.gfx.glyph(0xE70D, cr, 10.0, t.text3.a(t.text3.3 * a));
-        self.gfx.pop_xf();
+        // This PC's drives switched off: nothing to fold, the header is only the way to This PC
+        let can_fold = g != Grp::Drives || self.look.show_drives;
+        let cr = Rect::new(hr.r() - 30.0, hr.y + 1.0, 26.0, hr.h - 2.0);
+        let tr = if can_fold { Rect::new(hr.x, hr.y, (cr.x - 2.0 - hr.x).max(0.0), hr.h) } else { hr };
+        // the page it opens is shown: the title looks like the selected row
+        let sel = g == Grp::Drives && self.pane().loc == Loc::ThisPc;
+        let (hk, fk, fpk) = (self.hk(h), self.hk(fh), self.pk(fh));
+        self.nav_bg(tr, sel, h, t);
+        let tc = if sel { t.text } else { t.text3.mix(t.text, hk * 0.6) };
+        // the title in the middle of its hover box, not on its bottom edge
+        self.gfx.text(g.title(), Rect::new(r.x + 12.0, hr.y, tr.w - 14.0, hr.h), Font::Ui, 12.0, 600, Align::Left, tc);
+        if can_fold {
+            // the chevron's own hover and press (it is its own button)
+            self.gfx.fill_round(cr, R_SMALL, t.hover.a(t.hover.3 * fk));
+            self.gfx.fill_round(cr, R_SMALL, t.press.a(t.press.3 * fpk * 0.7));
+            // down when open, right when folded (it turns as the group folds); faint until the pointer is on the
+            // header, always shown when folded
+            let folded = self.look.side_folded.iter().any(|f| f == g.name());
+            let open = self.sb.open.get(&g).map(|f| f.value / 100.0).unwrap_or(if folded { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
+            let a = 0.45 + 0.55 * hk.max(fk).max(1.0 - open);
+            self.gfx.push_rotate(cr.cx(), cr.cy(), -90.0 * (1.0 - open));
+            self.gfx.glyph(0xE70D, cr, 10.0, t.text3.mix(t.text, fk * 0.6).a(t.text3.3 * a));
+            self.gfx.pop_xf();
+        }
         if hit {
-            self.hit(hr, h);
+            self.hit(tr, h);
+            if can_fold {
+                self.hit(cr, fh);
+            }
         }
     }
 
@@ -1058,7 +1067,7 @@ impl App {
             match d.hit {
                 Hit::Side(i) => self.side_click(i),
                 Hit::SideLib(i) => self.lib_side_click(i),
-                Hit::SideGroup(id) => self.side_fold(id),
+                Hit::SideGroup(id) => self.side_open_group(id),
                 _ => {}
             }
             return true;
@@ -1079,6 +1088,66 @@ impl App {
         let was = self.look.side_folded.iter().any(|f| f == g.name());
         self.look.set(if was { "unfold" } else { "fold" }, g.name());
         self.look_changed();
+        self.invalidate();
+    }
+
+    /// A group's title was clicked: open its page. This PC for This PC; This PC at its libraries for Libraries;
+    /// This PC at the Pinned or Recent tab for those (Explorer opens the group's content the same way).
+    pub fn side_open_group(&mut self, id: u8) {
+        let Some(g) = Grp::from_id(id) else { return };
+        let tab = match g {
+            Grp::Pinned => Some(2u8),
+            Grp::Recent => Some(0),
+            _ => None,
+        };
+        let tab_on = tab.is_some_and(|k| self.look.pc_tabs().iter().any(|x| x.0 == k));
+        let changed = match tab {
+            Some(k) if tab_on && self.look.pc_quick_tab() != Some(k) => {
+                self.look.pc_tab = k;
+                self.pc_tab_at = std::time::Instant::now();
+                self.save_look();
+                true
+            }
+            _ => false,
+        };
+        self.pc_jump = match g {
+            Grp::Libs if self.look.pc_libs => Some(1),
+            Grp::Pinned | Grp::Recent if tab_on => Some(3),
+            // This PC itself: its top
+            _ => Some(0),
+        };
+        if self.pane().loc == Loc::ThisPc {
+            if changed {
+                self.relist_pc();
+            }
+            self.anim();
+        } else {
+            self.go(Loc::ThisPc);
+        }
+        self.invalidate();
+    }
+
+    /// List every This PC pane again (its tab or sections changed); keeps the scroll.
+    pub fn relist_pc(&mut self) {
+        for t in 0..self.tabs.len() {
+            for p in 0..self.tabs[t].panes.len() {
+                if self.tabs[t].panes[p].loc == Loc::ThisPc {
+                    self.load(t, p, true);
+                }
+            }
+        }
+    }
+
+    /// One of This PC's tabs (Recent / Frequent / Pinned) was clicked.
+    pub fn pc_set_tab(&mut self, k: u8) {
+        if self.look.pc_quick_tab() == Some(k) {
+            return;
+        }
+        self.look.pc_tab = k;
+        self.pc_tab_at = std::time::Instant::now();
+        self.save_look();
+        self.relist_pc();
+        self.anim();
         self.invalidate();
     }
 

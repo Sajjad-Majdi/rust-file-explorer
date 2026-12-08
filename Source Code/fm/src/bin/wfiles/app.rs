@@ -83,6 +83,8 @@ pub enum Msg {
     /// a disc image was mounted (its new drive)
     Mounted { path: PathBuf, res: Result<String, String> },
     Recent(Vec<fmcore::pins::Recent>),
+    /// the frequent folders (fmcore::frequent), best first, existing ones only
+    Frequent(Vec<PathBuf>),
     /// something changed in Windows' Recent folder
     RecentDirty,
     /// an archive needs its password (again, when `wrong`): show the password box
@@ -164,6 +166,10 @@ pub enum Hit {
     SideLib(usize),
     /// a group header of the sidebar (crate::sidebar::Grp id): drag it to move the whole group
     SideGroup(u8),
+    /// the chevron of a group header: folds or opens the group (the header itself opens the group's page)
+    SideFold(u8),
+    /// This PC: the Recent (0) / Frequent (1) / Pinned (2) tab
+    PcTab(u8),
     /// Settings > Libraries: 0 edit / 1 remove library i, 2 new, 3 restore the built-in ones
     LibSet(u8, usize),
     /// the library editor: 0 cancel, 1 save, 2 remove, 3 add folder, 10 name box, 11 types box, 40+ icon, 60+ row x
@@ -621,6 +627,12 @@ pub struct App {
     pub recent: Vec<fmcore::pins::Recent>,
     /// watches Windows' Recent folder, so a file opened anywhere shows up at once (no restart)
     pub recent_watch: Option<fmcore::watch::Watcher>,
+    pub frequent: Vec<PathBuf>,
+    /// This PC opened from a sidebar group title: scroll to its section once it is listed (1 Libraries, 3 the tabs)
+    pub pc_jump: Option<u8>,
+    /// when This PC's tab last changed (its tiles fade in), and the chosen tab's highlight (x, width) sliding
+    pub pc_tab_at: Instant,
+    pub pc_tab_f: (crate::motion::Follow, crate::motion::Follow),
     pub side: Vec<(String, u32, u32, Loc)>,
     /// the tab / sidebar item a tab or sidebar menu is for
     pub menu_tab: Option<usize>,
@@ -1392,6 +1404,14 @@ impl App {
 
     pub(crate) fn after_move(&mut self, t: usize, p: usize, search: Option<Box<SearchView>>) {
         let restored = search.is_some();
+        // every folder opened counts for This PC's Frequent tab (written off the UI thread)
+        if let Loc::Folder(d) = &self.tabs[t].panes[p].loc {
+            let (d, n) = (d.clone(), self.look.recent_n.clamp(4, 16) as usize);
+            self.spawn(move || {
+                let _ = fmcore::frequent::bump(&d);
+                Msg::Frequent(fmcore::frequent::top(n))
+            });
+        }
         {
             let pane = &mut self.tabs[t].panes[p];
             pane.search = None;
@@ -1547,20 +1567,43 @@ impl App {
                 if self.look.pc_libs {
                     items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile));
                 }
-                let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
-                if self.look.pc_pinned {
-                    for (name, dir) in pins.clone() {
-                        let (attrs, modified) = self.dir_attrs(&dir);
-                        {
+                // Recent, Frequent or Pinned: the items of the tab shown (This PC > the tabs, like Explorer's Home)
+                let dir_item = |a: &mut App, name: String, dir: PathBuf| {
+                    let (attrs, modified) = a.dir_attrs(&dir);
+                    Item {
+                        name,
+                        path: dir.clone(),
+                        is_dir: true,
+                        size: None,
+                        modified,
+                        attrs,
+                        kind: crate::ficons::Kind::Folder,
+                        folder: dir.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                        hl: vec![],
+                        recycled: None,
+                        empty: false,
+                        count: 0,
+                    }
+                };
+                match self.look.pc_quick_tab() {
+                    Some(0) => {
+                        // recently opened items that are still there
+                        let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(self.look.recent_n.clamp(4, 16) as usize).cloned().collect();
+                        for r in recent {
+                            let target = PathBuf::from(&r.target);
+                            if items.iter().any(|i| i.path == target) {
+                                continue;
+                            }
+                            let (attrs, modified) = if r.is_dir { self.dir_attrs(&target) } else { (0, 0) };
                             items.push(Item {
-                                name: name.clone(),
-                                path: dir.clone(),
-                                is_dir: true,
+                                name: r.name.clone(),
+                                path: target.clone(),
+                                is_dir: r.is_dir,
                                 size: None,
                                 modified,
                                 attrs,
-                                kind: crate::ficons::Kind::Folder,
-                                folder: dir.parent().map(|x| x.display().to_string()).unwrap_or_default(),
+                                kind: if r.is_dir { crate::ficons::Kind::Folder } else { crate::ficons::kind_of(&r.name, false) },
+                                folder: target.parent().map(|x| x.display().to_string()).unwrap_or_default(),
                                 hl: vec![],
                                 recycled: None,
                                 empty: false,
@@ -1568,33 +1611,24 @@ impl App {
                             });
                         }
                     }
-                }
-                // recently opened items that are still there (a pinned folder shown above is not repeated)
-                if self.look.pc_recent {
-                    let pc_pinned = self.look.pc_pinned;
-                    let shown_pin = |t: &std::path::Path| pc_pinned && pins.iter().any(|(_, d)| d.as_path() == t);
-                    let recent: Vec<_> = self.recent.iter().filter(|r| r.exists).take(self.look.recent_n.clamp(4, 16) as usize).cloned().collect();
-                    for r in recent {
-                        let target = PathBuf::from(&r.target);
-                        if shown_pin(&target) || items.iter().any(|i| i.path == target) {
-                            continue;
+                    Some(1) => {
+                        for dir in self.frequent.clone() {
+                            if items.iter().any(|i| i.path == dir) {
+                                continue;
+                            }
+                            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+                            let it = dir_item(self, name, dir);
+                            items.push(it);
                         }
-                        let (attrs, modified) = if r.is_dir { self.dir_attrs(&target) } else { (0, 0) };
-                        items.push(Item {
-                            name: r.name.clone(),
-                            path: target.clone(),
-                            is_dir: r.is_dir,
-                            size: None,
-                            modified,
-                            attrs,
-                            kind: if r.is_dir { crate::ficons::Kind::Folder } else { crate::ficons::kind_of(&r.name, false) },
-                            folder: target.parent().map(|x| x.display().to_string()).unwrap_or_default(),
-                            hl: vec![],
-                            recycled: None,
-                            empty: false,
-                            count: 0,
-                        });
                     }
+                    Some(2) => {
+                        let pins: Vec<(String, PathBuf)> = self.side.iter().filter_map(|(n, _, _, l)| if let Loc::Folder(d) = l { Some((n.clone(), d.clone())) } else { None }).collect();
+                        for (name, dir) in pins {
+                            let it = dir_item(self, name, dir);
+                            items.push(it);
+                        }
+                    }
+                    _ => {}
                 }
                 self.post(Msg::Listed { tab: tab_id, pane: p, seq, res: Ok(items), ms: 0.0 });
             }
@@ -2103,6 +2137,15 @@ impl App {
                 }
             }
             Msg::RecentDirty => self.timer(T_RECENT, 300),
+            Msg::Frequent(f) => {
+                if f != self.frequent {
+                    self.frequent = f;
+                    if self.look.pc_quick_tab() == Some(1) && self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc == Loc::ThisPc)) {
+                        self.timer(T_RELIST, 60);
+                    }
+                    self.invalidate();
+                }
+            }
             Msg::AskPassword { name, then, wrong } => {
                 self.toast = None;
                 self.pw_ask = Some(PwAsk { name, then, field: Field::default(), wrong, show: false });
@@ -2308,6 +2351,7 @@ impl App {
             let all = fmcore::pins::recent(48).unwrap_or_default();
             Msg::Recent(all.into_iter().filter(|r| kinds & (1 << crate::look::recent_kind(r.is_dir, &r.target)) != 0).take(n).collect())
         });
+        self.spawn(move || Msg::Frequent(fmcore::frequent::top(n)));
     }
 
     pub fn refresh_all(&mut self) {
@@ -3189,6 +3233,10 @@ pub fn run(o: Opts) -> i32 {
             cleanup: crate::cleanup_page::Page::default(),
             recent: vec![],
             recent_watch: None,
+            frequent: vec![],
+            pc_jump: None,
+            pc_tab_at: Instant::now().checked_sub(std::time::Duration::from_secs(5)).unwrap_or_else(Instant::now),
+            pc_tab_f: Default::default(),
             side: vec![],
             menu_tab: None,
             dir_attr: HashMap::new(),

@@ -52,6 +52,7 @@ pub mod dnd;
 pub mod evindex;
 pub mod evipc;
 pub mod explorer;
+pub mod frequent;
 pub mod info;
 pub mod journal;
 pub mod jumplist;

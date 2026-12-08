@@ -172,24 +172,34 @@ pub struct PcLay {
     pub y_d: f32,
     pub head_p: f32,
     pub y_p: f32,
+    /// a fourth section (unused since the tabs hold Recent; kept for the layout's tests)
+    #[allow(dead_code)]
     pub head_r: f32,
     pub y_r: f32,
     pub h: f32,
+    /// the Recent / Frequent / Pinned tabs are shown (section 3; its items are the rest of the rows)
+    pub quick: bool,
 }
 
 /// The This PC sections stacked from the top: for (tile count, tile height) of each, its (title y, first tile y),
-/// and the content's height. `cols` tiles to a row.
-pub fn pc_sections(counts: [(usize, f32); 4], cols: usize) -> ([(f32, f32); 4], f32) {
+/// and the content's height. `cols` tiles to a row. An empty section takes no room, unless `keep` says so (the
+/// tabs: their title row and a line saying what shows there).
+pub fn pc_sections(counts: [(usize, f32); 4], keep: [bool; 4], cols: usize) -> ([(f32, f32); 4], f32) {
     let mut y = 10.0;
     let mut out = [(0.0, 0.0); 4];
     for (k, (n, th)) in counts.into_iter().enumerate() {
-        out[k] = (y, y + 34.0);
+        out[k] = (y, y + PC_HEAD_H);
         if n > 0 {
-            y += 34.0 + n.div_ceil(cols.max(1)) as f32 * (th + 8.0) + 14.0;
+            y += PC_HEAD_H + n.div_ceil(cols.max(1)) as f32 * (th + 8.0) + 14.0;
+        } else if keep[k] {
+            y += PC_HEAD_H + PC_EMPTY_H + 14.0;
         }
     }
     (out, y - 2.0)
 }
+/// A This PC section's title row, and the line under tabs with nothing in them.
+pub const PC_HEAD_H: f32 = 40.0;
+pub const PC_EMPTY_H: f32 = 36.0;
 pub const PC_TILE_D: f32 = 68.0;
 pub const PC_TILE_P: f32 = 56.0;
 
@@ -198,15 +208,16 @@ pub fn pc_lay(a: &App, t: usize, p: usize, list: Rect) -> PcLay {
     let n_d = rows.iter().take_while(|i| i.kind == crate::ficons::Kind::Drive).count();
     let n_l = rows.iter().skip(n_d).take_while(|i| lib_tile_id(&i.path).is_some()).count();
     // the pinned folders come before the recent items (which never repeat a pinned folder)
-    let pinned = |p: &std::path::Path| a.side.iter().any(|(_, _, _, l)| matches!(l, Loc::Folder(d) if d.as_path() == p));
-    let n_p = if a.look.pc_pinned { rows.iter().skip(n_d + n_l).take_while(|i| pinned(&i.path)).count() } else { 0 };
-    let n_r = rows.len() - n_d - n_l - n_p;
+    // the rest is the tab shown (Recent, Frequent or Pinned); the tabs stay with nothing under them
+    let quick = a.look.pc_quick_tab().is_some();
+    let n_p = rows.len() - n_d - n_l;
+    let n_r = 0;
     let avail = (list.w - 40.0).max(120.0);
     // the tiles share the whole width (no empty band on the right)
     let cols = (((avail + 12.0) / (260.0 + 12.0)).floor() as usize).max(1);
     let tw = (avail + 12.0) / cols as f32 - 12.0;
-    let ([(head_d, y_d), (head_l, y_l), (head_p, y_p), (head_r, y_r)], h) = pc_sections([(n_d, PC_TILE_D), (n_l, PC_TILE_P), (n_p, PC_TILE_P), (n_r, PC_TILE_P)], cols);
-    PcLay { tw, cols, n_d, n_l, n_p, head_l, y_l, head_d, y_d, head_p, y_p, head_r, y_r, h }
+    let ([(head_d, y_d), (head_l, y_l), (head_p, y_p), (head_r, y_r)], h) = pc_sections([(n_d, PC_TILE_D), (n_l, PC_TILE_P), (n_p, PC_TILE_P), (n_r, PC_TILE_P)], [false, false, quick, false], cols);
+    PcLay { tw, cols, n_d, n_l, n_p, head_l, y_l, head_d, y_d, head_p, y_p, head_r, y_r, h, quick }
 }
 
 /// Rect of item `i` in content coordinates: window x, y from the top of the list content (scroll not applied).
@@ -1270,6 +1281,70 @@ impl App {
         }
     }
 
+    /// This PC's tabs: Recent, Frequent and Pinned side by side as pills (like Explorer's Home); the chosen one is
+    /// an accent pill that slides to the tab clicked. `hy` is the window y of the section's title row; `n` how many
+    /// tiles the tab has (none: a line says what shows there).
+    fn pc_tabs_bar(&mut self, list: Rect, hy: f32, n: usize, t: &Theme) {
+        let tabs = self.look.pc_tabs();
+        let cur = self.look.pc_quick_tab();
+        let ph = 32.0;
+        let py = hy + (PC_HEAD_H - 8.0 - ph) / 2.0;
+        let mut x = list.x + 20.0;
+        let mut rects = vec![];
+        for (k, label, glyph) in &tabs {
+            let w = 14.0 + 16.0 + 8.0 + self.gfx.measure(label, Font::Ui, 13.0, 600) + 16.0;
+            rects.push((*k, *label, *glyph, Rect::new(x, py, w, ph)));
+            x += w + 8.0;
+        }
+        // the chosen tab's pill slides (x, width) to the tab clicked
+        if let Some((_, _, _, r)) = rects.iter().find(|r| Some(r.0) == cur) {
+            let (fx, fw) = &mut self.pc_tab_f;
+            if fw.value <= 0.0 || self.shooting {
+                fx.set(r.x);
+                fw.set(r.w);
+            } else {
+                fx.to(r.x);
+                fw.to(r.w);
+            }
+            let moving = fx.step() | fw.step();
+            if moving {
+                self.anim();
+            }
+        }
+        let (sx, sw) = (self.pc_tab_f.0.value, self.pc_tab_f.1.value);
+        let slide = Rect::new(sx, py, sw, ph);
+        let visible = |r: Rect| r.b() > list.y && r.y < list.b();
+        for (k, _, _, r) in &rects {
+            let h = Hit::PcTab(*k);
+            let (hk, pk) = (self.hk(h), self.pk(h));
+            self.gfx.fill_round(*r, ph / 2.0, t.card);
+            self.gfx.stroke_round(*r, ph / 2.0, t.stroke, 1.0);
+            self.gfx.fill_round(*r, ph / 2.0, t.hover.a(t.hover.3 * hk));
+            self.gfx.fill_round(*r, ph / 2.0, t.press.a(t.press.3 * pk * 0.7));
+        }
+        if cur.is_some() {
+            self.gfx.fill_round(slide, ph / 2.0, t.accent);
+        }
+        for (k, label, glyph, r) in &rects {
+            // how much of the accent pill covers this tab: its words turn to the on-accent colour as it arrives
+            let cover = ((slide.r().min(r.r()) - slide.x.max(r.x)) / r.w).clamp(0.0, 1.0);
+            let fg = t.text.mix(t.on_accent, cover);
+            self.gfx.glyph(*glyph, Rect::new(r.x + 14.0, r.y, 16.0, r.h), 15.0, fg);
+            self.gfx.text(label, Rect::new(r.x + 38.0, r.y, r.w - 50.0, r.h), Font::Ui, 13.0, 600, Align::Left, fg);
+            if visible(*r) {
+                self.hit(Rect::new(r.x, r.y.max(list.y), r.w, (r.b().min(list.b()) - r.y.max(list.y)).max(0.0)), Hit::PcTab(*k));
+            }
+        }
+        if n == 0 {
+            let line = match cur {
+                Some(0) => "Files you open show up here",
+                Some(1) => "Folders you open often show up here",
+                _ => "Pin a folder (right-click it, Pin to sidebar) to see it here",
+            };
+            self.gfx.text(line, Rect::new(list.x + 22.0, hy + PC_HEAD_H, list.w - 44.0, PC_EMPTY_H - 8.0), Font::Ui, 13.0, 400, Align::Left, t.text3);
+        }
+    }
+
     pub(crate) fn nav_bg(&mut self, r: Rect, sel: bool, h: Hit, t: &Theme) {
         let (hk, pk) = (self.hk(h), self.pk(h));
         if sel {
@@ -1581,6 +1656,7 @@ impl App {
             } else {
                 match (&self.tabs[cur].panes[p].loc, &lib) {
                     (Loc::RecycleBin, _) => "The Recycle Bin is empty".into(),
+                    (Loc::ThisPc, _) => String::new(),
                     (Loc::Lib(_, None), Some(l)) => format!("No {} found", l.noun().1),
                     (Loc::Lib(_, Some(_)), Some(l)) => format!("No {} in this folder", l.noun().1),
                     _ => "This folder is empty".into(),
@@ -1604,7 +1680,7 @@ impl App {
                 } else {
                     "Check the spelling or try fewer words"
                 }
-            } else if matches!(self.tabs[cur].panes[p].loc, Loc::RecycleBin | Loc::Lib(..)) {
+            } else if matches!(self.tabs[cur].panes[p].loc, Loc::RecycleBin | Loc::Lib(..) | Loc::ThisPc) {
                 ""
             } else {
                 "Drop files here, or press Ctrl+Shift+N for a new folder"
@@ -1680,13 +1756,35 @@ impl App {
         };
         let pl = if pc { Some(pc_lay(self, cur, p, list)) } else { None };
         if let Some(l) = pl {
-            // section titles of the This PC page (a section with nothing in it has none)
-            let n_r = n - l.n_d - l.n_l - l.n_p;
-            for (title, head, count) in [("Drives", l.head_d, l.n_d), ("Libraries", l.head_l, l.n_l), ("Pinned", l.head_p, l.n_p), ("Recent", l.head_r, n_r)] {
+            // section titles of the This PC page (a section with nothing in it has none), then the tabs
+            for (title, head, count) in [("Drives", l.head_d, l.n_d), ("Libraries", l.head_l, l.n_l)] {
                 if count > 0 {
                     let hy = list.y + head - scroll + dy;
                     self.gfx.text(title, Rect::new(list.x + 22.0, hy, 300.0, 30.0), Font::Ui, 14.0, 600, Align::Left, t.text);
                 }
+            }
+            if l.quick {
+                self.pc_tabs_bar(list, list.y + l.head_p - scroll + dy, l.n_p, t);
+            }
+            // opened from a sidebar group's title: glide to its section once it is listed
+            if let Some(j) = self.pc_jump
+                && !loading
+                && p == self.tabs[cur].active
+            {
+                self.pc_jump = None;
+                let y = match j {
+                    1 if l.n_l > 0 => l.head_l - 6.0,
+                    3 if l.quick => l.head_p - 6.0,
+                    _ => 0.0,
+                };
+                let max = (l.h - list.h).max(0.0);
+                let pane = &mut self.tabs[cur].panes[p];
+                if pane.sf.settled() {
+                    pane.sf.set(pane.scroll);
+                }
+                pane.sf.to(y.clamp(0.0, max));
+                pane.sf_written = pane.scroll;
+                self.anim();
             }
         }
         // the shelves' titles (File view on shelves): fold arrow, folder name, how many files; a click folds it
@@ -1708,9 +1806,21 @@ impl App {
             self.gfx.text(&cnt, Rect::new(x0 + 26.0 + nw + 10.0, hr.y, cw, hr.h), Font::Ui, 12.0, 400, Align::Left, t.text3);
             self.hit(Rect::new(hr.x, hr.y.max(list.y), hr.w, (hr.b().min(list.b()) - hr.y.max(list.y)).max(0.0)), h);
         }
+        // This PC: the tiles of the tab just chosen fade in and rise a little
+        let qs = pl.map(|l| l.n_d + l.n_l).unwrap_or(usize::MAX);
+        let tab_k = if pl.is_some() { prog(self.pc_tab_at, 260.0, self.shooting) } else { 1.0 };
+        if tab_k < 1.0 {
+            self.anim();
+        }
+        let mut tab_layer = false;
         for i in first..last {
+            if i >= qs && tab_k < 1.0 && !tab_layer {
+                self.gfx.opacity_layer(list, tab_k.clamp(0.0, 1.0));
+                tab_layer = true;
+            }
             let it = &rows[i];
             let r = to_win(item_rect(self, cur, p, i));
+            let r = if i >= qs && tab_k < 1.0 { Rect::new(r.x, r.y + (1.0 - tab_k) * 10.0, r.w, r.h) } else { r };
             if r.b() < list.y || r.y > list.b() {
                 continue;
             }
@@ -1838,6 +1948,9 @@ impl App {
                 self.gfx.pop_layer();
             }
             self.hit(Rect::new(r.x, r.y.max(list.y), r.w, (r.b().min(list.b()) - r.y.max(list.y)).max(0.0)), h);
+        }
+        if tab_layer {
+            self.gfx.pop_layer();
         }
         if k != 1.0 {
             self.gfx.pop_layer();
@@ -2727,6 +2840,8 @@ impl App {
             (0xE8F1, "Libraries", lk.show_libs, 37, lk.pc_libs, 55),
             (0xE718, "Pinned", lk.show_pinned, 27, lk.pc_pinned, 56),
             (0xE81C, "Recent", lk.show_recent, 29, lk.pc_recent, 57),
+            // only a tab of This PC (the sidebar has no Frequent group)
+            (0xE734, "Frequent", false, 0, lk.pc_frequent, 70),
         ];
         let head_h = 40.0;
         let r = Rect::new(lx, y, colw, head_h + 48.0 * rows.len() as f32);
@@ -2739,7 +2854,9 @@ impl App {
         for (i, (g, title, side_on, side_id, pc_on, pc_id)) in rows.iter().enumerate() {
             let ry = r.y + head_h + 48.0 * i as f32;
             self.set_row(r.x, ry, r.w, 48.0, *g, title, "", false, t);
-            self.toggle(Rect::new(c1 - 20.0, ry, 40.0, 48.0), *side_on, Hit::Set(*side_id), t);
+            if *side_id != 0 {
+                self.toggle(Rect::new(c1 - 20.0, ry, 40.0, 48.0), *side_on, Hit::Set(*side_id), t);
+            }
             self.toggle(Rect::new(c2 - 20.0, ry, 40.0, 48.0), *pc_on, Hit::Set(*pc_id), t);
         }
         y = r.b() + 24.0;
@@ -4055,15 +4172,18 @@ mod tests {
     #[test]
     fn this_pc_sections_skip_the_empty_ones() {
         // 3 drives in 2 columns (2 rows), no libraries, 1 pinned folder, no recent items
-        let (s, h) = pc_sections([(3, PC_TILE_D), (0, PC_TILE_P), (1, PC_TILE_P), (0, PC_TILE_P)], 2);
-        assert_eq!(s[0], (10.0, 44.0));
-        let after_drives = 44.0 + 2.0 * (PC_TILE_D + 8.0) + 14.0;
+        let (s, h) = pc_sections([(3, PC_TILE_D), (0, PC_TILE_P), (1, PC_TILE_P), (0, PC_TILE_P)], [false; 4], 2);
+        assert_eq!(s[0], (10.0, 10.0 + PC_HEAD_H));
+        let after_drives = 10.0 + PC_HEAD_H + 2.0 * (PC_TILE_D + 8.0) + 14.0;
         // the empty Libraries section takes no room: Pinned starts where it would have
         assert_eq!(s[1].0, after_drives);
         assert_eq!(s[2].0, after_drives);
-        assert_eq!(h, after_drives + 34.0 + PC_TILE_P + 8.0 + 14.0 - 2.0);
+        assert_eq!(h, after_drives + PC_HEAD_H + PC_TILE_P + 8.0 + 14.0 - 2.0);
         // only recent items (drives turned off)
-        let (s, _) = pc_sections([(0, PC_TILE_D), (0, PC_TILE_P), (0, PC_TILE_P), (4, PC_TILE_P)], 2);
-        assert_eq!(s[3], (10.0, 44.0));
+        let (s, _) = pc_sections([(0, PC_TILE_D), (0, PC_TILE_P), (0, PC_TILE_P), (4, PC_TILE_P)], [false; 4], 2);
+        assert_eq!(s[3], (10.0, 10.0 + PC_HEAD_H));
+        // the tabs with nothing in them keep their row and a line
+        let (_, h) = pc_sections([(0, PC_TILE_D), (0, PC_TILE_P), (0, PC_TILE_P), (0, PC_TILE_P)], [false, false, true, false], 2);
+        assert_eq!(h, 10.0 + PC_HEAD_H + PC_EMPTY_H + 14.0 - 2.0);
     }
 }

@@ -2064,12 +2064,14 @@ impl App {
                     self.lib_side_click(i);
                 }
             }
-            // a click folds or opens the group (on release, when it did not become a drag)
+            // the title opens the group's page (on release, when it did not become a drag); the chevron folds it
             Hit::SideGroup(id) => {
                 if !self.side_press(h, x, y) {
-                    self.side_fold(id);
+                    self.side_open_group(id);
                 }
             }
+            Hit::SideFold(id) => self.side_fold(id),
+            Hit::PcTab(k) => self.pc_set_tab(k),
             // its own place first: the button sits inside the Recycle Bin row (the row itself would open the bin)
             Hit::SideBinEmpty => self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin)),
             Hit::Shelf(p, k) => self.shelf_fold(p, k),
@@ -4497,6 +4499,7 @@ impl App {
             55 => self.look.pc_libs = !self.look.pc_libs,
             56 => self.look.pc_pinned = !self.look.pc_pinned,
             57 => self.look.pc_recent = !self.look.pc_recent,
+            70 => self.look.pc_frequent = !self.look.pc_frequent,
             30 => self.look.col_date = !self.look.col_date,
             31 => self.look.col_type = !self.look.col_type,
             32 => self.look.col_size = !self.look.col_size,
