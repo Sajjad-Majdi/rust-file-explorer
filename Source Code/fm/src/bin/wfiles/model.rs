@@ -17,6 +17,9 @@ pub enum Loc {
     Lib(String, Option<PathBuf>),
     /// inside an archive (the archive file, the folder inside it with `/`; "" = its top), read with our own engine
     Archive(PathBuf, String),
+    /// one sidebar group as its own page, like a virtual folder (0 Recent, 1 Frequent, 2 Pinned, 3 Libraries;
+    /// Sajjad, 2026-12-08: a group's title opens its own page, not This PC at that tab)
+    Quick(u8),
 }
 
 impl Loc {
@@ -29,6 +32,7 @@ impl Loc {
             Loc::Cleanup => "Cleanup".into(),
             Loc::Lib(_, Some(p)) => folder_title(p),
             Loc::Lib(id, None) => lib_name(id),
+            Loc::Quick(k) => ["Recent", "Frequent", "Pinned", "Libraries"].get(*k as usize).unwrap_or(&"Recent").to_string(),
             Loc::Archive(a, inner) => inner.rsplit('/').find(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| folder_title(a)),
         }
     }

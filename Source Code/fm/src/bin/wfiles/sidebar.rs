@@ -1103,40 +1103,27 @@ impl App {
     /// tab for those (Explorer opens the group's content the same way).
     pub fn side_open_group(&mut self, id: u8) {
         let Some(g) = Grp::from_id(id) else { return };
-        let tab = match g {
-            Grp::Libs => Some(3u8),
-            Grp::Pinned => Some(2),
-            Grp::Recent => Some(0),
-            Grp::Drives => None,
+        // a group's title opens its own page, like a virtual folder (Sajjad, 2026-12-08); This PC stays This PC
+        let loc = match g {
+            Grp::Libs => Loc::Quick(3),
+            Grp::Pinned => Loc::Quick(2),
+            Grp::Recent => Loc::Quick(0),
+            Grp::Drives => Loc::ThisPc,
         };
-        let tab_on = tab.is_some_and(|k| self.look.pc_tabs().iter().any(|x| x.0 == k));
-        let changed = match tab {
-            Some(k) if tab_on && self.look.pc_quick_tab() != Some(k) => {
-                self.look.pc_tab = k;
-                self.pc_tab_at = std::time::Instant::now();
-                self.save_look();
-                true
-            }
-            _ => false,
-        };
-        // This PC itself (or a tab that is off): its top
-        self.pc_jump = if tab_on { Some(3) } else { Some(0) };
-        if self.pane().loc == Loc::ThisPc {
-            if changed {
-                self.relist_pc();
-            }
-            self.anim();
-        } else {
-            self.go(Loc::ThisPc);
+        // a group's page opens in its own tab (or goes back to it); This PC opens in place
+        match loc {
+            Loc::ThisPc if self.pane().loc == Loc::ThisPc => self.anim(),
+            Loc::ThisPc => self.go(loc),
+            _ => self.new_tab(loc),
         }
         self.invalidate();
     }
 
-    /// List every This PC pane again (its tab or sections changed); keeps the scroll.
+    /// This PC and every sidebar group page: list them again (a tab, the recent list or the pins changed).
     pub fn relist_pc(&mut self) {
         for t in 0..self.tabs.len() {
             for p in 0..self.tabs[t].panes.len() {
-                if self.tabs[t].panes[p].loc == Loc::ThisPc {
+                if matches!(self.tabs[t].panes[p].loc, Loc::ThisPc | Loc::Quick(_)) {
                     self.load(t, p, true);
                 }
             }

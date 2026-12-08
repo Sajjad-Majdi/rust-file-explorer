@@ -724,6 +724,7 @@ impl App {
                 Loc::Cleanup => self.gfx.glyph(crate::cleanup_page::BROOM, ir, 15.0, t.text2),
                 Loc::RecycleBin => self.gfx.glyph(0xE74D, ir, 15.0, t.text2),
                 Loc::ThisPc => self.gfx.glyph(0xE7F8, ir, 15.0, t.text2),
+                Loc::Quick(k) => self.gfx.glyph([0xE81C, 0xE734, 0xE718, 0xE8F1][(k as usize).min(3)], ir, 15.0, t.text2),
                 Loc::Lib(ref id, None) => {
                     let k = fmcore::libraries::get(id).map(|l| l.look().to_string()).unwrap_or_default();
                     self.gfx.glyph(lib_glyph(&k).0, ir, 15.0, crate::libs::lib_color(&k, t));

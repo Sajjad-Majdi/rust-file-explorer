@@ -1259,7 +1259,8 @@ impl App {
     }
 
     pub fn new_tab(&mut self, loc: Loc) {
-        if loc == Loc::Cleanup && let Some(i) = self.tabs.iter().position(|t| t.pane().loc == Loc::Cleanup) {
+        // Cleanup and a sidebar group's page open once: a second click goes back to the tab already open (Sajjad, 2026-12-08)
+        if matches!(loc, Loc::Cleanup | Loc::Quick(_)) && let Some(i) = self.tabs.iter().position(|t| t.pane().loc == loc) {
             self.select_tab(i);
             self.invalidate();
             return;
@@ -1395,7 +1396,7 @@ impl App {
                 self.pane_mut().want = want;
                 self.pane_mut().back_anim = true;
             }
-            Loc::RecycleBin | Loc::Settings | Loc::Lib(_, None) => self.go(Loc::ThisPc),
+            Loc::RecycleBin | Loc::Settings | Loc::Lib(_, None) | Loc::Quick(_) => self.go(Loc::ThisPc),
             // a library's folder: back to the library's list, with that folder selected
             Loc::Lib(id, Some(p)) => {
                 self.go(Loc::Lib(id, None));
@@ -1555,9 +1556,11 @@ impl App {
                     Msg::Listed { tab: tab_id, pane: p, seq, res, ms: s.elapsed().as_secs_f64() * 1000.0 }
                 });
             }
-            Loc::ThisPc => {
+            Loc::ThisPc | Loc::Quick(_) => {
+                // a sidebar group's own page (Recent / Frequent / Pinned / Libraries) lists only that group
+                let only = if let Loc::Quick(k) = &loc { Some(*k) } else { None };
                 // the sections the user keeps on this page (Settings > Personalize > This PC)
-                let drives: &[_] = if self.look.pc_drives { &self.drives } else { &[] };
+                let drives: &[_] = if self.look.pc_drives && only.is_none() { &self.drives } else { &[] };
                 let items = drives
                     .iter()
                     .map(|d| {
@@ -1596,7 +1599,7 @@ impl App {
                         count: 0,
                     }
                 };
-                match self.look.pc_quick_tab() {
+                match only.or(self.look.pc_quick_tab()) {
                     Some(3) => items.extend(fmcore::libraries::all().iter().filter(|l| !l.hidden).map(crate::libs::lib_tile)),
                     Some(0) => {
                         // recently opened items that are still there
@@ -3100,6 +3103,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Loc::ThisPc => Some("::thispc".to_string()),
                         Loc::RecycleBin => Some("::bin".to_string()),
                         Loc::Cleanup => Some("::cleanup".to_string()),
+                        Loc::Quick(k) => Some(format!("::quick:{k}")),
                         Loc::Lib(id, None) => Some(format!("::lib:{id}")),
                         Loc::Lib(id, Some(p)) => Some(format!("::lib:{id}|{}", p.display())),
                         _ => None,
@@ -3406,6 +3410,7 @@ pub fn run(o: Opts) -> i32 {
                     "::thispc" => Some(Loc::ThisPc),
                     "::bin" => Some(Loc::RecycleBin),
                     "::cleanup" => Some(Loc::Cleanup),
+                    l if l.starts_with("::quick:") => l["::quick:".len()..].parse::<u8>().ok().filter(|k| *k <= 3).map(Loc::Quick),
                     l if l.starts_with("::lib:") => {
                         let (id, dir) = l["::lib:".len()..].split_once('|').map(|(a, b)| (a, Some(PathBuf::from(b)))).unwrap_or((&l["::lib:".len()..], None));
                         fmcore::libraries::get(id).map(|_| Loc::Lib(id.to_string(), dir.filter(|d| d.is_dir())))
