@@ -1281,23 +1281,27 @@ impl App {
         }
     }
 
-    /// This PC's tabs: Recent, Frequent and Pinned side by side as pills (like Explorer's Home); the chosen one is
-    /// an accent pill that slides to the tab clicked. `hy` is the window y of the section's title row; `n` how many
-    /// tiles the tab has (none: a line says what shows there).
+    /// This PC's tabs: Recent, Frequent and Pinned as one segmented button (Sajjad, 2026-12-08). The chosen
+    /// segment is an accent block that slides inside the button to the segment clicked; thin lines part the others.
+    /// `hy` is the window y of the section's title row; `n` how many tiles the tab has (none: a line says what shows
+    /// there).
     fn pc_tabs_bar(&mut self, list: Rect, hy: f32, n: usize, t: &Theme) {
         let tabs = self.look.pc_tabs();
         let cur = self.look.pc_quick_tab();
-        let ph = 32.0;
-        let py = hy + (PC_HEAD_H - 8.0 - ph) / 2.0;
-        let mut x = list.x + 20.0;
-        let mut rects = vec![];
+        let ph = 34.0;
+        let py = hy + (PC_HEAD_H - 6.0 - ph) / 2.0;
+        let pad = 3.0;
+        let x0 = list.x + 20.0;
+        let mut x = x0 + pad;
+        let mut segs = vec![];
         for (k, label, glyph) in &tabs {
             let w = 14.0 + 16.0 + 8.0 + self.gfx.measure(label, Font::Ui, 13.0, 600) + 16.0;
-            rects.push((*k, *label, *glyph, Rect::new(x, py, w, ph)));
-            x += w + 8.0;
+            segs.push((*k, *label, *glyph, Rect::new(x, py + pad, w, ph - 2.0 * pad)));
+            x += w;
         }
-        // the chosen tab's pill slides (x, width) to the tab clicked
-        if let Some((_, _, _, r)) = rects.iter().find(|r| Some(r.0) == cur) {
+        let outer = Rect::new(x0, py, x + pad - x0, ph);
+        // the chosen segment's block slides (x, width) to the segment clicked
+        if let Some((_, _, _, r)) = segs.iter().find(|r| Some(r.0) == cur) {
             let (fx, fw) = &mut self.pc_tab_f;
             if fw.value <= 0.0 || self.shooting {
                 fx.set(r.x);
@@ -1311,24 +1315,29 @@ impl App {
                 self.anim();
             }
         }
-        let (sx, sw) = (self.pc_tab_f.0.value, self.pc_tab_f.1.value);
-        let slide = Rect::new(sx, py, sw, ph);
-        let visible = |r: Rect| r.b() > list.y && r.y < list.b();
-        for (k, _, _, r) in &rects {
+        let slide = Rect::new(self.pc_tab_f.0.value, py + pad, self.pc_tab_f.1.value, ph - 2.0 * pad);
+        let (ro, ri) = (R_CTRL + 3.0, R_CTRL);
+        self.gfx.fill_round(outer, ro, t.card);
+        self.gfx.stroke_round(outer, ro, t.stroke, 1.0);
+        let cover = |r: Rect| ((slide.r().min(r.r()) - slide.x.max(r.x)) / r.w).clamp(0.0, 1.0);
+        for (i, (k, _, _, r)) in segs.iter().enumerate() {
             let h = Hit::PcTab(*k);
             let (hk, pk) = (self.hk(h), self.pk(h));
-            self.gfx.fill_round(*r, ph / 2.0, t.card);
-            self.gfx.stroke_round(*r, ph / 2.0, t.stroke, 1.0);
-            self.gfx.fill_round(*r, ph / 2.0, t.hover.a(t.hover.3 * hk));
-            self.gfx.fill_round(*r, ph / 2.0, t.press.a(t.press.3 * pk * 0.7));
+            self.gfx.fill_round(*r, ri, t.hover.a(t.hover.3 * hk));
+            self.gfx.fill_round(*r, ri, t.press.a(t.press.3 * pk * 0.7));
+            // a thin line between two segments, gone where the block is
+            if i > 0 {
+                let near = cover(segs[i - 1].3).max(cover(*r));
+                self.gfx.fill(Rect::new(r.x - 0.5, r.y + 7.0, 1.0, r.h - 14.0), t.divider.a(t.divider.3 * (1.0 - near)));
+            }
         }
         if cur.is_some() {
-            self.gfx.fill_round(slide, ph / 2.0, t.accent);
+            self.gfx.fill_round(slide, ri, t.accent);
         }
-        for (k, label, glyph, r) in &rects {
-            // how much of the accent pill covers this tab: its words turn to the on-accent colour as it arrives
-            let cover = ((slide.r().min(r.r()) - slide.x.max(r.x)) / r.w).clamp(0.0, 1.0);
-            let fg = t.text.mix(t.on_accent, cover);
+        let visible = |r: Rect| r.b() > list.y && r.y < list.b();
+        for (k, label, glyph, r) in &segs {
+            // the words turn to the on-accent colour as the block arrives
+            let fg = t.text.mix(t.on_accent, cover(*r));
             self.gfx.glyph(*glyph, Rect::new(r.x + 14.0, r.y, 16.0, r.h), 15.0, fg);
             self.gfx.text(label, Rect::new(r.x + 38.0, r.y, r.w - 50.0, r.h), Font::Ui, 13.0, 600, Align::Left, fg);
             if visible(*r) {
