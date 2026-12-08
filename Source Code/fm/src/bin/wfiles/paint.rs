@@ -1308,17 +1308,17 @@ impl App {
             segs.push((*k, *label, *glyph, Rect::new(x, hy, w, th)));
             x += w + 10.0;
         }
-        // the accent line slides (centre, width) to the tab clicked
-        const LINE_W: f32 = 20.0;
+        // the accent line is as wide as the chosen tab's icon and label (Sajjad, 2026-12-08); it slides to the tab
+        // clicked and its width follows (centre, width)
         if let Some((_, _, _, r)) = segs.iter().find(|r| Some(r.0) == cur) {
             let (fx, fw) = &mut self.pc_tab_f;
-            let cx = r.cx();
+            let (cx, cw) = (r.cx(), r.w - pad * 2.0);
             if fw.value <= 0.0 || self.shooting {
                 fx.set(cx);
-                fw.set(LINE_W);
+                fw.set(cw);
             } else {
                 fx.to(cx);
-                fw.to(LINE_W);
+                fw.to(cw);
             }
             let moving = fx.step() | fw.step();
             if moving {
