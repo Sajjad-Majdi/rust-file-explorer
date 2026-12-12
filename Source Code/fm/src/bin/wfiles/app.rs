@@ -78,6 +78,8 @@ pub enum Msg {
     Found { tab: u64, pane: usize, seq: u64, res: Result<(u32, Vec<Item>), String>, rows: Vec<Item>, ai: Option<String> },
     /// a drive list (which read, the drives)
     Drives(u64, Vec<Drive>),
+    /// the phones plugged in (which read, the list)
+    Phones(u64, Vec<fmcore::shell::Drive>),
     /// an eject finished (drive root, how it was ejected)
     Ejected { root: String, res: Result<fmcore::volume::Eject, String> },
     /// a disc image was mounted (its new drive)
@@ -404,6 +406,8 @@ pub struct CtxMenu {
     pub loading: bool,
     pub shell: Vec<fmcore::menu::MenuItem>,
     pub apps: Vec<(fmcore::shell::Handler, Option<std::sync::Arc<fmcore::menu::Icon>>)>,
+    /// our own less used entries (Compress, Pin, shortcuts): they open "More options"
+    pub more: Vec<MItem>,
     pub at: Instant,
 }
 
@@ -1249,7 +1253,9 @@ impl App {
         if !self.counting {
             return;
         }
-        if let Loc::Folder(d) = loc {
+        if let Loc::Folder(d) = loc
+            && !fmcore::phone::is(d)
+        {
             let (d, n) = (d.clone(), self.look.recent_n.clamp(4, 16) as usize);
             self.spawn(move || {
                 let _ = fmcore::frequent::bump(&d);
@@ -1338,7 +1344,9 @@ impl App {
     }
 
     pub fn go_in(&mut self, t: usize, p: usize, loc: Loc, history: bool) {
+        // (a phone is not asked on this thread: its page says when it does not answer)
         if let Loc::Folder(dir) = &loc
+            && !fmcore::phone::is(dir)
             && !dir.is_dir()
         {
             self.toast_err(&format!("Not found: {}", dir.display()));
@@ -1387,7 +1395,7 @@ impl App {
         let loc = self.pane().loc.clone();
         match loc {
             Loc::Folder(p) => {
-                let parent = p.parent().map(|x| x.to_path_buf());
+                let parent = if fmcore::phone::is(&p) { fmcore::phone::parent(&p) } else { p.parent().map(|x| x.to_path_buf()) };
                 let want = Some(p.clone());
                 match parent {
                     Some(par) if par.as_os_str().len() > 0 => self.go(Loc::Folder(par)),
@@ -1513,6 +1521,14 @@ impl App {
                         },
                         res => Msg::Listed { tab: tab_id, pane: p, seq, res: res.map_err(|e| crate::arcview::say(&e)), ms: s.elapsed().as_secs_f64() * 1000.0 },
                     }
+                });
+            }
+            Loc::Folder(dir) if fmcore::phone::is(dir) => {
+                let dir = dir.clone();
+                self.spawn(move || {
+                    let s = Instant::now();
+                    let res = fmcore::phone::list(&dir).map(|v| v.into_iter().filter(|e| hidden || !e.name.starts_with('.')).map(|e| Item::from_phone(&dir, e)).collect());
+                    Msg::Listed { tab: tab_id, pane: p, seq, res, ms: s.elapsed().as_secs_f64() * 1000.0 }
                 });
             }
             Loc::Folder(dir) | Loc::Lib(_, Some(dir)) => {
@@ -1805,7 +1821,7 @@ impl App {
         }
         let here = self.sources(self.pane().dir());
         // a place Everything does not index (a DVD, a mounted ISO, a FAT / exFAT stick): its folders are walked
-        let walk = !self.pane().search.as_ref().is_some_and(|s| s.pc) && !here.is_empty() && here.iter().all(|d| self.unindexed(d));
+        let walk = !self.pane().search.as_ref().is_some_and(|s| s.pc) && !here.is_empty() && here.iter().all(|d| fmcore::phone::is(d) || self.unindexed(d));
         let own = self.own_places();
         let sp = self.sp.clone();
         let show_hidden = self.ui.hidden;
@@ -1949,6 +1965,15 @@ impl App {
                     let mut all = vec![];
                     let mut err = None;
                     for dir in if here.is_empty() { vec![None] } else { here.iter().cloned().map(Some).collect() } {
+                        if let Some(d) = dir.as_ref().filter(|d| fmcore::phone::is(d)) {
+                            let ws: Vec<String> = words.split_whitespace().map(str::to_string).collect();
+                            let found = fmcore::phone::search(d, &ws, 300, Duration::from_secs(12), &stop);
+                            all.extend(found.into_iter().filter(|(_, e)| show_hidden || !e.name.starts_with('.')).map(|(f, e)| {
+                                let p = f.join(&e.name);
+                                item(e.name, p, fmcore::phone::display(&f), e.is_dir, e.size, e.modified, 0)
+                            }));
+                            continue;
+                        }
                         let q = fmcore::search::Query { words: words.split_whitespace().map(|s| s.to_string()).collect(), in_dir: dir, top: 300, engine: fmcore::search::Engine::Walk, walk_limit_ms: 3000, stop: Some(stop.clone()), ..Default::default() };
                         match fmcore::search::search(&q) {
                             Ok(f) => all.extend(f.hits.into_iter().filter(|h| show_hidden || h.attrs & 0x2 == 0 && !h.name.starts_with('.')).map(|h| {
@@ -2062,7 +2087,7 @@ impl App {
                             self.first_list_ms = Some(self.started.elapsed().as_secs_f64() * 1000.0);
                             trace(&format!("first list {:.1} ms (list itself {ms:.1} ms)", self.first_list_ms.unwrap()));
                         }
-                        if !searching && let Some(d) = dir.filter(|_| matches!(self.tabs[t].panes[p].loc, Loc::Folder(_))) {
+                        if !searching && let Some(d) = dir.filter(|d| matches!(self.tabs[t].panes[p].loc, Loc::Folder(_)) && !fmcore::phone::is(d)) {
                             self.ask_sizes(&d);
                         }
                         if let Some(pr) = self.pending_rename.take() {
@@ -2138,6 +2163,7 @@ impl App {
                 pn.anchor = None;
             }
             Msg::Drives(seq, d) => self.drives_arrived(seq, d),
+            Msg::Phones(seq, d) => self.phones_arrived(seq, d),
             Msg::Ejected { root, res } => self.ejected(root, res),
             Msg::Mounted { path, res } => self.mounted(path, res),
             Msg::Recent(r) => {
@@ -3099,6 +3125,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     .tabs
                     .iter()
                     .filter_map(|t| match &t.pane().loc {
+                        Loc::Folder(p) if fmcore::phone::is(p) => Some("::thispc".to_string()),
                         Loc::Folder(p) => Some(p.display().to_string()),
                         Loc::ThisPc => Some("::thispc".to_string()),
                         Loc::RecycleBin => Some("::bin".to_string()),

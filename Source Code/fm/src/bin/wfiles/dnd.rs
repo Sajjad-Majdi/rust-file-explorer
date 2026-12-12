@@ -226,7 +226,19 @@ pub fn revoke(hwnd: HWND) {
 /// shows drop descriptions such as Explorer's "Move to Documents"). Returns the effect (1 copy, 2 move, 4 link, 0 none).
 pub fn drag_out(hwnd: HWND, paths: &[PathBuf]) -> u32 {
     let Ok(data) = fmcore::dnd::data_object(paths) else { return 0 };
-    let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    // phone items are only copied; our own windows learn which they are from `phone::dragged`
+    let phone = paths.first().is_some_and(|p| fmcore::phone::is(p));
+    let effects = if phone { DROPEFFECT_COPY } else { DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK };
+    if phone {
+        fmcore::phone::set_dragged(paths.to_vec());
+    }
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            fmcore::phone::set_dragged(vec![]);
+        }
+    }
+    let _end = End;
     match unsafe { SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, effects) } {
         Ok(e) => e.0,
         Err(_) => {

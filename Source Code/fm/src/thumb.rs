@@ -36,7 +36,11 @@ pub fn thumbnail(path: &Path, size: u32, kind: ThumbKind) -> Res<Image> {
     let path = abs(path);
     let w = wide(path.as_os_str());
     unsafe {
-        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(|e| win_err(&format!("cannot open {}", path.display()), &e))?;
+        let f: IShellItemImageFactory = if crate::phone::is(&path) {
+            windows::core::Interface::cast(&crate::phone::shell_item(&path)?).map_err(|e| win_err("no image for this item", &e))?
+        } else {
+            SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(|e| win_err(&format!("cannot open {}", path.display()), &e))?
+        };
         let flags = match kind {
             ThumbKind::Auto => SIIGBF_RESIZETOFIT,
             ThumbKind::ThumbnailOnly => SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_THUMBNAILONLY.0),

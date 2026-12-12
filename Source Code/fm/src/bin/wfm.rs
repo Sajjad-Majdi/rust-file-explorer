@@ -34,9 +34,10 @@ Browse
   bin restore <id or original path>       put an item back (undo: wfm undo)
   bin empty --yes                         empty the Recycle Bin for good (needs --yes)
   cleanup --scan                          read-only cleanup groups and sizes (uses Everything)
-  devices                                 phones and cameras (MTP, no drive letter)
-  shell-ls <parsing name or path>         browse a phone folder (or any shell folder)
-  shell-copy <parsing name...> <dest>     copy from (or to) a phone through the shell
+  devices                                 phones and cameras (MTP, no drive letter): name, path, space
+  shell-ls <path or parsing name>         browse a phone folder by its path (\\\\?\\phone\\<phone>\\<storage>\\...),
+                                          or any shell folder
+  shell-copy <path...> <dest>             copy from (or to) a phone through the shell; never overwrites
 
 Change (every change can be undone with `wfm undo`)
   copy <src...> <dest> [--conflict skip|replace|keep-both]     progress lines with --json
@@ -537,12 +538,22 @@ fn shell_entries_out(l: &[namespace::ShellEntry], empty: &str) -> Out {
 }
 
 fn cmd_devices() -> R {
-    let l = namespace::portable_devices().map_err(fail)?;
-    Ok(shell_entries_out(&l, "no phones or cameras connected"))
+    let l = fmcore::phone::devices();
+    let mut t: String = l.iter().map(|d| format!("{:<28} {:>10} free of {:>10}  {}\n", trunc(&d.name, 28), fmt_bytes(d.free), fmt_bytes(d.total), d.path.display())).collect();
+    if l.is_empty() {
+        t = "no phones or cameras connected\n".into();
+    }
+    Ok(Out { v: json!({"ok": true, "count": l.len(), "items": l.iter().map(|d| json!({"name": d.name, "path": d.path.display().to_string(), "free": d.free, "total": d.total})).collect::<Vec<_>>()}), text: t })
 }
 
 fn cmd_shell_ls(a: &Args) -> R {
     let p = a.arg(1, "shell-ls needs a parsing name or path")?;
+    let as_path = if fmcore::phone::is_shell_name(p) { fmcore::phone::resolve(p).map(|r| r.0) } else { Some(PathBuf::from(p)) };
+    if let Some(p) = as_path.filter(|p| fmcore::phone::is(p)) {
+        let l = fmcore::phone::list(&p).map_err(fail)?;
+        let t: String = l.iter().map(|e| format!("{}{:>10}  {}  {}\n", if e.is_dir { "[dir] " } else { "      " }, e.size.map(fmt_bytes).unwrap_or_default(), fmt_time(e.modified), e.name)).collect();
+        return Ok(Out { v: json!({"ok": true, "path": p.display().to_string(), "count": l.len(), "items": l.iter().map(|e| json!({"name": e.name, "folder": e.is_dir, "size": e.size, "modified": fmt_time(e.modified)})).collect::<Vec<_>>()}), text: if l.is_empty() { "empty\n".into() } else { t } });
+    }
     let l = namespace::children(p).map_err(fail)?;
     Ok(shell_entries_out(&l, "empty"))
 }
@@ -553,6 +564,12 @@ fn cmd_shell_copy(a: &Args) -> R {
     }
     let items: Vec<String> = a.pos[1..a.pos.len() - 1].to_vec();
     let dest = a.pos.last().unwrap();
+    if fmcore::phone::is(Path::new(dest)) || items.iter().any(|i| fmcore::phone::is(Path::new(i))) {
+        let srcs: Vec<PathBuf> = items.iter().map(PathBuf::from).collect();
+        let r = fmcore::phone::copy(&srcs, Path::new(dest), &Default::default()).map_err(fail)?;
+        let made: Vec<String> = r.results.iter().map(|p| p.display().to_string()).collect();
+        return Ok(Out { v: json!({"ok": r.errors.is_empty(), "copied": made, "errors": r.errors, "to": dest}), text: format!("copied {} of {} item(s) to {dest}\n{}", made.len(), items.len(), r.errors.iter().map(|e| format!("not copied: {e}\n")).collect::<String>()) });
+    }
     namespace::copy(&items, dest).map_err(fail)?;
     Ok(Out { v: json!({"ok": true, "copied": items, "to": dest}), text: format!("copied {} item(s) to {dest}\n", items.len()) })
 }

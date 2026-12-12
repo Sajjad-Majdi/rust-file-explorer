@@ -714,7 +714,7 @@ impl App {
             items.push(MItem::new("Remove library", 0xE74D, Act::LibRemove));
         }
         self.menu_side = Some(Loc::Lib(id.to_string(), None));
-        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
     // ------------------------------------------------------------------ This PC

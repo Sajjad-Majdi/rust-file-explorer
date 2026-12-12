@@ -68,6 +68,15 @@ fn main() {
     use fmcore::explorer::Launch;
     let path: Option<String> = match &launch {
         Launch::Start => None,
+        Launch::Explorer(place) if fmcore::phone::is_shell_name(place) => match fmcore::phone::resolve(place) {
+            // a phone: in the Explorer window it was clicked in, else here
+            Some((_, ids)) if fmcore::explorer::hand_back_phone(&ids) => {
+                fmcore::explorer::probe_note(place, "phone: handed back to the Explorer window");
+                return;
+            }
+            Some((p, _)) => Some(p.display().to_string()),
+            None => None,
+        },
         Launch::Explorer(place) => {
             let _ = fmcore::explorer::to_explorer(place);
             return;

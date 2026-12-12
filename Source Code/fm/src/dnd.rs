@@ -75,6 +75,9 @@ pub fn hdrop_global(paths: &[PathBuf]) -> Res<HGLOBAL> {
 /// The shell's own data object for these files (CF_HDROP, shell ID lists, file names...): hand it to DoDragDrop
 /// or OleSetClipboard. Needs COM on this thread for as long as it is used.
 pub fn data_object(paths: &[PathBuf]) -> Res<IDataObject> {
+    if paths.first().is_some_and(|p| crate::phone::is(p)) {
+        return crate::phone::data_object(paths);
+    }
     let mut pidls: Vec<*mut ITEMIDLIST> = vec![];
     for p in paths {
         let w = wide(abs(p).as_os_str());
@@ -101,7 +104,8 @@ pub fn paths_from_data_object(d: &IDataObject) -> Res<Vec<PathBuf>> {
     unsafe {
         let mut med = match d.GetData(&fmt) {
             Ok(m) => m,
-            Err(_) => return Ok(vec![]),
+            // phone items have no file paths: our own drag says which they are
+            Err(_) => return Ok(crate::phone::dragged()),
         };
         let h = med.u.hGlobal;
         let n = GlobalSize(h);

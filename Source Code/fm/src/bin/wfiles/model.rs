@@ -44,6 +44,7 @@ impl Loc {
     }
     pub fn display(&self) -> String {
         match self {
+            Loc::Folder(p) if fmcore::phone::is(p) => fmcore::phone::display(p),
             Loc::Folder(p) | Loc::Lib(_, Some(p)) => p.display().to_string(),
             Loc::Archive(a, inner) => crate::arcview::virtual_path(a, inner).display().to_string(),
             other => other.title(),
@@ -174,6 +175,22 @@ impl Item {
             size: if is_dir { None } else { Some(e.size) },
             modified: e.modified,
             attrs: e.attrs,
+            folder: String::new(),
+            hl: vec![],
+            recycled: None,
+            empty: false,
+            count: 0,
+        }
+    }
+    pub fn from_phone(dir: &Path, e: fmcore::phone::Entry) -> Item {
+        Item {
+            kind: kind_of(&e.name, e.is_dir),
+            path: dir.join(&e.name),
+            name: e.name,
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.modified,
+            attrs: 0,
             folder: String::new(),
             hl: vec![],
             recycled: None,
@@ -1043,6 +1060,10 @@ pub fn match_ranges(name: &str, words: &str) -> Vec<(u32, u32)> {
 /// This PC: `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` / `shell:MyComputerFolder`; Recycle Bin:
 /// `::{645FF040-5081-101B-9F08-00AA002F954E}` / `shell:RecycleBinFolder`.
 pub fn special_loc(s: &str) -> Option<Loc> {
+    // a folder on a phone: its virtual path
+    if fmcore::phone::is(Path::new(s.trim().trim_matches('"'))) {
+        return Some(Loc::Folder(PathBuf::from(s.trim().trim_matches('"').trim_end_matches('\\'))));
+    }
     let s = s.trim().trim_matches('"').to_ascii_lowercase();
     let s = s.strip_prefix("shell:").unwrap_or(&s);
     let s = s.trim_start_matches(':');
@@ -1370,6 +1391,24 @@ mod peek_tests {
         assert_eq!(m.get(&Loc::Folder(PathBuf::from(r"D:\pics"))), Some(View::Grid));
         assert_eq!(m.to_json()["views"].as_array().unwrap().len(), 1, "only the Grid entry is kept");
     }
+}
+
+/// The address bar of a folder on a phone: This PC › the phone › its storage › ...
+pub fn phone_crumbs(loc: &Loc) -> Option<Vec<(String, Loc)>> {
+    let Loc::Folder(p) = loc else { return None };
+    if !fmcore::phone::is(p) {
+        return None;
+    }
+    let mut v = vec![("This PC".to_string(), Loc::ThisPc)];
+    let mut at = fmcore::phone::PREFIX.to_string();
+    for part in fmcore::phone::parts(p) {
+        if !at.ends_with('\\') {
+            at.push('\\');
+        }
+        at.push_str(&part);
+        v.push((part, Loc::Folder(PathBuf::from(&at))));
+    }
+    Some(v)
 }
 
 /// The address bar of a library page: This PC › Videos (› the folder).

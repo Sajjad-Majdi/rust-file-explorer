@@ -263,6 +263,30 @@ pub fn hand_back(target: &str) -> bool {
     }
 }
 
+/// A phone (or a folder on it) clicked inside a Windows Explorer window opens in that window, as if this app were not
+/// the default. `ids` = the item's ID list ([`crate::phone::resolve`]). False: the click came from somewhere else.
+pub fn hand_back_phone(ids: &[u8]) -> bool {
+    use windows::Win32::System::Variant::InitVariantFromBuffer;
+    let fg = unsafe { GetForegroundWindow() };
+    if class_of(fg) != "CabinetWClass" || !parent_is_explorer() {
+        return false;
+    }
+    let (fg, ids) = (fg.0 as isize, ids.to_vec());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _c = com();
+        let wb = tabs(Some(fg)).ok().and_then(|all| all.into_iter().find(|(_, t)| t.active)).map(|(wb, _)| wb);
+        let v = unsafe { InitVariantFromBuffer(ids.as_ptr() as *const _, ids.len() as u32) };
+        let ok = match (wb, v) {
+            (Some(wb), Ok(v)) => unsafe { wb.Navigate2(&v, None, None, None, None) }.is_ok(),
+            _ => false,
+        };
+        let _ = tx.send(ok);
+    });
+    // a phone answers slowly; a hung Explorer must not keep this process
+    rx.recv_timeout(std::time::Duration::from_secs(6)).unwrap_or(false)
+}
+
 // ------------------------------------------------------------------ the start argument of RustFileExplorer.exe
 
 /// What RustFileExplorer.exe does with the argument it was started with (see [`classify`]).
@@ -437,7 +461,7 @@ pub fn to_explorer(place: &str) -> bool {
         "Explorer (openinexplorer verb)"
     } else if open_in_explorer_delegate(place) {
         "Explorer (delegate)"
-    } else if std::process::Command::new(explorer_exe()).arg(place).spawn().is_ok() {
+    } else if !crate::phone::is_shell_name(place) && std::process::Command::new(explorer_exe()).arg(place).spawn().is_ok() {
         "Explorer (explorer.exe)"
     } else {
         "failed"
@@ -453,7 +477,12 @@ fn explorer_exe() -> String {
 fn parse_pidl(place: &str) -> Option<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST> {
     let w = wide(place);
     let mut pidl = std::ptr::null_mut();
-    unsafe { windows::Win32::UI::Shell::SHParseDisplayName(windows::core::PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }.ok()?;
+    let parsed = unsafe { windows::Win32::UI::Shell::SHParseDisplayName(windows::core::PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }.is_ok();
+    if !parsed && crate::phone::is_shell_name(place) {
+        // the text name of a phone's storage cannot be parsed back: found by walking down from the phone
+        let (_, ids) = crate::phone::resolve(place)?;
+        pidl = unsafe { windows::Win32::UI::Shell::ILClone(ids.as_ptr() as *const _) };
+    }
     (!pidl.is_null()).then_some(pidl)
 }
 

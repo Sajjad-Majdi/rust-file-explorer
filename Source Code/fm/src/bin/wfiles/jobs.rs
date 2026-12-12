@@ -355,9 +355,65 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
     });
 }
 
+/// A copy from or to a phone, on a helper thread; this worker copies its progress into the job meanwhile. Nothing
+/// is ever moved off a phone or overwritten.
+fn run_phone(q: &Shared, job: Job, notify: &impl Fn()) {
+    let id = job.id;
+    let live = fmcore::phone::Live { cancel: job.ctl.cancel.clone(), pause: job.ctl.pause.clone(), ..Default::default() };
+    set(q, id, |j| j.kind = Kind::Copy);
+    let (srcs, dest, l2) = (job.srcs.clone(), job.dest.clone(), live.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fmcore::phone::copy(&srcs, &dest, &l2));
+    });
+    let t0 = Instant::now();
+    let r = loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                set(q, id, |j| {
+                    j.total = live.bytes.load(Relaxed);
+                    j.done = (j.total as f64 * live.part()) as u64;
+                    j.files_total = live.files.load(Relaxed);
+                    j.files_done = (j.files_total as f64 * live.part()) as u64;
+                    let s = t0.elapsed().as_secs_f64();
+                    j.speed = if s > 0.7 { j.done as f64 / s } else { 0.0 };
+                    j.eta = (j.speed > 1.0 && j.total > j.done).then(|| ((j.total - j.done) as f64 / j.speed) as u64);
+                });
+                notify();
+            }
+            Err(_) => break Err("the copy stopped".into()),
+        }
+    };
+    set(q, id, |j| {
+        j.total = live.bytes.load(Relaxed);
+        j.eta = None;
+        match r {
+            Ok(rep) => {
+                j.state = if rep.cancelled {
+                    State::Cancelled
+                } else if !rep.errors.is_empty() && rep.results.is_empty() {
+                    State::Failed(rep.errors[0].clone())
+                } else {
+                    j.done = j.total;
+                    j.files_total = live.files.load(Relaxed);
+                    j.files_done = j.files_total;
+                    State::Done
+                };
+                j.errors = rep.errors;
+                j.results = rep.results;
+            }
+            Err(e) => j.state = State::Failed(e),
+        }
+    });
+}
+
 fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
     if job.arc.is_some() {
         return run_arc(q, job, notify);
+    }
+    if fmcore::phone::is(&job.dest) || job.srcs.iter().any(|s| fmcore::phone::is(s)) {
+        return run_phone(q, job, notify);
     }
     let id = job.id;
     let dest = job.dest.clone();

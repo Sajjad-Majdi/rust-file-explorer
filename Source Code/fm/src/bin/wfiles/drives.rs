@@ -35,13 +35,16 @@ pub const T_WATCH: usize = 18;
 /// Registrations and state of the live drive list (one per window).
 #[derive(Default)]
 pub struct DriveWatch {
-    /// the volume interface notice (HDEVNOTIFY)
+    /// the volume interface notice (HDEVNOTIFY), and the one of phones and cameras
     dev: isize,
+    dev_phone: isize,
     /// drive letters (GetLogicalDrives bits) of the list shown
     pub mask: u32,
     /// re-reads asked / the newest one applied (an older answer that comes late is dropped)
     seq: u64,
     applied: u64,
+    /// the same for the phones' own answers
+    phones_seq: u64,
     /// drives being ejected now (root -> the name shown)
     pub ejecting: std::collections::HashMap<String, String>,
     /// panes that let go of their folder for a removal (tab id, pane), watched again if it is cancelled
@@ -98,11 +101,32 @@ static NAMES: Mutex<Vec<(char, String)>> = Mutex::new(Vec::new());
 
 /// "Main (D:)", "Local Disk (C:)", "USB Drive (E:)", "DVD Drive (G:)", "share (\\server) (Z:)": Explorer's names.
 pub fn drive_name(d: &Drive) -> String {
+    if d.kind == "phone" {
+        return d.label.clone();
+    }
     let letter = d.root.trim_end_matches('\\');
     if !d.label.is_empty() {
         return format!("{} ({letter})", d.label);
     }
     format!("{} ({letter})", generic_name(d.kind, &d.remote))
+}
+
+/// A phone as an entry of the drive list: its virtual path is the root.
+fn phone_drive(p: fmcore::phone::Device) -> Drive {
+    Drive {
+        root: p.path.display().to_string(),
+        label: p.name,
+        kind: "phone",
+        fs: String::new(),
+        free: p.free,
+        total: p.total,
+        ready: true,
+        remote: String::new(),
+        timed_out: false,
+        eject: "",
+        read_only: false,
+        bitlocker: 0,
+    }
 }
 
 pub fn generic_name(kind: &str, remote: &str) -> String {
@@ -212,17 +236,20 @@ impl App {
                 ..Default::default()
             };
             self.dw.dev = RegisterDeviceNotificationW(HANDLE(self.hwnd.0), &f as *const _ as *const _, DEVICE_NOTIFY_WINDOW_HANDLE).map(|h| h.0 as isize).unwrap_or(0);
+            let f = DEV_BROADCAST_DEVICEINTERFACE_W { dbcc_classguid: fmcore::phone::WPD_CLASS, ..f };
+            self.dw.dev_phone = RegisterDeviceNotificationW(HANDLE(self.hwnd.0), &f as *const _ as *const _, DEVICE_NOTIFY_WINDOW_HANDLE).map(|h| h.0 as isize).unwrap_or(0);
         }
         trace(&format!("drive notices: volume {} ({:.2} ms)", self.dw.dev != 0, t0.elapsed().as_secs_f64() * 1000.0));
     }
 
     /// Stop listening (the window is closing).
     pub fn drives_watch_stop(&mut self) {
-        if self.dw.dev != 0 {
-            unsafe {
-                let _ = UnregisterDeviceNotification(HDEVNOTIFY(self.dw.dev as *mut _));
+        for h in [std::mem::take(&mut self.dw.dev), std::mem::take(&mut self.dw.dev_phone)] {
+            if h != 0 {
+                unsafe {
+                    let _ = UnregisterDeviceNotification(HDEVNOTIFY(h as *mut _));
+                }
             }
-            self.dw.dev = 0;
         }
     }
 
@@ -255,6 +282,8 @@ impl App {
     pub fn refresh_drives(&mut self) {
         self.dw.seq += 1;
         let seq = self.dw.seq;
+        // phones answer slowly: they come on their own, after the drives (nothing is asked when none is plugged in)
+        self.spawn(move || Msg::Phones(seq, if fmcore::phone::plugged() { fmcore::phone::devices().into_iter().map(phone_drive).collect() } else { vec![] }));
         self.spawn(move || {
             let mut d = fmcore::shell::drives_within(Duration::from_millis(1500));
             // BitLocker state of the local disks (a locked one shows as not ready): read out of process
@@ -302,7 +331,36 @@ impl App {
         }
         self.dw.applied = seq;
         self.dw.read_at = Some(std::time::Instant::now());
+        // the phones shown stay until their own answer
+        let mut d = d;
+        d.extend(self.drives.iter().filter(|x| x.kind == "phone").cloned());
         self.set_drives(d);
+    }
+
+    /// The phones plugged in arrived: they are the last entries of the drive list.
+    pub fn phones_arrived(&mut self, seq: u64, v: Vec<Drive>) {
+        if seq < self.dw.phones_seq {
+            return;
+        }
+        self.dw.phones_seq = seq;
+        let mut d = self.disks().to_vec();
+        d.extend(v);
+        self.set_drives(d);
+        // a pane on a phone that is gone
+        for t in 0..self.tabs.len() {
+            for p in 0..self.tabs[t].panes.len() {
+                let Loc::Folder(dir) = self.tabs[t].panes[p].loc.clone() else { continue };
+                if fmcore::phone::is(&dir) && !self.drives.iter().any(|d| d.kind == "phone" && fmcore::phone::parts(&dir).first() == Some(&d.label)) {
+                    fmcore::phone::forget();
+                    self.leave_pane(t, p, Loc::ThisPc);
+                }
+            }
+        }
+    }
+
+    /// The drive list without phones: places with a letter.
+    pub fn disks(&self) -> &[Drive] {
+        &self.drives[..self.drives.iter().take_while(|d| d.kind != "phone").count()]
     }
 
     fn set_drives(&mut self, d: Vec<Drive>) {

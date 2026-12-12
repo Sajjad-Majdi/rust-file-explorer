@@ -808,6 +808,7 @@ impl App {
                     "network" => 0xE8CE,
                     "removable" => 0xE88E,
                     "cdrom" => 0xE958,
+                    "phone" => 0xE8EA,
                     _ => 0xEDA2,
                 };
                 self.gfx.glyph(glyph, Rect::new(r.x + 10.0, l1.y, 16.0, l1.h), 16.0, t.text2);
@@ -907,7 +908,11 @@ impl App {
                 let chip = Rect::new(r.cx() - 13.0, r.cy() - 10.0, 26.0, 20.0);
                 self.gfx.fill_round(chip, R_SMALL, t.layer2);
                 self.gfx.stroke_round(chip, R_SMALL, t.stroke, 1.0);
-                self.gfx.text(d.root.trim_end_matches('\\'), chip, Font::Ui, 12.0, 600, Align::Center, t.text2);
+                if d.kind == "phone" {
+                    self.gfx.glyph(0xE8EA, chip, 13.0, t.text2);
+                } else {
+                    self.gfx.text(d.root.trim_end_matches('\\'), chip, Font::Ui, 12.0, 600, Align::Center, t.text2);
+                }
                 if let Some(g) = self.bde_glyph(std::path::Path::new(&d.root)) {
                     self.lock_badge(chip.r() - 1.0, chip.y + 1.0, 4.0, g, t.card, t);
                 }

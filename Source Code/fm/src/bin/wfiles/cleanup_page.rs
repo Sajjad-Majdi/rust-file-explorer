@@ -536,7 +536,7 @@ impl App {
 
     /// The drives Cleanup can scan: ready and writable (never a DVD, a mounted ISO or a write-protected card).
     pub fn scan_drives(&self) -> Vec<fmcore::shell::Drive> {
-        self.drives.iter().filter(|d| d.ready && !d.read_only).cloned().collect()
+        self.disks().iter().filter(|d| d.ready && !d.read_only).cloned().collect()
     }
 
     /// The drive list changed: drives that went away (or became read-only) leave the chosen scope, and an open
@@ -1044,7 +1044,7 @@ impl App {
         ];
         self.menu_gen += 1;
         self.menu = Some(CtxMenu { x, y, items, paths: vec![path], bg: true, seq: self.menu_gen, loading: false,
-            shell: vec![], apps: vec![], at: Instant::now() });
+            shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
     pub fn cleanup_menu_key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {

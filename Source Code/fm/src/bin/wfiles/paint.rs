@@ -729,6 +729,7 @@ impl App {
                     let k = fmcore::libraries::get(id).map(|l| l.look().to_string()).unwrap_or_default();
                     self.gfx.glyph(lib_glyph(&k).0, ir, 15.0, crate::libs::lib_color(&k, t));
                 }
+                Loc::Folder(ref p) if fmcore::phone::is(p) && fmcore::phone::parent(p).is_none() => self.gfx.glyph(0xE8EA, ir, 15.0, t.text2),
                 Loc::Folder(ref p) if p.parent().is_none() && self.is_disc(p) => ficons::disc(&self.gfx, t, ir),
                 Loc::Folder(ref p) if p.parent().is_none() => ficons::draw(&self.gfx, t, Kind::Drive, ir),
                 _ => ficons::draw(&self.gfx, t, Kind::Folder, ir),
@@ -855,7 +856,7 @@ impl App {
 
     fn crumbs(&self) -> Vec<(String, Loc)> {
         let loc = &self.pane().loc;
-        if let Some(v) = lib_crumbs(loc) {
+        if let Some(v) = lib_crumbs(loc).or_else(|| phone_crumbs(loc)) {
             return v;
         }
         let mut v = vec![];
@@ -2023,6 +2024,15 @@ impl App {
 
     /// Drive image: a slab with a lighter top face and a status light.
     pub(crate) fn drive_slab(&mut self, ix: f32, iy: f32, root: &str, kind: &str, t: &Theme) {
+        if kind == "phone" {
+            // a phone standing where the disk lies: frame, lit screen, its home line
+            let b = Rect::new(ix + 10.5, iy - 3.0, 19.0, 33.0);
+            self.gfx.fill_round(b, 4.5, t.page_stroke.mix(t.text2, 0.25));
+            self.gfx.fill_round(b.inset(1.0, 1.0), 3.8, t.page.mix(t.page_stroke, 0.35));
+            self.gfx.fill_round(b.inset(2.6, 3.4), 2.0, t.page.mix(t.accent, 0.55));
+            self.gfx.fill_round(Rect::new(b.cx() - 3.0, b.b() - 6.0, 6.0, 1.2), 0.6, t.page);
+            return;
+        }
         let body = Rect::new(ix, iy + 10.0, 40.0, 16.0);
         self.gfx.fill_round(Rect::new(ix + 2.0, iy + 4.0, 36.0, 12.0), 3.0, t.page_stroke.mix(t.page, 0.55));
         self.gfx.fill_round(body, 3.5, t.page_stroke.mix(t.text2, 0.25));
@@ -2471,7 +2481,7 @@ impl App {
                 }
             }
         }
-        let roots: Vec<std::path::PathBuf> = self.drives.iter().filter(|d| d.ready && d.kind != "cdrom").map(|d| std::path::PathBuf::from(&d.root)).collect();
+        let roots: Vec<std::path::PathBuf> = self.disks().iter().filter(|d| d.ready && d.kind != "cdrom").map(|d| std::path::PathBuf::from(&d.root)).collect();
         for r in &roots {
             walk(self, r, 0, &mut rows);
         }

@@ -404,6 +404,21 @@ impl App {
             self.search_marker(p, &path);
             return;
         }
+        // on a phone: folders go deeper, a file is copied to the temp folder and opened there
+        if fmcore::phone::is(&it.path) {
+            if it.is_dir {
+                let l = Loc::Folder(it.path.clone());
+                if new_tab { self.new_tab(l) } else { self.go(l) }
+            } else {
+                let p = it.path.clone();
+                self.toast("Opening...", "", false);
+                self.spawn(move || match fmcore::phone::fetch(&p) {
+                    Ok(p) => Msg::OpenTemp(p),
+                    Err(e) => Msg::ToastErr(e),
+                });
+            }
+            return;
+        }
         // inside an archive: folders go deeper, files are taken out to the temp folder and opened
         if let Loc::Archive(archive, _) = self.pane().loc.clone()
             && let Some(inside) = crate::arcview::inside_of(&archive, &it.path)
@@ -555,6 +570,19 @@ impl App {
         let sel = self.sel_items();
         let paths: Vec<PathBuf> = sel.iter().map(|i| i.path.clone()).collect();
         let dir = self.the_dir();
+        // on a phone: copy from it and paste into it; everything that changes or needs a real file stays off
+        let on_phone = dir.as_deref().is_some_and(fmcore::phone::is) || paths.iter().any(|p| fmcore::phone::is(p));
+        if on_phone
+            && matches!(
+                a,
+                Act::Cut | Act::Rename | Act::BatchRename | Act::Delete | Act::DeleteForGood | Act::NewFolder | Act::NewMenu | Act::NewDocument(..) | Act::Zip | Act::CompressDlg | Act::CompressRar | Act::ExtractTo | Act::ExtractHere | Act::MoveToMenu | Act::MoveOther | Act::Pin | Act::Properties | Act::OpenInExplorer | Act::Preview
+            )
+        {
+            return self.toast("On a phone, files can be opened and copied", "", false);
+        }
+        if matches!(a, Act::Paste | Act::PasteInto) && dir.as_deref().is_some_and(|d| fmcore::phone::is(d) && fmcore::phone::parts(d).len() < 2) {
+            return self.toast("Open the phone's storage first, then paste", "", false);
+        }
         // a DVD, a mounted ISO or a write-protected card: nothing is cut, renamed, deleted, made or pasted there
         // (the menus and the toolbar do not offer it; a key press says why)
         let into_dir = matches!(a, Act::Paste | Act::NewFolder | Act::NewDocument(..) | Act::NewMenu | Act::Zip)
@@ -954,7 +982,7 @@ impl App {
         let mut r = MItem::new("Close tabs to the right", 0xE711, Act::TabCloseRight);
         r.enabled = i + 1 < n;
         items.push(r);
-        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
     fn tab_act(&mut self, a: Act) {
@@ -1029,6 +1057,7 @@ impl App {
                 e.enabled = !self.recycle.is_empty() || self.pane().loc != Loc::RecycleBin;
                 items.push(e);
             }
+            Loc::Folder(p) if fmcore::phone::is(p) => {}
             Loc::Folder(p) => {
                 let is_drive = i >= side_n && i < side_n + self.drives.len();
                 if is_drive {
@@ -1055,7 +1084,7 @@ impl App {
             _ => {}
         }
         self.menu_side = Some(loc);
-        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
     fn side_act(&mut self, a: Act) {
@@ -2458,7 +2487,7 @@ impl App {
 
     pub fn crumbs_pub(&self) -> Vec<(String, Loc)> {
         let loc = &self.pane().loc;
-        if let Some(v) = lib_crumbs(loc) {
+        if let Some(v) = lib_crumbs(loc).or_else(|| phone_crumbs(loc)) {
             return v;
         }
         let mut v = vec![];
@@ -2499,7 +2528,9 @@ impl App {
         if self.pane().loc == Loc::Cleanup {
             return;
         }
-        let mut f = Field::new(&self.pane().loc.display());
+        // a phone's virtual path can be typed and pasted as it is
+        let at = self.pane().loc.path().filter(|p| fmcore::phone::is(p)).map(|p| p.display().to_string()).unwrap_or_else(|| self.pane().loc.display());
+        let mut f = Field::new(&at);
         f.select_all();
         self.path_edit = Some(f);
         self.search_focus = false;
@@ -2550,7 +2581,11 @@ impl App {
             return;
         }
         self.spawn(move || {
-            let mut v: Vec<String> = std::fs::read_dir(&parent)
+            let mut v: Vec<String> = if fmcore::phone::is(Path::new(&parent)) {
+                let l = fmcore::phone::list(Path::new(parent.trim_end_matches('\\'))).unwrap_or_default();
+                l.into_iter().filter(|e| e.is_dir && e.name.to_lowercase().starts_with(&prefix)).map(|e| e.name).collect()
+            } else {
+                std::fs::read_dir(&parent)
                 .map(|rd| {
                     rd.flatten()
                         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
@@ -2559,7 +2594,8 @@ impl App {
                         .take(400)
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+            };
             v.sort_by_key(|a| a.to_lowercase());
             v.truncate(8);
             Msg::PathSug { seq, items: v.into_iter().map(|n| format!("{parent}{n}")).collect() }
@@ -2595,7 +2631,11 @@ impl App {
         if looks_path || Path::new(&expanded).exists() {
             let p = if let Some(rest) = expanded.strip_prefix('~') { std::env::var("USERPROFILE").map(|h| format!("{h}{rest}")).unwrap_or(expanded.clone()) } else { expanded.clone() };
             let p = PathBuf::from(p);
-            if p.is_dir() {
+            if fmcore::phone::is(&p) {
+                if let Some(l) = special_loc(&p.to_string_lossy()) {
+                    self.go(l);
+                }
+            } else if p.is_dir() {
                 self.go(Loc::Folder(fmcore::util::abs(&p)));
             } else if p.is_file() {
                 if let Some(parent) = p.parent() {
@@ -2887,7 +2927,7 @@ impl App {
         self.sub = None;
         self.menu_gen += 1;
         self.menu_field = id;
-        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
     /// An entry of the text menu was picked.
@@ -3551,6 +3591,32 @@ impl App {
             }
         }
         let mut items = vec![];
+        // on a phone: open and copy, paste into the folder
+        let phone_dir = self.the_dir().filter(|d| fmcore::phone::is(d));
+        if phone_dir.is_some() || sel.first().is_some_and(|i| fmcore::phone::is(&i.path)) {
+            let on_item = !(bg || paths.is_empty());
+            if on_item {
+                let mut o = MItem::new("Open", 0xE8E5, Act::Open).keys("Enter");
+                o.bold = true;
+                items.push(o);
+                if sel.iter().all(|i| i.is_dir) {
+                    items.push(MItem::new("Open in new tab", 0xE8A7, Act::OpenNewTab).keys("Ctrl+Enter"));
+                }
+                // the phone itself and its storages are places, not files
+                if paths.iter().all(|p| fmcore::phone::parts(p).len() > 2) {
+                    items.push(MItem::new("Copy", 0xE8C8, Act::Copy).keys("Ctrl+C").sep());
+                }
+            } else {
+                if phone_dir.as_deref().is_some_and(|d| fmcore::phone::parts(d).len() > 1) {
+                    items.push(MItem::new("Paste", 0xE77F, Act::Paste).keys("Ctrl+V"));
+                }
+                items.push(MItem::new("Select all", 0xE8B3, Act::SelectAll).keys("Ctrl+A"));
+                items.push(MItem::new("Refresh", 0xE72C, Act::Refresh).keys("F5").sep());
+                self.pane_mut().sel.clear();
+            }
+            self.menu = Some(CtxMenu { x, y, items, paths: if on_item { paths } else { vec![] }, bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
+            return;
+        }
         // inside an archive: open and extract only (nothing there can be changed)
         if matches!(self.pane().loc, Loc::Archive(..)) {
             if !(bg || paths.is_empty()) {
@@ -3567,7 +3633,7 @@ impl App {
             if bgm {
                 self.pane_mut().sel.clear();
             }
-            self.menu = Some(CtxMenu { x, y, items, paths: if bgm { vec![] } else { paths }, bg: true, seq, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+            self.menu = Some(CtxMenu { x, y, items, paths: if bgm { vec![] } else { paths }, bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
             return;
         }
         if bg || paths.is_empty() {
@@ -3600,13 +3666,11 @@ impl App {
                 items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter").sep());
             }
             let _ = recycle;
-            self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+            self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
             return;
         }
+        // no "Open" and no "Preview" row: a double-click, Enter and Space do that (Sajjad, 2026-12-12)
         if sel.len() == 1 && sel[0].kind == crate::ficons::Kind::Drive {
-            let mut o = MItem::new("Open", 0xE8E5, Act::Open).keys("Enter");
-            o.bold = true;
-            items.push(o);
             items.push(MItem::new("Open in new tab", 0xE8A7, Act::OpenNewTab).keys("Ctrl+Enter"));
             items.push(explorer_item());
             items.push(pin_item(Some(&sel[0].path)));
@@ -3624,21 +3688,18 @@ impl App {
                 items.push(MItem::new("Clean up", crate::cleanup_page::BROOM, Act::Cleanup(crate::cleanup_page::Command::Drive)).sep());
             }
             items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter").sep());
-            self.menu = Some(CtxMenu { x, y, items, paths, bg: true, seq, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+            self.menu = Some(CtxMenu { x, y, items, paths, bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
             return;
         }
         if recycle {
             items.push(MItem::new("Restore", 0xE777, Act::Restore));
             items.push(MItem::new("Delete for good", 0xE74D, Act::DeleteForGood).keys("Delete"));
-            self.menu = Some(CtxMenu { x, y, items, paths, bg: true, seq, loading: false, shell: vec![], apps: vec![], at: Instant::now() });
+            self.menu = Some(CtxMenu { x, y, items, paths, bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
             return;
         }
         let one = sel.len() == 1;
         // on a DVD / mounted ISO only reading actions are offered (Cut, Rename and Delete are dimmed in the strip)
         let ro = paths.iter().any(|p| self.read_only_at(p));
-        let mut o = MItem::new("Open", 0xE8E5, Act::Open).keys("Enter");
-        o.bold = true;
-        items.push(o);
         // programs and scripts: Run as administrator at the top, not in More options (Sajjad, 2026-11-23)
         if one && !sel[0].is_dir && matches!(sel[0].ext().as_str(), "exe" | "bat" | "cmd" | "com" | "msi") {
             items.push(MItem::new("Run as administrator", 0xEA18, Act::RunAsAdmin));
@@ -3656,7 +3717,6 @@ impl App {
         if one && (self.pane().searching() || matches!(self.pane().loc, Loc::Lib(..))) {
             items.push(MItem::new("Open file location", 0xE838, Act::OpenLocation));
         }
-        items.push(MItem::new("Preview", 0xE7B3, Act::Preview).keys("Space"));
         // one archive, or several parts of one multi-part set (extracted once, as one set)
         let one_set = !sel.is_empty() && sel.iter().all(|i| i.is_archive()) && {
             let first = |p: &std::path::Path| fmcore::archive::volumes::first_volume(p).unwrap_or_else(|| p.to_path_buf());
@@ -3682,20 +3742,22 @@ impl App {
             p.enabled = !crate::dnd::clipboard_files().0.is_empty();
             items.push(p);
         }
+        // the less used entries open "More options" (Sajjad, 2026-12-12)
+        let mut more = vec![];
         if !one_set && !ro {
-            items.push(MItem::new("Compress to zip", 0xF012, Act::Zip));
+            more.push(MItem::new("Compress to zip", 0xF012, Act::Zip));
         }
         if !ro {
-            items.push(MItem::new("Compress...", 0xF012, Act::CompressDlg));
+            more.push(MItem::new("Compress...", 0xF012, Act::CompressDlg));
         }
         if one && sel[0].is_dir {
-            items.push(pin_item(Some(&sel[0].path)));
+            more.push(pin_item(Some(&sel[0].path)));
         }
         // Windows' own "Create shortcut" / "Pin to Start" only half work outside File Explorer: our own entries
         if one && lib_tile_id(&sel[0].path).is_none() {
-            items.push(MItem::new("Create shortcut", 0xE71B, Act::CreateShortcut));
+            more.push(MItem::new("Create shortcut", 0xE71B, Act::CreateShortcut));
             let on_start = fmcore::startmenu::find(&sel[0].path).is_some();
-            items.push(MItem::new(if on_start { "Remove from Start menu" } else { "Add to Start menu" }, 0xECA5, Act::StartMenu));
+            more.push(MItem::new(if on_start { "Remove from Start menu" } else { "Add to Start menu" }, 0xECA5, Act::StartMenu));
         }
         // folders: into a library, or (inside one) out of it
         if sel.iter().all(|i| i.is_dir) {
@@ -3711,7 +3773,7 @@ impl App {
         mo.sub = true;
         items.push(mo);
         items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter"));
-        self.menu = Some(CtxMenu { x, y, items, paths: paths.clone(), bg: false, seq, loading: true, shell: vec![], apps: vec![], at: Instant::now() });
+        self.menu = Some(CtxMenu { x, y, items, paths: paths.clone(), bg: false, seq, loading: true, shell: vec![], apps: vec![], more, at: Instant::now() });
         // the shell's own items and the file's apps load in the background while the menu opens
         let ext = if one && !sel[0].is_dir { Some(sel[0].ext()) } else { None };
         // read in a short-lived wfm.exe: the shell extensions it loads never stay in this window's memory
@@ -3949,7 +4011,7 @@ impl App {
                         v.push(m);
                     }
                 }
-                for d in self.drives.iter().filter(|d| d.ready && !d.read_only) {
+                for d in self.disks().iter().filter(|d| d.ready && !d.read_only) {
                     let mut m = MItem::new(&crate::drives::drive_name(d), 0xEDA2, Act::None);
                     m.shell = Some(d.root.clone());
                     v.push(m);
@@ -4086,7 +4148,7 @@ impl App {
                     self.toast_err(&e);
                 }
             }
-            DropKind::More if matches!(it.act, Act::CompressRar) => self.act(Act::CompressRar),
+            DropKind::More if it.act != Act::None => self.act(it.act),
             DropKind::OpenWith | DropKind::More => {
                 if let Some(verb) = it.shell.clone() {
                     // a shell entry (Open in Terminal, Open with VS Code, Send to ...), run in wfm.exe
@@ -5246,16 +5308,11 @@ fn app_like(text: &str) -> bool {
     t.starts_with("open") || t.contains(" with ") || t.contains(" in ") || t.starts_with("git ") || t.contains("chatgpt") || t.contains("claude") || t.contains("terminal")
 }
 
-/// "More options ›": the shell's other verbs (Print, Edit, Restore previous versions ...) and its submenus
-/// (Send to, 7-Zip ...), loaded with the menu.
+/// "More options ›": our own less used entries (Compress, Pin, shortcuts), there at once, then the shell's other
+/// verbs (Print, Edit, Restore previous versions ...) and its submenus (Send to, 7-Zip ...), loaded with the menu.
 pub fn more_items(m: &CtxMenu) -> Vec<MItem> {
-    if m.loading {
-        let mut l = MItem::new("Loading\u{2026}", 0, Act::None);
-        l.enabled = false;
-        return vec![l];
-    }
-    let mut v = shell_rows(m, true);
-    // WinRAR's own Add window, first, when WinRAR is installed and the items are real files (not inside an archive)
+    let (mut v, rest): (Vec<MItem>, Vec<MItem>) = m.more.iter().cloned().partition(|i| matches!(i.act, Act::Zip | Act::CompressDlg));
+    // WinRAR's own Add window, when WinRAR is installed and the items are real files (not inside an archive)
     if !m.bg
         && m.paths.first().is_some_and(|p| p.exists())
         && let Some(exe) = fmcore::zip::winrar_exe()
@@ -5263,10 +5320,21 @@ pub fn more_items(m: &CtxMenu) -> Vec<MItem> {
         static ICON: std::sync::OnceLock<Option<std::sync::Arc<fmcore::menu::Icon>>> = std::sync::OnceLock::new();
         let mut it = MItem::new("Compress to RAR...", 0xF012, Act::CompressRar);
         it.icon = ICON.get_or_init(|| fmcore::menu::extract_icon(&exe.to_string_lossy(), 0, 32).map(std::sync::Arc::new)).clone();
-        if let Some(f) = v.first_mut() {
-            f.sep = true;
+        v.push(it);
+    }
+    let shell = if m.loading {
+        let mut l = MItem::new("Loading\u{2026}", 0, Act::None);
+        l.enabled = false;
+        vec![l]
+    } else {
+        shell_rows(m, true)
+    };
+    // one line between the groups
+    for mut group in [rest, shell] {
+        if let Some(f) = group.first_mut() {
+            f.sep = !v.is_empty();
         }
-        v.insert(0, it);
+        v.append(&mut group);
     }
     if v.is_empty() {
         let mut n = MItem::new("Nothing more for this item", 0, Act::None);

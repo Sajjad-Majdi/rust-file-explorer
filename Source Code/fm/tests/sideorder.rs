@@ -37,7 +37,7 @@ fn order_on_disk() {
     o.move_item("drives", &drives, 2, 0);
     o.save().unwrap();
     let back = SideOrder::load();
-    assert_eq!(back.group_order(), vec!["libraries", "drives", "pinned", "recent"]);
+    assert_eq!(back.group_order(), vec!["libraries", "drives", "pinned", "recent", "frequent"]);
     assert_eq!(back.drives, v(&["E:", "C:", "D:", "F:"]));
     assert_eq!(fmcore::pins::config()["ui"]["theme"], 2);
 

@@ -5,7 +5,8 @@ A small, fast replacement for the Windows File Explorer, written in Rust with pl
 - **Rust File Explorer** (`RustFileExplorer.exe`): a file manager with instant search as you type (through
   [Everything](https://www.voidtools.com/), if installed), folder sizes, quick preview with Space, tabs, split view,
   a copy queue with pause and Undo, batch rename, the normal Windows right-click menu, and Libraries: Videos, Music,
-  Pictures or your own file types gathered from the whole PC like virtual drives.
+  Pictures or your own file types gathered from the whole PC like virtual drives. A phone connected by USB shows up
+  beside the drives.
 
 It follows the Windows light/dark theme and accent color, and every action is also available from a command line
 (`wfm`, JSON output), so scripts and AI agents can use it without the window.
