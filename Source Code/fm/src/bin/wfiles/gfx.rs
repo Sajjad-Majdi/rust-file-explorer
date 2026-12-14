@@ -558,7 +558,7 @@ impl Gfx {
         }
     }
 
-    /// Circular ring gauge (12 o'clock clockwise sweep) for sidebar drive usage.
+    /// A circle's line, filled clockwise from 12 o'clock up to `frac` (the rim of a drive's round badge).
     pub fn ring(&self, cx: f32, cy: f32, r: f32, frac: f32, stroke_w: f32, track: C, fill: C) {
         let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
         unsafe {

@@ -168,21 +168,21 @@ impl ColId {
     pub fn default_width(self) -> f32 {
         match self {
             ColId::Name => 280.0,
-            ColId::DateModified => 150.0,
-            ColId::Type => 130.0,
-            ColId::Size => 92.0,
-            ColId::DateCreated => 150.0,
-            ColId::Title => 180.0,
-            ColId::Artist => 155.0,
-            ColId::Album => 155.0,
-            ColId::AlbumArtist => 140.0,
-            ColId::Track => 48.0,
-            ColId::Duration => 78.0,
+            ColId::DateModified => 136.0,
+            ColId::Type => 120.0,
+            ColId::Size => 84.0,
+            ColId::DateCreated => 136.0,
+            ColId::Title => 140.0,
+            ColId::Artist => 120.0,
+            ColId::Album => 130.0,
+            ColId::AlbumArtist => 120.0,
+            ColId::Track => 44.0,
+            ColId::Duration => 66.0,
             ColId::Genre => 110.0,
             ColId::Year => 64.0,
             ColId::Bitrate => 88.0,
-            ColId::Dimensions => 118.0,
-            ColId::DateTaken => 150.0,
+            ColId::Dimensions => 100.0,
+            ColId::DateTaken => 136.0,
             ColId::CameraModel => 135.0,
             ColId::Authors => 150.0,
             ColId::Pages => 68.0,
@@ -194,8 +194,25 @@ impl ColId {
     pub fn min_width(self) -> f32 {
         match self {
             ColId::Name => crate::look::NAME_MIN,
-            ColId::Track | ColId::Year | ColId::Pages => 44.0,
+            ColId::Track | ColId::Year | ColId::Pages => 36.0,
             _ => crate::look::COL_MIN,
+        }
+    }
+
+    pub fn max_width(self) -> f32 {
+        if self == ColId::Name { crate::look::NAME_MAX } else { crate::look::COL_MAX }
+    }
+
+    /// The longest value a right-aligned column normally shows: its numbers stand in a block this wide at the left of
+    /// the column, so a wider column gives room on their right. (Windows' digits all have one width.)
+    pub fn widest(self) -> &'static str {
+        match self {
+            ColId::Size => "1023 bytes",
+            ColId::Track => "88",
+            ColId::Duration => "88:88:88",
+            ColId::Year | ColId::Pages => "8888",
+            ColId::Bitrate => "8888kbps",
+            _ => "",
         }
     }
 
@@ -209,6 +226,171 @@ impl ColId {
         }
         Self::EXTRA.get((v - 1) as usize).copied()
     }
+}
+
+// ------------------------------------------------------------------ widths and places
+
+/// Space between two columns; the divider stands in its middle.
+pub const COL_GAP: f32 = 24.0;
+/// Space left of the first column.
+const COL_LEAD: f32 = 10.0;
+/// Name gives way to a narrower window down to this, then the list scrolls sideways.
+const NAME_FLOOR: f32 = 280.0;
+
+/// The kinds of list that keep their own column widths: folders (and search results), the Recycle Bin, a library's
+/// list of folders, and the five library profiles.
+pub const VIEWS: [&str; 8] = ["folder", "bin", "lib_list", "general", "music", "videos", "pictures", "documents"];
+
+/// Name's width once it or any other column was sized by hand: `w` in a list with `room` for columns. A wider or
+/// narrower window goes to Name alone, never under `floor`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NameW {
+    pub w: f32,
+    pub room: f32,
+    pub floor: f32,
+}
+
+/// The column widths of one kind of view. Columns never sized keep their default; until the first change Name takes
+/// what the list has left, but for some free space on the right of the last column, so a column can be made wider
+/// before the list has to scroll.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColView {
+    pub w: HashMap<ColId, f32>,
+    pub name: Option<NameW>,
+}
+
+/// One column's place: (column, left edge from the list's left side, width).
+pub type Cell = (ColId, f32, f32);
+
+fn room(width: f32) -> f32 {
+    width - COL_LEAD - COL_GAP
+}
+
+impl ColView {
+    pub fn new(view: &str) -> ColView {
+        // the Recycle Bin shows where an item came from in the Type column: a path
+        let w = if view == "bin" { HashMap::from([(ColId::Type, 220.0)]) } else { HashMap::new() };
+        ColView { w, name: None }
+    }
+
+    fn col_w(&self, c: ColId) -> f32 {
+        self.w.get(&c).copied().unwrap_or(c.default_width())
+    }
+
+    /// The room all columns but Name take, with the gap before each.
+    fn others(&self, cols: &[ColId]) -> f32 {
+        cols.iter().skip(1).map(|&c| self.col_w(c) + COL_GAP).sum()
+    }
+
+    /// Name's width in a list `width` wide.
+    pub fn name_w(&self, cols: &[ColId], width: f32) -> f32 {
+        match self.name {
+            None => {
+                let left = room(width) - self.others(cols);
+                (left - ((left - 360.0) / 2.0).clamp(0.0, 160.0)).floor().max(NAME_FLOOR)
+            }
+            Some(n) => (n.w + room(width) - n.room).max(n.floor),
+        }
+    }
+
+    /// Every column's place (not scrolled) and the width of them all.
+    pub fn lay(&self, cols: &[ColId], width: f32) -> (Vec<Cell>, f32) {
+        let mut x = COL_LEAD;
+        let cells = cols
+            .iter()
+            .map(|&c| {
+                let w = if c == ColId::Name { self.name_w(cols, width) } else { self.col_w(c) };
+                let cell = (c, x, w);
+                x += w + COL_GAP;
+                cell
+            })
+            .collect();
+        (cells, x)
+    }
+
+    /// Set one width. Only the columns right of it move: Name keeps the width it has now.
+    pub fn set_w(&mut self, cols: &[ColId], width: f32, c: ColId, w: f32) {
+        let w = w.clamp(c.min_width(), c.max_width());
+        let (now, o) = (self.name_w(cols, width), self.others(cols));
+        let name = if c == ColId::Name { w } else { now };
+        if c == ColId::Name || self.name.is_none() {
+            // wider than the list: that is its width until the window has room for all of them
+            let over = name + o > room(width);
+            let floor = if over && c == ColId::Name { name } else { name.min(NAME_FLOOR) };
+            self.name = Some(NameW { w: name, room: room(width).max(name + o), floor });
+        }
+        if c != ColId::Name {
+            self.w.insert(c, w);
+        }
+    }
+
+    /// A column was added: what does not fit any more comes out of Name, as far as Name can give it.
+    pub fn make_room(&mut self, cols: &[ColId], width: f32) {
+        let name = self.name_w(cols, width);
+        let over = name + self.others(cols) - room(width);
+        if let Some(n) = self.name.as_mut()
+            && over > 0.0
+            && name > NAME_FLOOR
+        {
+            let w = (name - over).max(NAME_FLOOR);
+            *n = NameW { w, room: room(width), floor: NAME_FLOOR };
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let r = |x: f32| (x as f64 * 100.0).round() / 100.0;
+        let mut m: serde_json::Map<String, serde_json::Value> = self.w.iter().map(|(c, w)| (c.key().to_string(), r(*w).into())).collect();
+        if let Some(n) = self.name {
+            m.insert("name".into(), serde_json::json!([r(n.w), r(n.room), r(n.floor)]));
+        }
+        m.into()
+    }
+
+    pub fn from_json(view: &str, v: &serde_json::Value) -> ColView {
+        let mut out = ColView::new(view);
+        for (k, x) in v.as_object().into_iter().flatten() {
+            let Some(c) = ColId::from_key(k) else { continue };
+            if c == ColId::Name {
+                let n: Vec<f32> = x.as_array().into_iter().flatten().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                if let [w, room, floor] = n[..] {
+                    let w = w.clamp(c.min_width(), c.max_width());
+                    out.name = Some(NameW { w, room: room.clamp(0.0, 20000.0), floor: floor.clamp(c.min_width(), w) });
+                }
+            } else if let Some(w) = x.as_f64() {
+                out.w.insert(c, (w as f32).clamp(c.min_width(), c.max_width()));
+            }
+        }
+        out
+    }
+}
+
+/// The block a right-aligned column's numbers (and its title) stand in: as wide as its longest value or its title,
+/// from the column's left edge; a narrower column is the block itself.
+pub fn num_block(col_w: f32, title_w: f32, widest_w: f32) -> f32 {
+    title_w.max(widest_w).ceil().min(col_w)
+}
+
+/// The order while the header of `col` is dragged with its left edge at `left`: it changes place with a neighbour once
+/// its own leading edge passes that neighbour's middle. Name stays first. None: nothing changes.
+pub fn reorder(cells: &[Cell], col: ColId, left: f32) -> Option<Vec<ColId>> {
+    let i = cells.iter().position(|c| c.0 == col).filter(|i| *i > 0)?;
+    let right = left + cells[i].2;
+    let mid = |j: usize| cells[j].1 + cells[j].2 / 2.0;
+    let mut j = i;
+    while j + 1 < cells.len() && right > mid(j + 1) {
+        j += 1;
+    }
+    if j == i {
+        while j > 1 && left < mid(j - 1) {
+            j -= 1;
+        }
+    }
+    (j != i).then(|| {
+        let mut out: Vec<ColId> = cells.iter().map(|c| c.0).collect();
+        out.remove(i);
+        out.insert(j, col);
+        out
+    })
 }
 
 /// Default columns for a library profile (when viewing its files, before user customization).
@@ -445,6 +627,119 @@ impl ColChooser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FOUR: [ColId; 4] = [ColId::Name, ColId::DateModified, ColId::Type, ColId::Size];
+
+    fn edge(c: &Cell) -> f32 {
+        c.1 + c.2 + COL_GAP / 2.0
+    }
+
+    #[test]
+    fn a_dragged_edge_follows_the_mouse_and_left_columns_stay() {
+        let mut v = ColView::new("folder");
+        let (a, total) = v.lay(&FOUR, 1200.0);
+        // untouched: some free space on the right, none of it in a narrow list
+        assert_eq!(total, 1040.0);
+        assert_eq!(v.lay(&FOUR, 760.0).1, 760.0);
+        // every column's edge, wider and narrower, step by step as the pointer moves
+        for c in FOUR {
+            let i = FOUR.iter().position(|x| *x == c).unwrap();
+            for d in [1.0, 7.0, 40.0, 13.0, -9.0, -20.0] {
+                let mut w = v.clone();
+                let (b, _) = w.lay(&FOUR, 1200.0);
+                w.set_w(&FOUR, 1200.0, c, b[i].2 + d * 0.5);
+                w.set_w(&FOUR, 1200.0, c, b[i].2 + d);
+                let (n, _) = w.lay(&FOUR, 1200.0);
+                assert!((edge(&n[i]) - edge(&b[i]) - d).abs() < 0.01, "{c:?} {d}");
+                assert_eq!(n[..i], b[..i], "left of {c:?}");
+                for j in i + 1..4 {
+                    assert!((n[j].1 - b[j].1 - d).abs() < 0.01 && n[j].2 == b[j].2, "right of {c:?}");
+                }
+            }
+        }
+        // free space stays on the right of the last column
+        v.set_w(&FOUR, 1200.0, ColId::Type, 60.0);
+        let (n, total) = v.lay(&FOUR, 1200.0);
+        assert_eq!((n[0], n[1]), (a[0], a[1]));
+        assert_eq!(total, 980.0);
+        // and a column wider than the list scrolls: Name does not give way
+        v.set_w(&FOUR, 1200.0, ColId::Type, 400.0);
+        let (n, total) = v.lay(&FOUR, 1200.0);
+        assert_eq!(n[0], a[0]);
+        assert_eq!(total, 1320.0);
+    }
+
+    #[test]
+    fn a_window_resize_goes_to_name_alone() {
+        let mut v = ColView::new("folder");
+        v.set_w(&FOUR, 1200.0, ColId::Size, 60.0);
+        let (a, t0) = v.lay(&FOUR, 1200.0);
+        let (b, t1) = v.lay(&FOUR, 1350.0);
+        assert_eq!(b[0].2, a[0].2 + 150.0);
+        assert_eq!(t1 - t0, 150.0);
+        for i in 1..4 {
+            assert_eq!(b[i].2, a[i].2);
+        }
+        // down to its floor, then the list scrolls
+        assert_eq!(v.lay(&FOUR, 500.0).0[0].2, NAME_FLOOR);
+        assert!(v.lay(&FOUR, 500.0).1 > 500.0);
+        // Name made narrower by hand: free space on the right, and the window still goes to Name
+        v.set_w(&FOUR, 1200.0, ColId::Name, 200.0);
+        assert_eq!(v.lay(&FOUR, 1200.0).0[0].2, 200.0);
+        assert_eq!(v.lay(&FOUR, 1250.0).0[0].2, 250.0);
+        assert_eq!(v.lay(&FOUR, 1100.0).0[0].2, 200.0);
+        // Name made wider than a narrow list (a split pane): it keeps that width there, and fits a wide window
+        v.set_w(&FOUR, 600.0, ColId::Name, 420.0);
+        assert_eq!(v.lay(&FOUR, 600.0).0[0].2, 420.0);
+        assert_eq!(v.lay(&FOUR, 1200.0).1, 1200.0);
+    }
+
+    #[test]
+    fn added_columns_take_their_room_from_name() {
+        let three = [ColId::Name, ColId::DateModified, ColId::Size];
+        let mut v = ColView::new("folder");
+        v.set_w(&three, 1000.0, ColId::Size, 84.0);
+        let name = v.name_w(&three, 1000.0);
+        // it fits into the free space
+        v.make_room(&FOUR, 1000.0);
+        assert_eq!(v.name_w(&FOUR, 1000.0), name);
+        // it does not
+        v.set_w(&three, 1000.0, ColId::Size, 244.0);
+        assert_eq!(v.name_w(&three, 1000.0), name);
+        v.make_room(&FOUR, 1000.0);
+        assert!(v.name_w(&FOUR, 1000.0) < name);
+        assert_eq!(v.lay(&FOUR, 1000.0).1, 1000.0);
+    }
+
+    #[test]
+    fn numbers_stand_in_a_block_at_the_left_of_their_column() {
+        // the block is as wide as the longest value or the title, however wide the column is
+        assert_eq!(num_block(84.0, 22.0, 57.4), 58.0);
+        assert_eq!(num_block(300.0, 22.0, 57.4), 58.0);
+        assert_eq!(num_block(300.0, 70.0, 57.4), 70.0);
+        // a column narrower than that is the block itself
+        assert_eq!(num_block(40.0, 22.0, 57.4), 40.0);
+        for &c in ColId::EXTRA {
+            assert_eq!(c.right_aligned(), !c.widest().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dragged_header_changes_places_once_and_name_stays_first() {
+        let v = ColView::new("folder");
+        let (c, _) = v.lay(&FOUR, 1200.0);
+        assert_eq!(reorder(&c, ColId::Name, 600.0), None);
+        assert_eq!(reorder(&c, ColId::DateModified, c[1].1 + 5.0), None);
+        // past the middle of Type
+        let left = c[2].1 + c[2].2 / 2.0 - c[1].2 + 1.0;
+        let o = reorder(&c, ColId::DateModified, left).unwrap();
+        assert_eq!(o, [ColId::Name, ColId::Type, ColId::DateModified, ColId::Size]);
+        // it stays there with the pointer at the same place (no flicker)
+        assert_eq!(reorder(&v.lay(&o, 1200.0).0, ColId::DateModified, left), None);
+        // and all the way: last, or first after Name
+        assert_eq!(reorder(&c, ColId::DateModified, 5000.0).unwrap()[3], ColId::DateModified);
+        assert_eq!(reorder(&c, ColId::Size, -5000.0).unwrap()[..2], [ColId::Name, ColId::Size]);
+    }
 
     #[test]
     fn column_keys_round_trip_and_profiles_adapt() {

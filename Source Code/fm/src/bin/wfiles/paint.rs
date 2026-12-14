@@ -304,6 +304,17 @@ pub struct ColSlot {
     pub cell_x: f32,
     /// total width of the column cell (for header button & right-edge resize divider)
     pub cell_w: f32,
+    /// opacity: a column that was just added fades in, a removed one fades out
+    pub a: f32,
+    /// removed: only drawn until it is gone
+    pub gone: bool,
+}
+
+impl ColSlot {
+    /// The divider right of the column: the middle of the gap.
+    pub fn edge(&self) -> f32 {
+        self.cell_x + self.cell_w + crate::cols::COL_GAP / 2.0
+    }
 }
 
 /// Complete Details-view column layout for one pane.
@@ -316,6 +327,8 @@ pub struct ColLayout {
     pub max_hscroll: f32,
     /// clamped horizontal scroll offset actually applied
     pub hscroll: f32,
+    /// total width and scroll offset as drawn now (they glide with the columns): for the scroll bar
+    pub bar: (f32, f32),
 }
 
 impl ColLayout {
@@ -324,55 +337,74 @@ impl ColLayout {
     }
 }
 
-/// Lay out all active Details columns left-to-right (just like Windows Explorer), so EVERY column
-/// (column 1, 2, 3, ...) has its own independent width and a right-edge resize divider.
+/// Lay out all active Details columns left to right, as in Windows Explorer: every column has its own width and a
+/// divider on its right, free space stays right of the last one (`ColView::lay`). While columns glide, the places
+/// they are drawn at now.
 pub fn col_layout(a: &App, p: usize, r: Rect, isz: f32) -> ColLayout {
     use crate::cols::ColId;
-    let cols = a.pane_cols(p);
-    let bin = a.tab().panes.get(p).is_some_and(|pn| pn.loc == Loc::RecycleBin);
-    let gap = 12.0;
-    let icon_pad = 10.0 + isz + 10.0;
-    let other_widths: Vec<(ColId, f32)> = cols
-        .iter()
-        .skip(1)
-        .map(|&c| {
-            let mut w = a.look.col_w(c);
-            if bin && c == ColId::Type {
-                w = w.max(220.0);
+    let (cells, total_w) = a.look.col_view(a.col_view_of(p)).lay(&a.pane_cols(p), r.w);
+    let want = a.tab().panes.get(p).map(|pn| pn.hscroll).unwrap_or(0.0).max(0.0);
+    let fit = (total_w - r.w).max(0.0);
+    // while a divider is held the view holds still: a column made narrower must not pull the list along
+    let max_hscroll = if a.cm.drag.is_some() { fit.max(want) } else { fit };
+    let hscroll = want.min(max_hscroll);
+    let mut bar = (total_w, hscroll);
+    let mut cells: Vec<(ColId, f32, f32, f32, bool)> = cells.into_iter().map(|(c, x, w)| (c, x - hscroll, w, 1.0, false)).collect();
+    if let Some((from, k)) = a.cm.gliding(a.tab().id, p) {
+        let mix = |x: f32, y: f32| x + (y - x) * k;
+        for c in &mut cells {
+            match from.cells.iter().find(|f| f.0 == c.0) {
+                Some(f) => (c.1, c.2, c.3) = (mix(f.1, c.1), mix(f.2, c.2), mix(f.3, 1.0)),
+                None => c.3 = k,
             }
-            (c, w)
+        }
+        let gone: Vec<_> = from.cells.iter().filter(|f| cells.iter().all(|c| c.0 != f.0)).map(|f| (f.0, f.1, f.2, f.3 * (1.0 - k), true)).collect();
+        cells.extend(gone);
+        bar = (mix(from.total, bar.0), mix(from.scroll, bar.1));
+    }
+    let icon = isz + 10.0;
+    let slots = cells
+        .into_iter()
+        .map(|(col, x, cell_w, a, gone)| {
+            let cell_x = r.x + x;
+            // Name's cell includes the icon
+            let (x, w) = if col == ColId::Name { (cell_x + icon, (cell_w - icon).max(40.0)) } else { (cell_x, cell_w) };
+            ColSlot { col, x, w, cell_x, cell_w, a, gone }
         })
         .collect();
-    let others_total: f32 = other_widths.iter().map(|(_, w)| *w + gap).sum();
-    let avail = (r.w - 20.0).max(0.0);
-    // If the user has not explicitly resized Name, fill remaining space cleanly down to its default width.
-    let name_cell_w = if let Some(&saved) = a.look.col_widths.get("name") {
-        saved
-    } else {
-        (avail - others_total).max(ColId::Name.default_width())
-    };
-    let total_w = 10.0 + name_cell_w + others_total + 12.0;
-    let max_hscroll = (total_w - r.w).max(0.0);
-    let hscroll = a.tab().panes.get(p).map(|pn| pn.hscroll).unwrap_or(0.0).clamp(0.0, max_hscroll);
-
-    let mut slots = Vec::with_capacity(cols.len());
-    let mut x = r.x + 10.0 - hscroll;
-    // Column 0: Name (cell includes icon + text)
-    let name_text_x = x + (icon_pad - 10.0);
-    let name_text_w = (name_cell_w - (icon_pad - 10.0)).max(40.0);
-    slots.push(ColSlot { col: ColId::Name, x: name_text_x, w: name_text_w, cell_x: x, cell_w: name_cell_w });
-    x += name_cell_w + gap;
-    for (c, w) in other_widths {
-        slots.push(ColSlot { col: c, x, w, cell_x: x, cell_w: w });
-        x += w + gap;
-    }
-    ColLayout { slots, total_w, max_hscroll, hscroll }
+    ColLayout { slots, total_w, max_hscroll, hscroll, bar }
 }
 
 impl App {
     pub fn hit(&mut self, r: Rect, h: Hit) {
         if !self.no_hits {
             self.hits.push((r, h));
+        }
+    }
+
+    /// `hit` for the part of r inside `area`.
+    fn hit_in(&mut self, r: Rect, area: Rect, h: Hit) {
+        let (x0, x1) = (r.x.max(area.x), r.r().min(area.r()));
+        if x1 > x0 {
+            self.hit(Rect::new(x0, r.y, x1 - x0, r.h), h);
+        }
+    }
+
+    /// x on a whole screen pixel (a thin line stays sharp).
+    fn snap(&self, x: f32) -> f32 {
+        let s = self.gfx.scale();
+        (x * s).round() / s
+    }
+
+    /// A column's title in its header cell `r`, with the sort arrow (Some(down)) after it. Over numbers it ends where
+    /// they end.
+    fn col_title(&mut self, p: usize, col: crate::cols::ColId, label: &str, r: Rect, arrow: Option<bool>, c: C) {
+        let room = r.w + 6.0 - if arrow.is_some() { 14.0 } else { 0.0 };
+        let lw = self.gfx.measure(label, Font::Ui, 12.0, 400).min(room.max(0.0));
+        let tx = if col.right_aligned() { (r.x + self.num_block(p, col, r.w) - lw).max(r.x) } else { r.x };
+        self.gfx.text(label, Rect::new(tx, r.y, lw + 2.0, r.h), Font::Ui, 12.0, 400, Align::Left, c);
+        if let Some(down) = arrow {
+            self.gfx.glyph(if down { 0xE70D } else { 0xE70E }, Rect::new(tx + lw + 6.0, r.y, 8.0, r.h), 8.0, c);
         }
     }
 
@@ -1635,49 +1667,49 @@ impl App {
             let rr = Rect::new(c.x + 6.0, c.y, c.w - 12.0, c.h);
             let layout = col_layout(self, p, rr, isz);
             self.tabs[cur].panes[p].hscroll = layout.hscroll;
-            let bin = self.tabs[cur].panes[p].loc == Loc::RecycleBin;
+            if self.cm.gliding(self.tabs[cur].id, p).is_some() {
+                self.anim();
+            }
             self.hit(c, Hit::HeaderBg(p));
             self.gfx.clip(Rect::new(c.x + 4.0, c.y, (c.w - 8.0).max(0.0), c.h));
+            let rest = |col: crate::cols::ColId| layout.slots.iter().find(|s| s.col == col).map(|s| s.cell_x);
+            let lifted = self.col_lifted(p, rest);
+            let side = crate::cols::COL_GAP / 2.0;
             for slot in &layout.slots {
-                use crate::cols::ColId;
-                let label: &str = match slot.col {
-                    ColId::DateModified if bin => "Date deleted",
-                    ColId::Type if bin => "Original location",
-                    ColId::Type if lib_list => match lib.as_ref().map(|l| l.noun().1) {
-                        Some("videos") => "Videos",
-                        Some("songs") => "Songs",
-                        Some("pictures") => "Pictures",
-                        _ => "Files",
-                    },
-                    other => other.label(),
-                };
-                let right = slot.col.right_aligned();
-                let cid = slot.col.to_u8();
-                let hr = Rect::new(slot.cell_x - 4.0, c.y + 4.0, slot.cell_w + 8.0, c.h - 8.0);
-                let vis_l = hr.x.max(c.x + 4.0);
-                let vis_r = hr.r().min(c.r() - 4.0);
-                if vis_r > vis_l {
-                    let h = Hit::Header(p, cid);
-                    self.gfx.fill_round(hr, R_SMALL, t.hover.a(t.hover.3 * self.hk(h)));
-                    self.gfx.fill_round(hr, R_SMALL, t.press.a(t.press.3 * self.pk(h) * 0.7));
-                    let lw = self.gfx.measure(label, Font::Ui, 12.0, 400).min(slot.cell_w);
-                    let tx = if right { slot.cell_x + slot.cell_w - lw } else { slot.cell_x };
-                    let arrow_x = if right { tx - 14.0 } else { tx + lw + 6.0 };
-                    self.gfx.text(label, Rect::new(tx, c.y, lw + 2.0, c.h), Font::Ui, 12.0, 400, Align::Left, t.text2);
-                    if sort_col == slot.col && !pane_searching && arrow_x + 8.0 < slot.cell_x + slot.cell_w + 6.0 {
-                        self.gfx.glyph(if desc { 0xE70D } else { 0xE70E }, Rect::new(arrow_x, c.y, 8.0, c.h), 8.0, t.text2);
-                    }
-                    self.hit(Rect::new(vis_l, hr.y, vis_r - vis_l, hr.h), h);
+                let label = self.col_label(p, slot.col);
+                let h = Hit::Header(p, slot.col.to_u8());
+                let hr = Rect::new(slot.cell_x - side + 4.0, c.y + 4.0, slot.cell_w + 2.0 * side - 8.0, c.h - 8.0);
+                self.gfx.fill_round(hr, R_SMALL, t.hover.a(t.hover.3 * self.hk(h)));
+                self.gfx.fill_round(hr, R_SMALL, t.press.a(t.press.3 * self.pk(h) * 0.7));
+                // the place of a column that is being moved: a soft accent bed, its title is on the pointer
+                let lk = lifted.filter(|l| l.0 == slot.col).map_or(0.0, |l| l.2);
+                self.gfx.fill_round(hr, R_SMALL, t.accent.a(0.12 * lk));
+                let arrow = (sort_col == slot.col && !pane_searching).then_some(desc);
+                self.col_title(p, slot.col, label, Rect::new(slot.cell_x, c.y, slot.cell_w, c.h), arrow, t.text2.a(t.text2.3 * slot.a * (1.0 - 0.75 * lk)));
+                if !slot.gone {
+                    self.hit_in(Rect::new(slot.cell_x - side, c.y, slot.cell_w + 2.0 * side, c.h), c, h);
                 }
-                // Right-edge resize divider for EVERY column (Name, col 2, col 3, ..., last column)
-                let ex = slot.cell_x + slot.cell_w + 5.5;
-                if ex >= c.x + 4.0 && ex <= c.r() - 2.0 {
-                    let eh = Hit::ColEdge(p, cid);
-                    let on = self.col_drag.map(|d| d.0 == slot.col).unwrap_or(false);
-                    let hk = if on { 1.0 } else { self.hk(eh) };
-                    self.gfx.fill(Rect::new(ex, c.y + 9.0, 1.0, c.h - 18.0), t.divider.mix(t.accent, hk));
-                    self.hit(Rect::new(ex - 4.0, c.y, 9.0, c.h), eh);
-                }
+            }
+            // the dividers over the headers: 16 px to grab around each, over the header's whole height
+            for slot in layout.slots.iter().filter(|s| !s.gone) {
+                let eh = Hit::ColEdge(p, slot.col.to_u8());
+                let on = self.cm.drag.as_ref().is_some_and(|d| d.pane == p && d.col == slot.col);
+                let hk = if on { 1.0 } else { self.hk(eh).max(self.pk(eh)) };
+                let (ex, w) = (self.snap(slot.edge()), 1.0 + hk);
+                let dy = 9.0 - 5.0 * hk;
+                self.gfx.fill(Rect::new(ex - 0.5 * hk, c.y + dy, w, c.h - dy - 1.0 - 8.0 * (1.0 - hk)), t.divider.mix(t.accent, hk).a(t.divider.3.max(hk) * slot.a));
+                self.hit_in(Rect::new(ex - 8.0, c.y, 16.0, c.h), c, eh);
+            }
+            // the title of a column on the move follows the pointer on its own little card
+            if let Some((col, x, k)) = lifted
+                && let Some(s) = layout.slots.iter().find(|s| s.col == col)
+            {
+                let hr = Rect::new(x - side + 4.0, c.y + 4.0 - k, s.cell_w + 2.0 * side - 8.0, c.h - 8.0);
+                self.gfx.shadow(hr, R_SMALL, 2.0 * k, 6.0 * k, 0.9 * k);
+                self.gfx.fill_round(hr, R_SMALL, t.card.a(k));
+                self.gfx.stroke_round(hr, R_SMALL, t.accent.a(0.7 * k), 1.0);
+                self.col_title(p, col, self.col_label(p, col), Rect::new(x, hr.y - 4.0, s.cell_w, c.h), (sort_col == col && !pane_searching).then_some(desc), t.text.a(t.text.3 * k));
+                self.anim();
             }
             self.gfx.unclip();
             self.gfx.fill(Rect::new(c.x + 6.0, c.b() - 1.0, c.w - 12.0, 1.0), t.divider);
@@ -1857,6 +1889,17 @@ impl App {
             let f = ((scroll - 4.0 - dy.abs()) / rh).floor().max(0.0) as usize;
             (f.min(n), (((scroll + list.h + dy.abs()) / rh).ceil() as usize + 1).min(n))
         };
+        // Details: the columns are the same for every row
+        let layout = if grid || pc { ColLayout::default() } else { col_layout(self, p, Rect::new(list.x + 6.0, list.y, list.w - 12.0, 32.0), isz) };
+        let req_keys: Vec<&'static str> = layout.slots.iter().filter_map(|s| s.col.prop_key()).collect();
+        let blocks: Vec<f32> = layout.slots.iter().map(|s| if s.col.right_aligned() { self.num_block(p, s.col, s.w) } else { s.w }).collect();
+        let date_w = self.date_w();
+        // a column on the move: a soft bed down the list shows where it stands now
+        if let Some((col, _, k)) = self.col_lifted(p, |_| Some(0.0))
+            && let Some(s) = layout.slots.iter().find(|s| s.col == col)
+        {
+            self.gfx.fill(Rect::new(s.cell_x - 8.0, list.y, s.cell_w + 16.0, list.h), t.accent.a(0.06 * k));
+        }
         let pl = if pc { Some(pc_lay(self, cur, p, list)) } else { None };
         if let Some(l) = pl {
             // section titles of the This PC page (a section with nothing in it has none), then the tabs
@@ -2004,7 +2047,6 @@ impl App {
             } else {
                 use crate::cols::ColId;
                 let rh = r.h;
-                let layout = col_layout(self, p, r, isz);
                 let (nx, nw) = layout.name();
                 let icon_x = layout.slots.first().map(|s| s.cell_x).unwrap_or(r.x + 10.0);
                 if icon_x + isz > r.x && icon_x < r.r() {
@@ -2026,15 +2068,13 @@ impl App {
                         self.gfx.text(&name, Rect::new(nx, r.y, nw, rh), Font::Ui, fs, 400, Align::Left, t.text);
                     }
                 }
-                let req_keys: Vec<&'static str> = layout.slots.iter().filter_map(|s| s.col.prop_key()).collect();
-                for slot in layout.slots.iter().skip(1) {
+                for (slot, &block) in layout.slots.iter().zip(&blocks).skip(1) {
                     if slot.x + slot.w <= r.x || slot.x >= r.r() {
                         continue;
                     }
-                    let align = if slot.col.right_aligned() { Align::Right } else { Align::Left };
                     let (val, col_c) = match slot.col {
                         ColId::DateModified => {
-                            let s = if it.kind == Kind::Drive { it.folder.clone() } else { fmt::date(it.modified, slot.w < 130.0) };
+                            let s = if it.kind == Kind::Drive { it.folder.clone() } else { fmt::date(it.modified, slot.w < date_w) };
                             (s, t.text2)
                         }
                         ColId::Type => {
@@ -2076,7 +2116,10 @@ impl App {
                         }
                     };
                     if !val.is_empty() {
-                        self.gfx.text(&val, Rect::new(slot.x, r.y, slot.w, rh), Font::Ui, fs2, 400, align, col_c);
+                        let right = slot.col.right_aligned();
+                        // numbers end together at the right of their block; a longer one than usual reaches past it
+                        let w = if right && val.len() > slot.col.widest().len() { (self.gfx.measure(&val, Font::Ui, fs2, 400) + 1.0).clamp(block, slot.w.max(block)) } else { block };
+                        self.gfx.text(&val, Rect::new(slot.x, r.y, w, rh), Font::Ui, fs2, 400, if right { Align::Right } else { Align::Left }, col_c.a(col_c.3 * slot.a));
                     }
                 }
             }
@@ -2108,19 +2151,25 @@ impl App {
             self.gfx.fill_round(Rect::new(track.r() - bw - 1.0, ty, bw, th), bw / 2.0, t.text3.a(0.45 + 0.25 * wk));
             self.hit(track, Hit::Scroll(p));
         }
-        // horizontal scrollbar in Details view when columns exceed the viewport width
-        if !grid && !pc {
-            let rr = Rect::new(list.x + 6.0, list.y, list.w - 12.0, 32.0);
-            let hl = col_layout(self, p, rr, isz);
-            if hl.max_hscroll > 0.5 {
-                let htrack = Rect::new(list.x + 6.0, list.b() - 8.0, (list.w - 20.0).max(0.0), 6.0);
-                let tw = (htrack.w * rr.w / hl.total_w).max(36.0).min(htrack.w);
-                let tx = htrack.x + (htrack.w - tw) * (hl.hscroll / hl.max_hscroll);
-                let wk = if self.hscroll_drag.is_some() { 1.0 } else { self.hk(Hit::HScroll(p)) };
-                let bh = 3.0 + 3.0 * wk;
-                self.gfx.fill_round(Rect::new(tx, htrack.b() - bh - 1.0, tw, bh), bh / 2.0, t.text3.a(0.45 + 0.25 * wk));
-                self.hit(htrack, Hit::HScroll(p));
+        // the held divider goes on as a thin line down the list (it fades in and out with the press)
+        for s in layout.slots.iter().filter(|s| !s.gone) {
+            let on = self.cm.drag.as_ref().is_some_and(|d| d.pane == p && d.col == s.col);
+            let k = if on && self.shooting { 1.0 } else { self.pk(Hit::ColEdge(p, s.col.to_u8())) };
+            if k > 0.0 {
+                self.gfx.fill(Rect::new(self.snap(s.edge()), list.y, 1.0, list.h), t.accent.a(0.6 * k));
             }
+        }
+        // horizontal scrollbar in Details view when columns exceed the viewport width; it fades in as they grow past it
+        let vw = list.w - 12.0;
+        let over = layout.bar.0 - vw;
+        if over > 0.5 {
+            let htrack = Rect::new(list.x + 6.0, list.b() - 8.0, (list.w - 20.0).max(0.0), 6.0);
+            let tw = (htrack.w * vw / layout.bar.0).max(36.0).min(htrack.w);
+            let tx = htrack.x + (htrack.w - tw) * (layout.bar.1 / over).clamp(0.0, 1.0);
+            let wk = if self.hscroll_drag.is_some() { 1.0 } else { self.hk(Hit::HScroll(p)) };
+            let bh = 3.0 + 3.0 * wk;
+            self.gfx.fill_round(Rect::new(tx, htrack.b() - bh - 1.0, tw, bh), bh / 2.0, t.text3.a((0.45 + 0.25 * wk) * (over / 10.0).min(1.0)));
+            self.hit(htrack, Hit::HScroll(p));
         }
         self.gfx.unclip();
     }

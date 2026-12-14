@@ -1,6 +1,6 @@
 //! Settings > Personalize: how the window looks. Kept in its own file, `look.json`, next to fm.json
 //! (%LOCALAPPDATA%\WinTools, or WFM_DATA_DIR). Every value applies live.
-use crate::cols::{self, ColId};
+use crate::cols::{self, ColId, ColView};
 use fmcore::libraries::LibProfile;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -56,8 +56,8 @@ pub const SIDE_MIN: f32 = 180.0;
 pub const PANEL_ALPHA: [f32; 4] = [1.0, 0.85, 0.75, 0.65];
 pub const SIDE_MAX: f32 = 380.0;
 /// column width limits; the Name column keeps at least NAME_MIN
-pub const COL_MIN: f32 = 56.0;
-pub const COL_MAX: f32 = 480.0;
+pub const COL_MIN: f32 = 48.0;
+pub const COL_MAX: f32 = 900.0;
 /// Grid view tile size (Quick settings slider): 1.0 = the standard 128 x 96 picture.
 pub const GRID_MIN: f32 = 0.5;
 pub const GRID_MAX: f32 = 3.0;
@@ -68,6 +68,7 @@ pub const LIST_MAX: f32 = 1.8;
 pub const GAP_MIN: f32 = 0.0;
 pub const GAP_MAX: f32 = 3.0;
 pub const NAME_MIN: f32 = 120.0;
+pub const NAME_MAX: f32 = 3000.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
@@ -118,12 +119,8 @@ pub struct Look {
     pub col_date: bool,
     pub col_size: bool,
     pub col_type: bool,
-    /// column widths (drag the header dividers; double-click fits)
-    pub w_date: f32,
-    pub w_size: f32,
-    pub w_type: f32,
-    /// custom widths per column key ("name", "date", "artist", ...)
-    pub col_widths: HashMap<String, f32>,
+    /// column widths per kind of view (`cols::VIEWS`; drag the header dividers, double-click fits)
+    pub col_views: HashMap<String, ColView>,
     /// custom column order for general folders (empty = legacy col_date/col_type/col_size)
     pub columns: Vec<String>,
     /// per-library-profile column overrides ("music", "videos", "pictures", "documents", "general")
@@ -183,10 +180,7 @@ impl Default for Look {
             col_date: true,
             col_size: true,
             col_type: false,
-            w_date: 150.0,
-            w_size: 92.0,
-            w_type: 130.0,
-            col_widths: HashMap::new(),
+            col_views: HashMap::new(),
             columns: vec![],
             lib_columns: HashMap::new(),
             start: "thispc".into(),
@@ -208,11 +202,36 @@ fn path() -> std::path::PathBuf {
     fmcore::util::data_dir().join("look.json")
 }
 
+/// The column widths per view. Files up to 2.6.0 had one width per column for every view ("col_widths", before that
+/// "width_date" ...): each view starts with those, but Name fills the list again.
+fn load_views(v: &Value) -> HashMap<String, ColView> {
+    if let Some(m) = v["col_views"].as_object() {
+        return m.iter().filter(|(k, _)| cols::VIEWS.contains(&k.as_str())).map(|(k, x)| (k.clone(), ColView::from_json(k, x))).collect();
+    }
+    let mut old = serde_json::Map::new();
+    for (key, k, def) in [("width_date", "date", 150.0), ("width_size", "size", 92.0), ("width_type", "type", 130.0)] {
+        if let Some(w) = v[key].as_f64().filter(|w| *w != def) {
+            old.insert(k.into(), w.into());
+        }
+    }
+    for (k, w) in v["col_widths"].as_object().into_iter().flatten().filter(|(k, _)| *k != "name") {
+        old.insert(k.clone(), w.clone());
+    }
+    if old.is_empty() {
+        return HashMap::new();
+    }
+    let old = Value::Object(old);
+    cols::VIEWS.iter().map(|k| (k.to_string(), ColView::from_json(k, &old))).collect()
+}
+
 impl Look {
     /// Read look.json; the theme falls back to the older fm.json "ui.theme".
     pub fn load() -> Look {
+        Look::from_json(&std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null))
+    }
+
+    pub fn from_json(v: &Value) -> Look {
         let d = Look::default();
-        let v: Value = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
         let u8_ = |k: &str, def: u8, max: u8| v[k].as_u64().map(|x| (x as u8).min(max)).unwrap_or(def);
         let b = |k: &str, def: bool| v[k].as_bool().unwrap_or(def);
         let theme = if v["theme"].is_u64() { u8_("theme", 0, 2) } else { fmcore::pins::config()["ui"]["theme"].as_u64().map(|x| (x as u8).min(2)).unwrap_or(0) };
@@ -252,22 +271,7 @@ impl Look {
             col_date: b("column_date", true),
             col_size: b("column_size", true),
             col_type: b("column_type", false),
-            w_date: v["width_date"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_date),
-            w_size: v["width_size"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_size),
-            w_type: v["width_type"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_type),
-            col_widths: v["col_widths"]
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, val)| {
-                            let c = ColId::from_key(k)?;
-                            let w = val.as_f64()? as f32;
-                            let max_w = if c == ColId::Name { 900.0 } else { COL_MAX };
-                            Some((c.key().to_string(), w.clamp(c.min_width(), max_w)))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            col_views: load_views(v),
             columns: v["columns"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -304,14 +308,14 @@ impl Look {
     pub fn to_json(&self) -> Value {
         // (a second object: one json! this big hits serde_json's macro recursion limit)
         let mut v = self.to_json_main();
-        let widths: serde_json::Map<String, Value> = self.col_widths.iter().map(|(k, w)| (k.clone(), json!(w.round()))).collect();
+        let views: serde_json::Map<String, Value> = self.col_views.iter().map(|(k, w)| (k.clone(), w.to_json())).collect();
         if let (Some(o), Value::Object(more)) = (
             v.as_object_mut(),
             json!({
                 "pc_frequent": self.pc_frequent,
                 "pc_tab": self.pc_tab,
                 "show_frequent": self.show_frequent,
-                "col_widths": widths,
+                "col_views": views,
                 "columns": self.columns,
                 "lib_columns": self.lib_columns,
             }),
@@ -321,27 +325,24 @@ impl Look {
         v
     }
 
-    pub fn col_w(&self, col: ColId) -> f32 {
-        if let Some(&w) = self.col_widths.get(col.key()) {
-            return w;
-        }
-        match col {
-            ColId::DateModified => self.w_date,
-            ColId::Size => self.w_size,
-            ColId::Type => self.w_type,
-            _ => col.default_width(),
-        }
+    /// The column widths of a kind of view (`cols::VIEWS`).
+    pub fn col_view(&self, view: &str) -> ColView {
+        self.col_views.get(view).cloned().unwrap_or_else(|| ColView::new(view))
     }
 
-    pub fn set_col_w(&mut self, col: ColId, w: f32) {
-        let max_w = if col == ColId::Name { 900.0 } else { COL_MAX };
-        let w = w.clamp(col.min_width(), max_w).round();
-        self.col_widths.insert(col.key().to_string(), w);
+    /// Show or hide one of a folder's plain columns (Settings > Columns), also once folders have their own list.
+    pub fn show_col(&mut self, col: ColId, on: bool) {
         match col {
-            ColId::DateModified => self.w_date = w,
-            ColId::Size => self.w_size = w,
-            ColId::Type => self.w_type = w,
+            ColId::DateModified => self.col_date = on,
+            ColId::Type => self.col_type = on,
+            ColId::Size => self.col_size = on,
             _ => {}
+        }
+        if !self.columns.is_empty() {
+            self.columns.retain(|k| k != col.key());
+            if on {
+                self.columns.push(col.key().to_string());
+            }
         }
     }
 
@@ -405,7 +406,6 @@ impl Look {
             "floating_sidebar": self.side_float, "sidebar_folded": self.side_folded,
             "pc_drives": self.pc_drives, "pc_libraries": self.pc_libs, "pc_pinned": self.pc_pinned, "pc_recent": self.pc_recent,
             "column_date": self.col_date, "column_size": self.col_size, "column_type": self.col_type,
-            "width_date": self.w_date.round(), "width_size": self.w_size.round(), "width_type": self.w_type.round(),
             "start": self.start, "last": self.last,
             "window": self.win, "tabs": self.tabs, "tab": self.tab_cur,
             "toolbar": if self.toolbar == 1 { "command" } else { "compact" }, "details_pane": self.details,
@@ -546,9 +546,9 @@ impl Look {
                     self.side_folded.push(val.to_string());
                 }
             }
-            "date" => self.col_date = on(val),
-            "size" => self.col_size = on(val),
-            "type" => self.col_type = on(val),
+            "date" => self.show_col(ColId::DateModified, on(val)),
+            "size" => self.show_col(ColId::Size, on(val)),
+            "type" => self.show_col(ColId::Type, on(val)),
             "start" => self.start = val.to_string(),
             "toolbar" => self.toolbar = match val { "compact" | "0" => 0, "command" | "command-bar" | "1" => 1, _ => return false },
             "details" | "details_pane" => self.details = on(val),
@@ -561,6 +561,52 @@ impl Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_widths_are_kept_per_view() {
+        let cs = [ColId::Name, ColId::DateModified, ColId::Size];
+        let mut l = Look::default();
+        for (view, w) in [("folder", 140.0), ("pictures", 60.5)] {
+            let mut c = l.col_view(view);
+            c.set_w(&cs, 1000.0, ColId::Size, w);
+            l.col_views.insert(view.into(), c);
+        }
+        let back = Look::from_json(&serde_json::from_str(&l.to_json().to_string()).unwrap());
+        assert_eq!(back.col_views, l.col_views);
+        assert_eq!(back.col_view("folder").w[&ColId::Size], 140.0);
+        assert_eq!(back.col_view("pictures").w[&ColId::Size], 60.5);
+        // the others never heard of it
+        assert_eq!(back.col_view("music"), ColView::new("music"));
+    }
+
+    #[test]
+    fn older_settings_files_still_load() {
+        // 2.6.0: one width per column for every view
+        let v = json!({"theme": 2, "width_date": 150, "width_size": 92, "col_widths": {"name": 500, "size": 200, "artist": 120, "nonsense": 3}, "columns": ["size", "date"]});
+        let l = Look::from_json(&v);
+        for view in cols::VIEWS {
+            let c = l.col_view(view);
+            assert_eq!((c.w[&ColId::Size], c.w[&ColId::Artist], c.name), (200.0, 120.0, None));
+            assert!(!c.w.contains_key(&ColId::DateModified));
+        }
+        assert_eq!(l.active_cols(None), [ColId::Name, ColId::Size, ColId::DateModified]);
+        // before that: three widths, the old defaults are not a choice
+        let l = Look::from_json(&json!({"theme": 0, "width_date": 150, "width_size": 110, "width_type": 130}));
+        assert_eq!(l.col_view("music").w, HashMap::from([(ColId::Size, 110.0)]));
+        assert!(Look::from_json(&json!({"theme": 0, "width_date": 150, "width_size": 92})).col_views.is_empty());
+        // broken values do no harm
+        let l = Look::from_json(&json!({"theme": 0, "col_views": {"folder": {"size": -5, "name": [1]}, "zzz": {"size": 70}, "bin": 3}}));
+        assert_eq!((l.col_view("folder").w[&ColId::Size], l.col_view("folder").name), (COL_MIN, None));
+        assert!(!l.col_views.contains_key("zzz"));
+    }
+
+    #[test]
+    fn settings_switches_work_with_an_own_column_list() {
+        let mut l = Look::default();
+        l.set_active_cols(None, vec![ColId::Name, ColId::Size, ColId::DateModified]);
+        assert!(l.set("type", "on") && l.set("size", "off"));
+        assert_eq!(l.active_cols(None), [ColId::Name, ColId::DateModified, ColId::Type]);
+    }
 
     #[test]
     fn toolbar_and_details_pane_are_kept() {

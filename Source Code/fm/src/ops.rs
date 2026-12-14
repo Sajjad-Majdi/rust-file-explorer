@@ -188,7 +188,7 @@ impl Ctx<'_> {
                     self.skip(src, &smd);
                     return Ok(());
                 }
-            } else if src_dir && dst_dir && !matches!(self.conflict, Conflict::KeepBoth | Conflict::Skip) {
+            } else if src_dir && dst_dir && self.conflict != Conflict::KeepBoth {
                 return self.merge(src, &dst);
             } else {
                 match self.conflict {

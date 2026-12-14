@@ -160,7 +160,15 @@ pub struct SideState {
     /// 0 the full sidebar .. 1 the icon rail: how far the sidebar has turned into the rail while it slides (its rows
     /// take the rail's heights and places, their text and headers fade, the rail's icons fade in)
     pub morph: f32,
+    /// how full each drive's round badge shows it (percent); a change runs along the rim
+    pub rim: HashMap<String, Follow>,
 }
+
+/// The round drive badge: its radius on a full row and on the rail, and its centre from a full row's left (on the
+/// middle line of the other rows' icons).
+const BADGE_R: f32 = 14.0;
+const BADGE_RAIL: f32 = 15.0;
+const BADGE_X: f32 = 18.0;
 
 fn gkey(rail: bool, g: Grp) -> String {
     format!("{}g:{}", if rail { "r" } else { "s" }, g.name())
@@ -645,6 +653,12 @@ impl App {
                         self.rail_row(rr, row.hit, t);
                         self.gfx.pop_layer();
                     }
+                    // a drive's badge is the same thing in both: it travels, neither fades
+                    if let Hit::Side(i) = row.hit
+                        && let Some(d) = i.checked_sub(self.side.len()).and_then(|i| self.drives.get(i)).cloned()
+                    {
+                        self.drive_badge(&d, r.x + lerp(BADGE_X, 20.0), r.cy() - k, lerp(BADGE_R, BADGE_RAIL), t);
+                    }
                     continue;
                 }
                 if self.side_row(r, row.hit, fs, t) && !folding {
@@ -802,25 +816,12 @@ impl App {
                 let sel = self.side_selected(&loc);
                 self.nav_bg(r, sel, h, t);
                 let name = crate::drives::drive_name(&d);
-                // network share, USB drive, disc (DVD drive, mounted ISO), phone, disk
-                let glyph = match d.kind {
-                    "network" => 0xE8CE,
-                    "removable" => 0xE88E,
-                    "cdrom" => 0xE958,
-                    "phone" => 0xE8EA,
-                    _ => 0xEDA2,
-                };
-                self.gfx.glyph(glyph, Rect::new(r.x + 10.0, r.cy() - 8.0, 16.0, 16.0), 16.0, t.text2);
-                let bde = self.bde_glyph(std::path::Path::new(&d.root));
-                if let Some(g) = bde {
-                    self.lock_badge(r.x + 24.0, r.cy() - 4.0, 4.0, g, t.card, t);
+                if self.sb.morph <= 0.0 {
+                    self.drive_badge(&d, r.x + BADGE_X, r.cy(), BADGE_R, t);
                 }
-                let locked = bde == Some(0xE72E);
-                let show_ring = !d.read_only && !locked && d.total > 0 && r.w > 130.0;
-                let ring_r = 12.0;
-                let ring_cx = r.r() - 10.0 - ring_r;
-                let text_right = if show_ring { ring_cx - ring_r - 8.0 } else { r.r() - 10.0 };
-                let text_w = (text_right - (r.x + 36.0)).max(20.0);
+                let locked = self.bde_glyph(std::path::Path::new(&d.root)) == Some(0xE72E);
+                let tx = r.x + BADGE_X + BADGE_R + 8.0;
+                let text_w = (r.r() - 8.0 - tx).max(20.0);
                 let sub = if locked {
                     "Locked".to_string()
                 } else if d.read_only {
@@ -831,26 +832,10 @@ impl App {
                     String::new()
                 };
                 if sub.is_empty() {
-                    self.gfx.text(&name, Rect::new(r.x + 36.0, r.y, text_w, r.h), Font::Ui, fs, 400, Align::Left, t.text);
+                    self.gfx.text(&name, Rect::new(tx, r.y, text_w, r.h), Font::Ui, fs, 400, Align::Left, t.text);
                 } else {
-                    self.gfx.text(&name, Rect::new(r.x + 36.0, r.y + 6.0, text_w, 18.0), Font::Ui, fs, 400, Align::Left, t.text);
-                    self.gfx.text(&sub, Rect::new(r.x + 36.0, r.y + 24.0, text_w, 15.0), Font::Ui, 11.0, 400, Align::Left, t.text3);
-                }
-                // Circular usage gauge on the right instead of a linear bar
-                if show_ring {
-                    let used = (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0);
-                    let pct = (used * 100.0).round() as u32;
-                    let col = if used > 0.9 { t.danger } else { t.accent };
-                    self.gfx.ring(ring_cx, r.cy(), ring_r, used, 2.8, t.track, col);
-                    self.gfx.text(
-                        &format!("{pct}"),
-                        Rect::new(ring_cx - ring_r, r.cy() - 7.0, ring_r * 2.0, 14.0),
-                        Font::Ui,
-                        8.5,
-                        600,
-                        Align::Center,
-                        t.text2,
-                    );
+                    self.gfx.text(&name, Rect::new(tx, r.y + 6.0, text_w, 18.0), Font::Ui, fs, 400, Align::Left, t.text);
+                    self.gfx.text(&sub, Rect::new(tx, r.y + 24.0, text_w, 15.0), Font::Ui, 11.0, 400, Align::Left, t.text3);
                 }
                 sel
             }
@@ -881,6 +866,62 @@ impl App {
                 sel
             }
             _ => false,
+        }
+    }
+
+    /// A drive as one round badge, the same on the full sidebar and on the rail: the letter over a small drawing of the
+    /// device (disk, USB stick, network node, disc), and a rim that fills clockwise with the used space (red over
+    /// 90 %). A phone has no letter: its glyph fills the badge. BitLocker's padlock sits on the rim's top right.
+    fn drive_badge(&mut self, d: &fmcore::shell::Drive, cx: f32, cy: f32, rad: f32, t: &Theme) {
+        let bde = self.bde_glyph(std::path::Path::new(&d.root));
+        // a disc or mounted ISO is always full, a locked drive cannot be read: an empty rim
+        let used = if d.total > 0 && !d.read_only && bde != Some(0xE72E) { (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let f = self.sb.rim.entry(d.root.clone()).or_insert_with(|| {
+            let mut f = Follow::default();
+            f.set(used * 100.0);
+            f
+        });
+        if f.target != used * 100.0 {
+            f.to(used * 100.0);
+        }
+        if f.step() {
+            self.anim();
+        }
+        let shown = self.sb.rim[&d.root].value / 100.0;
+        let z = rad / BADGE_R;
+        let line = 2.2 * z;
+        self.gfx.ellipse(cx, cy, rad - line * 0.5, t.accent.a(if t.dark { 0.14 } else { 0.10 }), true, 1.0);
+        self.gfx.ring(cx, cy, rad - line * 0.5, shown, line, t.track, t.danger.mix(t.accent, ((0.92 - shown) / 0.02).clamp(0.0, 1.0)));
+        if d.kind == "phone" {
+            self.gfx.glyph(0xE8EA, Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), 13.5 * z, t.text);
+        } else {
+            let letter = d.root.chars().next().unwrap_or(' ').to_uppercase().to_string();
+            self.gfx.text(&letter, Rect::new(cx - rad, cy - (4.4 + 9.0) * z, rad * 2.0, 18.0 * z), Font::Ui, 12.0 * z, 700, Align::Center, t.text);
+            let (y, c) = (cy + 5.4 * z, t.text2);
+            let bar = |x: f32, w: f32, h: f32| Rect::new(cx + x * z, y - h * 0.5 * z, w * z, h * z);
+            match d.kind {
+                "removable" => {
+                    self.gfx.fill_round(bar(-4.6, 6.0, 3.6), 1.1 * z, c);
+                    self.gfx.fill(bar(2.0, 2.6, 2.0), c);
+                }
+                "network" => {
+                    self.gfx.fill(bar(-5.0, 10.0, 1.0), c);
+                    self.gfx.fill_round(bar(-1.9, 3.8, 3.8), 1.0 * z, c);
+                }
+                "cdrom" => {
+                    self.gfx.ellipse(cx, y, 2.7 * z, c, true, 1.0);
+                    self.gfx.ellipse(cx, y, 0.9 * z, t.card, true, 1.0);
+                }
+                _ => {
+                    self.gfx.fill_round(bar(-5.0, 10.0, 3.2), 1.4 * z, c);
+                    self.gfx.ellipse(cx + 3.0 * z, y, 0.8 * z, t.card, true, 1.0);
+                }
+            }
+        }
+        if let Some(g) = bde {
+            let (lx, ly) = (cx + rad * 0.74, cy - rad * 0.70);
+            self.gfx.ellipse(lx, ly, 6.2 * z, t.card, true, 1.0);
+            self.lock_badge(lx, ly, 4.0 * z, g, t.card, t);
         }
     }
 
@@ -915,16 +956,8 @@ impl App {
                 let d = self.drives[i - sn].clone();
                 let sel = self.side_selected(&Loc::Folder(d.root.clone().into()));
                 self.nav_bg(r, sel, h, t);
-                let chip = Rect::new(r.cx() - 13.0, r.cy() - 10.0, 26.0, 20.0);
-                self.gfx.fill_round(chip, R_SMALL, t.layer2);
-                self.gfx.stroke_round(chip, R_SMALL, t.stroke, 1.0);
-                if d.kind == "phone" {
-                    self.gfx.glyph(0xE8EA, chip, 13.0, t.text2);
-                } else {
-                    self.gfx.text(d.root.trim_end_matches('\\'), chip, Font::Ui, 12.0, 600, Align::Center, t.text2);
-                }
-                if let Some(g) = self.bde_glyph(std::path::Path::new(&d.root)) {
-                    self.lock_badge(chip.r() - 1.0, chip.y + 1.0, 4.0, g, t.card, t);
+                if self.sb.morph <= 0.0 {
+                    self.drive_badge(&d, r.cx(), r.cy(), BADGE_RAIL, t);
                 }
             }
             Hit::SideLib(i) => {

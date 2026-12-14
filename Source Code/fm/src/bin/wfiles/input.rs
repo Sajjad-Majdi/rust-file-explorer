@@ -975,42 +975,28 @@ impl App {
                 if let Some(col) = crate::cols::ColId::from_u8(cid)
                     && col != crate::cols::ColId::Name
                 {
-                    let p = self.tab().active;
-                    let prof = self.lib_profile_of(p);
+                    let prof = self.lib_profile_of(self.tab().active);
                     let mut list = self.look.active_cols(prof);
                     if let Some(i) = list.iter().position(|c| *c == col) {
                         list.remove(i);
                     } else {
                         list.push(col);
                     }
-                    self.look.set_active_cols(prof, list);
-                    self.save_look();
+                    self.col_set(prof, list);
                 }
             }
             Act::ColFitOne(cid) => {
                 if let Some(col) = crate::cols::ColId::from_u8(cid) {
                     let p = self.tab().active;
-                    self.autofit_col(p, col);
+                    self.col_fit(p, vec![col]);
                 }
             }
             Act::ColFitAll => {
                 let p = self.tab().active;
                 let cols = self.pane_cols(p);
-                for col in cols {
-                    self.autofit_col(p, col);
-                }
+                self.col_fit(p, cols);
             }
-            Act::ColReset => {
-                let p = self.tab().active;
-                let prof = self.lib_profile_of(p);
-                self.look.reset_active_cols(prof);
-                self.look.col_widths.clear();
-                self.look.w_date = 150.0;
-                self.look.w_size = 92.0;
-                self.look.w_type = 130.0;
-                self.tab_mut().panes[p].hscroll = 0.0;
-                self.save_look();
-            }
+            Act::ColReset => self.col_reset(),
             Act::ColMore => {
                 let p = self.tab().active;
                 let prof = self.lib_profile_of(p);
@@ -1442,10 +1428,7 @@ impl App {
             self.invalidate();
             return;
         }
-        if let Some((col, x0, w0)) = self.col_drag {
-            // Left-aligned columns: dragging the right-edge divider right makes that column wider
-            self.look.set_col_w(col, w0 + (x - x0));
-            self.invalidate();
+        if self.col_pointer(x, down) {
             return;
         }
         if let Some((p, x0, hs0)) = self.hscroll_drag {
@@ -1586,9 +1569,10 @@ impl App {
     pub fn mouse_up(&mut self, x: f32, y: f32) {
         self.side_release(x, y);
         self.hscroll_drag = None;
-        if self.side_drag.take().is_some() || self.col_drag.take().is_some() {
+        if self.side_drag.take().is_some() {
             self.save_look();
         }
+        self.col_release();
         if let Some(k) = std::mem::take(&mut self.qs_drag) {
             if k == crate::quick::Q_RECENT {
                 self.look_changed();
@@ -2242,23 +2226,16 @@ impl App {
             Hit::ColEdge(p, cid) => {
                 if let Some(col) = crate::cols::ColId::from_u8(cid) {
                     if dbl {
-                        self.autofit_col(p, col);
+                        self.col_fit(p, vec![col]);
                     } else {
-                        let g = pane_geoms(self, self.cur)[p];
-                        let rr = Rect::new(g.list.x + 6.0, g.list.y, g.list.w - 12.0, 32.0);
-                        let hl = crate::paint::col_layout(self, p, rr, self.look.icon());
-                        let w = hl.slots.iter().find(|s| s.col == col).map(|s| s.cell_w).unwrap_or_else(|| self.look.col_w(col));
-                        self.col_drag = Some((col, x, w));
+                        self.col_press(p, col, x);
                     }
                 }
             }
+            // it sorts on release, unless the pointer moves first (then the column goes with it)
             Hit::Header(p, cid) => {
                 if let Some(c) = crate::cols::ColId::from_u8(cid) {
-                    let col = SortCol::from_col(c);
-                    let meta = &self.meta;
-                    let pane = &mut self.tabs[self.cur].panes[p];
-                    pane.sort = if pane.sort.0 == col { (col, !pane.sort.1) } else { (col, col != SortCol::Name) };
-                    pane.sort_items_with_meta(Some(meta));
+                    self.head_press(p, c, x);
                 }
             }
             Hit::HeaderBg(_) => {}
@@ -2279,9 +2256,7 @@ impl App {
                 0 => self.col_chooser = None,
                 1 => {
                     if let Some(cc) = self.col_chooser.take() {
-                        let list = cc.result_cols();
-                        self.look.set_active_cols(cc.profile, list);
-                        self.save_look();
+                        self.col_set(cc.profile, cc.result_cols());
                     }
                 }
                 2 => {
@@ -2608,54 +2583,6 @@ impl App {
         items.push(MItem::new("Reset columns", 0xE72C, Act::ColReset));
         items.push(MItem::new("More\u{2026}", 0xE712, Act::ColMore).sep());
         self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
-    }
-
-    /// Double-click on a header divider (or "Size column to fit"): fits the column to its widest cell.
-    fn autofit_col(&mut self, p: usize, col: crate::cols::ColId) {
-        use crate::cols::ColId;
-        let rows = self.tab().panes[p].rows().clone();
-        let fs = self.look.text();
-        let fs2 = self.look.small_text();
-        let isz = self.look.icon();
-        let mut w = self.gfx.measure(col.label(), crate::gfx::Font::Ui, 12.0, 400) + 22.0;
-        for it in rows.iter().take(2000) {
-            let cw = match col {
-                ColId::Name => {
-                    let s = self.display_name(it);
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs, 400) + isz + 24.0
-                }
-                ColId::DateModified => {
-                    let s = crate::fmt::date(it.modified, false);
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
-                }
-                ColId::Type => {
-                    let s = crate::ficons::type_label(&it.name, it.is_dir);
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
-                }
-                ColId::Size => {
-                    let s = match it.size {
-                        Some(0) if it.empty => "Empty".to_string(),
-                        s => s.map(crate::fmt::size).unwrap_or_default(),
-                    };
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
-                }
-                ColId::Folder => {
-                    let s = if !it.folder.is_empty() {
-                        it.folder.clone()
-                    } else {
-                        it.path.parent().map(|pp| pp.display().to_string()).unwrap_or_default()
-                    };
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
-                }
-                other => {
-                    let s = self.meta.peek(&it.path, it.modified, it.size, other).to_string();
-                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
-                }
-            };
-            w = w.max(cw);
-        }
-        self.look.set_col_w(col, w);
-        self.save_look();
     }
 
     pub fn side_click(&mut self, i: usize) {
@@ -3398,8 +3325,8 @@ impl App {
         const ENTER: u16 = 0x0D;
         const SPACE: u16 = 0x20;
         const TAB: u16 = 0x09;
-        // Esc during a sidebar drag: the dragged row or group goes back
-        if vk == ESC && self.side_cancel() {
+        // Esc during a sidebar drag: the dragged row or group goes back; the same for a column or its divider
+        if vk == ESC && (self.side_cancel() || self.col_cancel()) {
             return true;
         }
         // password box, Compress box
@@ -3440,9 +3367,7 @@ impl App {
                 0x1B => self.col_chooser = None,
                 0x0D => {
                     if let Some(cc) = self.col_chooser.take() {
-                        let list = cc.result_cols();
-                        self.look.set_active_cols(cc.profile, list);
-                        self.save_look();
+                        self.col_set(cc.profile, cc.result_cols());
                     }
                 }
                 0x26 => cc.selected = cc.selected.saturating_sub(1),
@@ -4814,9 +4739,9 @@ impl App {
             56 => self.look.pc_pinned = !self.look.pc_pinned,
             57 => self.look.pc_recent = !self.look.pc_recent,
             70 => self.look.pc_frequent = !self.look.pc_frequent,
-            30 => self.look.col_date = !self.look.col_date,
-            31 => self.look.col_type = !self.look.col_type,
-            32 => self.look.col_size = !self.look.col_size,
+            30 => self.look.show_col(crate::cols::ColId::DateModified, !self.look.col_date),
+            31 => self.look.show_col(crate::cols::ColId::Type, !self.look.col_type),
+            32 => self.look.show_col(crate::cols::ColId::Size, !self.look.col_size),
             // accent swatches: 40 = Windows, 41.. = presets, 50 = custom
             40 => {
                 self.look.accent = None;
@@ -6534,6 +6459,9 @@ fn ipc_inner(a: &mut App, line: &str) -> String {
             let mut it = arg.splitn(2, ' ');
             match (it.next(), it.next()) {
                 (Some(k), Some(v)) if !k.is_empty() => {
+                    if matches!(k, "date" | "size" | "type") {
+                        a.col_glide();
+                    }
                     if !a.look.set(k, v.trim()) {
                         return err("look KEY VALUE (backdrop, transparency, theme, accent, density, font, icons, sidebar, corners, pinned, drives, recent, frequent, libraries, date, size, type, start)");
                     }

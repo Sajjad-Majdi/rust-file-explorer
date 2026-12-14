@@ -814,8 +814,8 @@ pub struct App {
     pub side_drag: Option<(f32, f32)>,
     /// the sidebar's order, its drag and its slides (sidebar.rs)
     pub sb: crate::sidebar::SideState,
-    /// column divider drag: (column, start x, start width)
-    pub col_drag: Option<(crate::cols::ColId, f32, f32)>,
+    /// the Details columns: a held divider or header, and how they glide (colmove.rs)
+    pub cm: crate::colmove::ColMove,
     /// horizontal scrollbar drag: (pane, start x, start hscroll)
     pub hscroll_drag: Option<(usize, f32, f32)>,
     /// "Choose columns" modal dialog
@@ -1054,6 +1054,17 @@ impl App {
         }
         let s = self.scale();
         self.inline_rect.has(pt.x as f32 / s, pt.y as f32 / s)
+    }
+
+    /// Is the real pointer on a column's divider? (asked now: this message comes before the mouse move's hover)
+    pub fn over_col_edge(&self) -> bool {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let s = self.scale();
+        matches!(self.hit_at(pt.x as f32 / s, pt.y as f32 / s), Hit::ColEdge(..))
     }
 
     /// Is the pointer over a text box (any of them, also the masked key box and the colour code box)? Then it is the
@@ -3055,9 +3066,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if app.sb.drag.is_some() && GetKeyState(VK_LBUTTON.0 as i32) < 0 {
                     app.side_cancel();
                 }
+                if app.cm.head.is_some() {
+                    app.col_cancel();
+                }
                 let had_drag = app.marquee.is_some()
                     || app.side_drag.is_some()
-                    || app.col_drag.is_some()
+                    || app.cm.drag.is_some()
                     || app.qs_drag.is_some()
                     || app.drag_scroll.is_some()
                     || app.hscroll_drag.is_some()
@@ -3168,8 +3182,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
                     let cur = match app.hover {
                         _ if app.side_drag.is_some() => IDC_SIZEWE,
-                        _ if app.col_drag.is_some() => IDC_SIZEWE,
-                        Hit::SideEdge | Hit::ColEdge(..) => IDC_SIZEWE,
+                        _ if app.cm.drag.is_some() => IDC_SIZEWE,
+                        Hit::SideEdge => IDC_SIZEWE,
+                        _ if app.over_col_edge() => IDC_SIZEWE,
                         _ if app.text_drag.is_some() => IDC_IBEAM,
                         _ if app.over_text_box() => IDC_IBEAM,
                         Hit::Omni => IDC_IBEAM,
@@ -3500,7 +3515,7 @@ pub fn run(o: Opts) -> i32 {
             press_ws: false,
             side_drag: None,
             sb: crate::sidebar::SideState { order: fmcore::sideorder::SideOrder::load(), ..Default::default() },
-            col_drag: None,
+            cm: Default::default(),
             hscroll_drag: None,
             col_chooser: None,
             qs_drag: None,
