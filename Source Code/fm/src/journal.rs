@@ -79,14 +79,22 @@ pub fn load() -> Vec<Op> {
     v["ops"].as_array().map(|a| a.iter().map(Op::from_json).collect()).unwrap_or_default()
 }
 
+static JOURNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn save(ops: &[Op]) -> Res<()> {
     let p = journal_path();
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| format!("cannot create {}: {e}", data_dir().display()))?;
     let start = ops.len().saturating_sub(KEEP);
     let v = json!({"version": 1, "ops": ops[start..].iter().map(|o| o.to_json()).collect::<Vec<_>>()});
-    let tmp = p.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp, serde_json::to_string(&v).unwrap()).map_err(|e| format!("cannot write journal: {e}"))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("cannot write journal: {e}"))
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write journal: {e}"));
+    }
+    Ok(())
 }
 
 /// Append an operation (ignored when it changed nothing). Returns its id.
@@ -94,6 +102,7 @@ pub fn record(mut op: Op) -> Res<u64> {
     if op.is_empty() {
         return Ok(0);
     }
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ops = load();
     op.id = ops.last().map(|o| o.id + 1).unwrap_or(1);
     op.time = ft_unix(now_ft());
@@ -115,6 +124,7 @@ pub fn undo_cleanup(id: u64, batch: &[Recycled]) -> Res<Op> {
 }
 
 fn undo_at(cleanup: Option<(u64, std::collections::HashSet<&Path>)>) -> Res<Op> {
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut ops = load();
     let at = match cleanup {
         Some((id, records)) => ops.iter().rposition(|o| {

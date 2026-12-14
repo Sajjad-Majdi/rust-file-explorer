@@ -230,17 +230,14 @@ pub fn pdf_render(path: &Path, page: u32, width: u32) -> windows::core::Result<(
 }
 
 pub fn load_page(path: &Path, page: u32) -> Data {
-    let mut d = load(path, false);
-    if let Ok((w, h, px, n)) = pdf_render(path, page, 1100) {
-        d.img = Some((w, h, px));
-        d.pages = n;
-        d.page = page.min(n.saturating_sub(1));
-        d.kind = PvKind::Pdf;
-    }
-    d
+    load_inner(path, false, page)
 }
 
 pub fn load(path: &Path, is_dir: bool) -> Data {
+    load_inner(path, is_dir, 0)
+}
+
+fn load_inner(path: &Path, is_dir: bool, pdf_page: u32) -> Data {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let kind = kind_of(&name, is_dir);
     let ext = fmcore::util::ext_of(&name);
@@ -264,10 +261,11 @@ pub fn load(path: &Path, is_dir: bool) -> Data {
         }
         Kind::Pdf => {
             d.kind = PvKind::Pdf;
-            match pdf_render(path, 0, 1100) {
+            match pdf_render(path, pdf_page, 1100) {
                 Ok((w, h, px, n)) => {
                     d.img = Some((w, h, px));
                     d.pages = n;
+                    d.page = pdf_page.min(n.saturating_sub(1));
                 }
                 Err(_) => {
                     d.img = thumb(1024, fmcore::thumb::ThumbKind::ThumbnailOnly);

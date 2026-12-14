@@ -134,6 +134,10 @@ pub fn new_queue() -> Shared {
 
 /// Add a job; `notify` is called (from the worker) on every change so the window repaints.
 pub fn add(q: &Shared, kind: Kind, srcs: Vec<PathBuf>, dest: PathBuf) -> u64 {
+    add_inner(q, kind, srcs, dest, None)
+}
+
+fn add_inner(q: &Shared, kind: Kind, srcs: Vec<PathBuf>, dest: PathBuf, arc: Option<ArcJob>) -> u64 {
     let (m, cv) = &**q;
     let mut g = m.lock().unwrap();
     g.next += 1;
@@ -158,7 +162,7 @@ pub fn add(q: &Shared, kind: Kind, srcs: Vec<PathBuf>, dest: PathBuf) -> u64 {
         errors: vec![],
         results: vec![],
         started: None,
-        arc: None,
+        arc,
         need_pw: None,
         renamed: 0,
     });
@@ -166,13 +170,11 @@ pub fn add(q: &Shared, kind: Kind, srcs: Vec<PathBuf>, dest: PathBuf) -> u64 {
     id
 }
 
-/// Add an Extract or Compress job.
+/// Add an Extract or Compress job atomically (so the worker never sees `arc: None`).
 pub fn add_arc(q: &Shared, kind: Kind, a: ArcJob) -> u64 {
     let srcs = if kind == Kind::Compress { a.sources.clone() } else { vec![a.archive.clone()] };
     let dest = if kind == Kind::Compress { a.out.parent().map(Path::to_path_buf).unwrap_or_default() } else { a.out.clone() };
-    let id = add(q, kind, srcs, dest);
-    set(q, id, |j| j.arc = Some(a));
-    id
+    add_inner(q, kind, srcs, dest, Some(a))
 }
 
 /// Answer a clash. `all` = use the same choice for the other open clashes of the job.
@@ -305,11 +307,18 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
         let r = if kind == Kind::Compress {
             let co = a.create.clone().unwrap_or(fmcore::archive::CreateOpts { format: fmcore::archive::CreateFormat::Zip, level: 6, password: None, encrypt_names: false });
             fmcore::archive::create(&a.sources, &a.out, &co, &opts).and_then(|out| match a.split {
-                Some(size) => fmcore::zip::split_into_volumes(&out, size).map_err(fmcore::archive::Error::Io).map(|parts| parts.into_iter().next().unwrap_or(out)),
-                None => Ok(out),
-            }).map(|out| (out, fmcore::archive::Report::default()))
+                Some(size) => fmcore::zip::split_into_volumes(&out, size).map_err(fmcore::archive::Error::Io).map(|parts| {
+                    let first = parts.first().cloned().unwrap_or_else(|| out.clone());
+                    let jid = fmcore::zip::record_created("zip", parts);
+                    (first, fmcore::archive::Report::default(), jid)
+                }),
+                None => {
+                    let jid = fmcore::zip::record_created("zip", vec![out.clone()]);
+                    Ok((out, fmcore::archive::Report::default(), jid))
+                }
+            })
         } else {
-            fmcore::zip::extract_engine(&a.archive, &a.out, &a.stem, a.here, a.select.as_deref(), &a.strip, &opts).map(|(out, _, rep)| (out, rep))
+            fmcore::zip::extract_engine(&a.archive, &a.out, &a.stem, a.here, a.select.as_deref(), &a.strip, &opts).map(|(out, _, rep, jid)| (out, rep, jid))
         };
         let _ = tx.send(r);
     });
@@ -334,10 +343,13 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
     // a job quicker than one poll still shows its size (the last progress the engine reported)
     let last = prog.lock().unwrap().clone();
     set(q, id, |j| match r {
-        Ok((out, rep)) => {
+        Ok((out, rep, jid)) => {
             j.total = j.total.max(last.total).max(last.done);
             j.done = j.total;
             j.results = vec![out];
+            if jid != 0 {
+                j.journal = vec![jid];
+            }
             j.errors = rep.failed.iter().map(|(p, why)| format!("{p}: {why}")).collect();
             j.renamed = rep.renamed.len();
             j.state = State::Done;
@@ -538,10 +550,14 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
                 clashes = j.clashes.clone();
                 break;
             }
-            j.state = State::Asking;
-            drop(g);
-            notify();
-            g = cv.wait(m.lock().unwrap()).unwrap();
+            if j.state != State::Asking {
+                j.state = State::Asking;
+                drop(g);
+                notify();
+                g = m.lock().unwrap();
+                continue;
+            }
+            g = cv.wait(g).unwrap();
         }
         drop(g);
         notify();

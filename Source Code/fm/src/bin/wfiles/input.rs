@@ -98,6 +98,9 @@ impl App {
             Hit::ViewBtn => "View".to_string(),
             Hit::QuickBtn => "Quick settings".to_string(),
             Hit::LibEditBtn => "Library settings".to_string(),
+            Hit::LibAct(0) => "Play all in media player".to_string(),
+            Hit::LibAct(1) => "Shuffle and play".to_string(),
+            Hit::LibAct(_) => "Start fullscreen slideshow".to_string(),
             Hit::SideBinEmpty => "Empty Recycle Bin".to_string(),
             Hit::Shelf(p, k) => self.tab().panes.get(p)?.shelves.get(k)?.path.clone(),
             Hit::SortBtn => "Sort".to_string(),
@@ -480,6 +483,7 @@ impl App {
             SortCol::Date => "System.DateModified",
             SortCol::Size => "System.Size",
             SortCol::Type => "System.ItemTypeText",
+            SortCol::Meta(c) => c.prop_key().unwrap_or("System.ItemNameDisplay"),
         };
         let r = if fmcore::shell::neighbor_kinds(&it.ext()).is_some() && matches!(self.pane().loc, Loc::Folder(_)) {
             fmcore::shell::open_with_neighbors(&p, prop, desc)
@@ -933,6 +937,9 @@ impl App {
                 self.refresh_all();
                 // F5 reads the drives again too (This PC's free space, a drive Windows did not announce)
                 self.refresh_drives();
+                if self.assoc_changed() {
+                    self.refresh_type_icons();
+                }
             }
             Act::ToggleHidden => {
                 self.ui.hidden = !self.ui.hidden;
@@ -958,11 +965,64 @@ impl App {
                     self.eject_drive(&root);
                 }
             }
+            Act::FormatDrive => {
+                if let Some(it) = sel.first() {
+                    let root = it.path.clone();
+                    self.format_drive(&root);
+                }
+            }
+            Act::ColToggle(cid) => {
+                if let Some(col) = crate::cols::ColId::from_u8(cid)
+                    && col != crate::cols::ColId::Name
+                {
+                    let p = self.tab().active;
+                    let prof = self.lib_profile_of(p);
+                    let mut list = self.look.active_cols(prof);
+                    if let Some(i) = list.iter().position(|c| *c == col) {
+                        list.remove(i);
+                    } else {
+                        list.push(col);
+                    }
+                    self.look.set_active_cols(prof, list);
+                    self.save_look();
+                }
+            }
+            Act::ColFitOne(cid) => {
+                if let Some(col) = crate::cols::ColId::from_u8(cid) {
+                    let p = self.tab().active;
+                    self.autofit_col(p, col);
+                }
+            }
+            Act::ColFitAll => {
+                let p = self.tab().active;
+                let cols = self.pane_cols(p);
+                for col in cols {
+                    self.autofit_col(p, col);
+                }
+            }
+            Act::ColReset => {
+                let p = self.tab().active;
+                let prof = self.lib_profile_of(p);
+                self.look.reset_active_cols(prof);
+                self.look.col_widths.clear();
+                self.look.w_date = 150.0;
+                self.look.w_size = 92.0;
+                self.look.w_type = 130.0;
+                self.tab_mut().panes[p].hscroll = 0.0;
+                self.save_look();
+            }
+            Act::ColMore => {
+                let p = self.tab().active;
+                let prof = self.lib_profile_of(p);
+                let active = self.look.active_cols(prof);
+                self.close_popups();
+                self.col_chooser = Some(crate::cols::ColChooser::open(prof, &active));
+            }
             Act::EmptyBin => {
                 self.confirm = Some(("Empty the Recycle Bin? Everything in it is deleted for good.".into(), Act::EmptyBin));
             }
             Act::TabNew | Act::TabClose | Act::TabCloseOthers | Act::TabCloseRight | Act::TabDuplicate => self.tab_act(a),
-            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideBde(_) | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove | Act::LibHide => self.side_act(a),
+            Act::SideOpen | Act::SideNewTab | Act::SideUnpin | Act::SideEject | Act::SideFormatDrive | Act::SideBde(_) | Act::SideCopyPath | Act::SideProps | Act::SideEmptyBin | Act::LibEdit | Act::LibRemove | Act::LibHide => self.side_act(a),
             Act::EditUndo | Act::EditCut | Act::EditCopy | Act::EditPaste | Act::EditDelete | Act::EditSelectAll => self.edit_act(a),
             Act::MoreMenu | Act::None => {}
         }
@@ -1067,6 +1127,9 @@ impl App {
                         e.enabled = !self.is_ejecting(p);
                         items.push(e);
                     }
+                    if self.can_format_drive(p) {
+                        items.push(MItem::new("Format\u{2026}", 0xEDA2, Act::SideFormatDrive).sep());
+                    }
                 } else if i < side_n && fmcore::pins::pins().iter().any(|x| fmcore::util::path_eq(Path::new(&x.path), p)) {
                     items.push(MItem::new("Unpin from sidebar", 0xE77A, Act::SideUnpin).sep());
                 }
@@ -1129,6 +1192,11 @@ impl App {
             Act::SideEject => {
                 if let Some(p) = path {
                     self.eject_drive(&p);
+                }
+            }
+            Act::SideFormatDrive => {
+                if let Some(p) = path {
+                    self.format_drive(&p);
                 }
             }
             Act::SideBde(n) => {
@@ -1374,13 +1442,22 @@ impl App {
             self.invalidate();
             return;
         }
-        if let Some((k, x0, w0)) = self.col_drag {
-            // columns are anchored on the right: dragging a divider left makes the column on its right wider
-            let w = (w0 + x0 - x).clamp(crate::look::COL_MIN, crate::look::COL_MAX);
-            match k {
-                0 => self.look.w_date = w,
-                1 => self.look.w_type = w,
-                _ => self.look.w_size = w,
+        if let Some((col, x0, w0)) = self.col_drag {
+            // Left-aligned columns: dragging the right-edge divider right makes that column wider
+            self.look.set_col_w(col, w0 + (x - x0));
+            self.invalidate();
+            return;
+        }
+        if let Some((p, x0, hs0)) = self.hscroll_drag {
+            let t = self.cur;
+            let g = pane_geoms(self, t)[p];
+            let rr = Rect::new(g.list.x + 6.0, g.list.y, g.list.w - 12.0, 32.0);
+            let hl = crate::paint::col_layout(self, p, rr, self.look.icon());
+            if hl.max_hscroll > 0.5 {
+                let track_w = (g.list.w - 20.0).max(1.0);
+                let tw = (track_w * rr.w / hl.total_w).max(36.0).min(track_w);
+                let nh = (hs0 + (x - x0) * hl.max_hscroll / (track_w - tw).max(1.0)).clamp(0.0, hl.max_hscroll);
+                self.tabs[t].panes[p].hscroll = nh;
             }
             self.invalidate();
             return;
@@ -1459,10 +1536,14 @@ impl App {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
+                    self.pressed = Hit::None;
+                    self.press_f.only(None);
                     self.dragging_out = true;
                     let _ = crate::dnd::drag_out(self.hwnd, &paths);
                     self.dragging_out = false;
                     self.drag_in = None;
+                    self.pressed = Hit::None;
+                    self.press_f.only(None);
                     self.drop_f.only(None);
                     self.anim();
                     self.timer(T_RELIST, 300);
@@ -1504,6 +1585,7 @@ impl App {
 
     pub fn mouse_up(&mut self, x: f32, y: f32) {
         self.side_release(x, y);
+        self.hscroll_drag = None;
         if self.side_drag.take().is_some() || self.col_drag.take().is_some() {
             self.save_look();
         }
@@ -1680,8 +1762,43 @@ impl App {
         self.invalidate();
     }
 
+    pub fn hwheel(&mut self, x: f32, y: f32, d: f32) {
+        self.tip = None;
+        if self.menu.is_some() || self.drop.is_some() || self.col_chooser.is_some() || self.lib_edit.is_some() {
+            return;
+        }
+        let t = self.cur;
+        if self.tabs[t].view != View::Details {
+            return;
+        }
+        let geoms = pane_geoms(self, t);
+        for (p, g) in geoms.iter().enumerate() {
+            if g.all.has(x, y) {
+                let rr = Rect::new(g.list.x + 6.0, g.list.y, g.list.w - 12.0, 32.0);
+                let hl = crate::paint::col_layout(self, p, rr, self.look.icon());
+                if hl.max_hscroll > 0.5 {
+                    self.tabs[t].panes[p].hscroll = (hl.hscroll + d / 120.0 * 96.0).clamp(0.0, hl.max_hscroll);
+                    self.invalidate();
+                }
+                break;
+            }
+        }
+    }
+
     pub fn wheel(&mut self, x: f32, y: f32, d: f32) {
         self.tip = None;
+        if let Some(cc) = self.col_chooser.as_mut() {
+            let step: i32 = if d > 0.0 { -2 } else { 2 };
+            cc.scroll = (cc.scroll as i32 + step).max(0) as usize;
+            self.invalidate();
+            return;
+        }
+        // Shift+Wheel scrolls Details columns horizontally
+        let (_, shift, _) = mods();
+        if shift && self.menu.is_none() && self.drop.is_none() && self.tab().view == View::Details {
+            self.hwheel(x, y, -d);
+            return;
+        }
         // the library editor is modal: the wheel moves its folder list, nothing behind it
         if self.menu.is_none() && self.lib_wheel(x, y, d) {
             return;
@@ -1767,7 +1884,7 @@ impl App {
         if self.side_cancel() {
             return;
         }
-        if self.pv.is_some() || self.rename.is_some() || self.palette.is_some() || self.lib_edit.is_some() {
+        if self.pv.is_some() || self.rename.is_some() || self.palette.is_some() || self.lib_edit.is_some() || self.col_chooser.is_some() {
             return;
         }
         let h = self.hit_at(x, y);
@@ -1828,6 +1945,9 @@ impl App {
                 }
             }
             Hit::Tab(i) | Hit::TabClose(i) => self.tab_menu(i, x, y),
+            Hit::Header(p, cid) => self.col_header_menu(p, crate::cols::ColId::from_u8(cid), x, y),
+            Hit::ColEdge(p, cid) => self.col_header_menu(p, crate::cols::ColId::from_u8(cid), x, y),
+            Hit::HeaderBg(p) => self.col_header_menu(p, None, x, y),
             Hit::Side(i) if i != usize::MAX => self.side_menu(i, x, y),
             _ => self.retire_menu(),
         }
@@ -2119,24 +2239,69 @@ impl App {
                     self.side_drag = Some((x, self.look.side_w));
                 }
             }
-            Hit::ColEdge(p, k) => {
-                if dbl {
-                    self.autofit_col(p, k);
-                } else {
-                    let w = match k {
-                        0 => self.look.w_date,
-                        1 => self.look.w_type,
-                        _ => self.look.w_size,
-                    };
-                    self.col_drag = Some((k, x, w));
+            Hit::ColEdge(p, cid) => {
+                if let Some(col) = crate::cols::ColId::from_u8(cid) {
+                    if dbl {
+                        self.autofit_col(p, col);
+                    } else {
+                        let g = pane_geoms(self, self.cur)[p];
+                        let rr = Rect::new(g.list.x + 6.0, g.list.y, g.list.w - 12.0, 32.0);
+                        let hl = crate::paint::col_layout(self, p, rr, self.look.icon());
+                        let w = hl.slots.iter().find(|s| s.col == col).map(|s| s.cell_w).unwrap_or_else(|| self.look.col_w(col));
+                        self.col_drag = Some((col, x, w));
+                    }
                 }
             }
-            Hit::Header(p, c) => {
-                let pane = &mut self.tab_mut().panes[p];
-                let col = [SortCol::Name, SortCol::Date, SortCol::Size, SortCol::Type][c as usize % 4];
-                pane.sort = if pane.sort.0 == col { (col, !pane.sort.1) } else { (col, col != SortCol::Name) };
-                pane.sort_items();
+            Hit::Header(p, cid) => {
+                if let Some(c) = crate::cols::ColId::from_u8(cid) {
+                    let col = SortCol::from_col(c);
+                    let meta = &self.meta;
+                    let pane = &mut self.tabs[self.cur].panes[p];
+                    pane.sort = if pane.sort.0 == col { (col, !pane.sort.1) } else { (col, col != SortCol::Name) };
+                    pane.sort_items_with_meta(Some(meta));
+                }
             }
+            Hit::HeaderBg(_) => {}
+            Hit::HScroll(p) => {
+                let hs = self.tab().panes[p].hscroll;
+                self.hscroll_drag = Some((p, x, hs));
+            }
+            Hit::LibAct(k) => self.lib_media_action(k),
+            Hit::ColDlgRow(i) => {
+                if let Some(cc) = self.col_chooser.as_mut()
+                    && i < cc.rows.len()
+                {
+                    cc.selected = i;
+                    cc.rows[i].1 = !cc.rows[i].1;
+                }
+            }
+            Hit::ColDlg(k) => match k {
+                0 => self.col_chooser = None,
+                1 => {
+                    if let Some(cc) = self.col_chooser.take() {
+                        let list = cc.result_cols();
+                        self.look.set_active_cols(cc.profile, list);
+                        self.save_look();
+                    }
+                }
+                2 => {
+                    if let Some(cc) = self.col_chooser.as_mut() {
+                        cc.move_selected(-1);
+                    }
+                }
+                3 => {
+                    if let Some(cc) = self.col_chooser.as_mut() {
+                        cc.move_selected(1);
+                    }
+                }
+                4 => {
+                    if let Some(cc) = self.col_chooser.as_mut() {
+                        let def = crate::cols::profile_defaults(cc.profile);
+                        *cc = crate::cols::ColChooser::open(cc.profile, &def);
+                    }
+                }
+                _ => {}
+            },
             Hit::Row(p, i) if self.tab().panes[p].rows().get(i).map(|r| r.path.to_string_lossy().starts_with("::") && lib_tile_id(&r.path).is_none()).unwrap_or(false) => {
                 // "N more in ..." / "N hidden in temp / system folders": one click shows them
                 let path = self.tab().panes[p].rows()[i].path.to_string_lossy().into_owned();
@@ -2385,12 +2550,12 @@ impl App {
         let Some(it) = self.tabs[t].panes[p].rows().get(i).cloned() else { return false };
         let r = crate::paint::item_rect(self, t, p, i);
         let isz = self.look.icon();
-        let nx = r.x + 10.0 + isz + 10.0;
         let fs = self.look.text();
         let name = self.display_name(&it);
         let tw = self.gfx.measure(&name, crate::gfx::Font::Ui, fs, 400);
-        let cp = crate::paint::col_pos(self, r, nx);
-        x > nx + tw.min(cp.name.1) + 8.0
+        let hl = crate::paint::col_layout(self, p, r, isz);
+        let (nx, nw) = hl.name();
+        x > nx + tw.min(nw) + 8.0
     }
 
     /// Is (x, y) on the name text of item i (details / list: the drawn name; grid: the label under the tile)? Drives,
@@ -2411,36 +2576,85 @@ impl App {
             return Rect::new(r.x + 4.0, r.y + 8.0 + crate::paint::grid_pic(self.look.grid, self.look.grid_gap).1, r.w - 8.0, 42.0).has(x, y);
         }
         let isz = self.look.icon();
-        let nx = r.x + 10.0 + isz + 10.0;
         let name = self.display_name(&it);
         let tw = self.gfx.measure(&name, crate::gfx::Font::Ui, self.look.text(), 400);
-        let cp = crate::paint::col_pos(self, r, nx);
-        x >= nx - 2.0 && x <= nx + tw.min(cp.name.1) + 2.0
+        let hl = crate::paint::col_layout(self, p, r, isz);
+        let (nx, nw) = hl.name();
+        x >= nx - 2.0 && x <= nx + tw.min(nw) + 2.0
     }
 
-    /// Double-click on a header divider: the column fits its widest cell.
-    fn autofit_col(&mut self, p: usize, k: u8) {
+    /// Right-click on the Details column header strip: quick checkboxes for columns + auto-fit + "More...".
+    pub fn col_header_menu(&mut self, p: usize, clicked: Option<crate::cols::ColId>, x: f32, y: f32) {
+        self.tab_mut().active = p;
+        let pane = &self.tab().panes[p];
+        if pane.loc == Loc::RecycleBin || (pane.lib_list() && !pane.searching()) {
+            return;
+        }
+        let prof = self.lib_profile_of(p);
+        let active = self.look.active_cols(prof);
+        self.menu_gen += 1;
+        let mut items = vec![];
+        for &c in crate::cols::quick_menu_cols(prof) {
+            let mut m = MItem::new(c.label(), 0, Act::ColToggle(c.to_u8()));
+            m.checked = active.contains(&c);
+            items.push(m);
+        }
+        if let Some(c) = clicked {
+            items.push(MItem::new(&format!("Size \u{201C}{}\u{201D} to fit", c.label()), 0xE76F, Act::ColFitOne(c.to_u8())).sep());
+        }
+        let mut fit_all = MItem::new("Size all columns to fit", 0xE76F, Act::ColFitAll);
+        fit_all.sep = clicked.is_none();
+        items.push(fit_all);
+        items.push(MItem::new("Reset columns", 0xE72C, Act::ColReset));
+        items.push(MItem::new("More\u{2026}", 0xE712, Act::ColMore).sep());
+        self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
+    }
+
+    /// Double-click on a header divider (or "Size column to fit"): fits the column to its widest cell.
+    fn autofit_col(&mut self, p: usize, col: crate::cols::ColId) {
+        use crate::cols::ColId;
         let rows = self.tab().panes[p].rows().clone();
+        let fs = self.look.text();
         let fs2 = self.look.small_text();
-        let label = ["Date modified", "Type", "Size"][k as usize % 3];
-        let mut w = self.gfx.measure(label, crate::gfx::Font::Ui, 12.0, 400) + 18.0;
+        let isz = self.look.icon();
+        let mut w = self.gfx.measure(col.label(), crate::gfx::Font::Ui, 12.0, 400) + 22.0;
         for it in rows.iter().take(2000) {
-            let s = match k {
-                0 => crate::fmt::date(it.modified, false),
-                1 => crate::ficons::type_label(&it.name, it.is_dir),
-                _ => match it.size {
-                    Some(0) if it.empty => "Empty".to_string(),
-                    s => s.map(crate::fmt::size).unwrap_or_default(),
-                },
+            let cw = match col {
+                ColId::Name => {
+                    let s = self.display_name(it);
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs, 400) + isz + 24.0
+                }
+                ColId::DateModified => {
+                    let s = crate::fmt::date(it.modified, false);
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
+                }
+                ColId::Type => {
+                    let s = crate::ficons::type_label(&it.name, it.is_dir);
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
+                }
+                ColId::Size => {
+                    let s = match it.size {
+                        Some(0) if it.empty => "Empty".to_string(),
+                        s => s.map(crate::fmt::size).unwrap_or_default(),
+                    };
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
+                }
+                ColId::Folder => {
+                    let s = if !it.folder.is_empty() {
+                        it.folder.clone()
+                    } else {
+                        it.path.parent().map(|pp| pp.display().to_string()).unwrap_or_default()
+                    };
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
+                }
+                other => {
+                    let s = self.meta.peek(&it.path, it.modified, it.size, other).to_string();
+                    self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 10.0
+                }
             };
-            w = w.max(self.gfx.measure(&s, crate::gfx::Font::Ui, fs2, 400) + 8.0);
+            w = w.max(cw);
         }
-        let w = w.clamp(crate::look::COL_MIN, crate::look::COL_MAX);
-        match k {
-            0 => self.look.w_date = w,
-            1 => self.look.w_type = w,
-            _ => self.look.w_size = w,
-        }
+        self.look.set_col_w(col, w);
         self.save_look();
     }
 
@@ -2559,6 +2773,9 @@ impl App {
     }
 
     pub fn end_search(&mut self) {
+        let tid = self.tab().id;
+        let p = self.tab().active;
+        self.cancel_search(tid, p);
         let pane = self.pane_mut();
         pane.search = None;
         pane.sel.clear();
@@ -3217,6 +3434,29 @@ impl App {
             }
             return true;
         }
+        // the "Choose columns" dialog owns the keys while open
+        if let Some(cc) = self.col_chooser.as_mut() {
+            match vk {
+                0x1B => self.col_chooser = None,
+                0x0D => {
+                    if let Some(cc) = self.col_chooser.take() {
+                        let list = cc.result_cols();
+                        self.look.set_active_cols(cc.profile, list);
+                        self.save_look();
+                    }
+                }
+                0x26 => cc.selected = cc.selected.saturating_sub(1),
+                0x28 => cc.selected = (cc.selected + 1).min(cc.rows.len().saturating_sub(1)),
+                0x20 => {
+                    if let Some(row) = cc.rows.get_mut(cc.selected) {
+                        row.1 = !row.1;
+                    }
+                }
+                _ => {}
+            }
+            self.invalidate();
+            return true;
+        }
         // the library editor owns the keys while open
         if self.lib_edit.is_some() && self.menu.is_none() {
             self.lib_key(vk, ctrl, shift);
@@ -3680,6 +3920,9 @@ impl App {
                 let mut e = MItem::new("Eject", 0xF847, Act::Eject).sep();
                 e.enabled = !self.is_ejecting(&sel[0].path);
                 items.push(e);
+            }
+            if self.can_format_drive(&sel[0].path) {
+                items.push(MItem::new("Format\u{2026}", 0xEDA2, Act::FormatDrive).sep());
             }
             // BitLocker: Unlock drive / Lock drive / Manage BitLocker (Farhadian, 2026-12-04)
             items.extend(self.bde_items(&sel[0].path, false));
@@ -4245,7 +4488,9 @@ impl App {
         let at = self.pv.as_ref().map(|p| p.at).unwrap_or_else(Instant::now);
         self.pv = Some(Pv { idx: i, path: it.path.clone(), data: None, scroll: 0.0, at, from });
         let (p, d) = (it.path.clone(), it.is_dir);
-        self.spawn(move || Msg::Preview { data: crate::preview::load(&p, d) });
+        self.pv_seq += 1;
+        let seq = self.pv_seq;
+        self.spawn(move || Msg::Preview { seq, data: crate::preview::load(&p, d) });
         self.anim();
     }
 
@@ -4297,7 +4542,9 @@ impl App {
                 let next = if k == 6 { page.saturating_sub(1) } else { (page + 1).min(pages.saturating_sub(1)) };
                 if next != page {
                     let p = d.path.clone();
-                    self.spawn(move || Msg::Preview { data: crate::preview::load_page(&p, next) });
+                    self.pv_seq += 1;
+                    let seq = self.pv_seq;
+                    self.spawn(move || Msg::Preview { seq, data: crate::preview::load_page(&p, next) });
                 }
             }
             _ => {}
@@ -4916,10 +5163,11 @@ impl App {
                 j.password = Some(pw);
                 crate::jobs::add_arc(&self.jobs, crate::jobs::Kind::Extract, j);
             }
-            crate::app::PwThen::Browse { archive, .. } => {
+            crate::app::PwThen::Browse { tab, pane, archive, .. } => {
                 crate::arcview::set_password(&archive, Some(pw));
-                let (t, p) = (self.cur, self.tab().active);
-                self.load(t, p, false);
+                if let Some((t, p)) = self.find_pane(tab, pane) {
+                    self.load(t, p, false);
+                }
             }
             crate::app::PwThen::Open { archive, inside } => self.arc_open(archive, inside, Some(pw)),
         }
@@ -5604,7 +5852,7 @@ impl App {
                     _ => none,
                 }
             }
-            Hit::ListBg(p) | Hit::PaneHead(p) | Hit::Header(p, _) | Hit::ColEdge(p, _) | Hit::Scroll(p) => {
+            Hit::ListBg(p) | Hit::PaneHead(p) | Hit::Header(p, _) | Hit::HeaderBg(p) | Hit::ColEdge(p, _) | Hit::Scroll(p) | Hit::HScroll(p) => {
                 let pane = &self.tab().panes[p];
                 (Hit::None, None, if pane.searching() { None } else { pane.dir() })
             }

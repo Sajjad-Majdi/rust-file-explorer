@@ -221,6 +221,31 @@ pub enum SortCol {
     Date,
     Size,
     Type,
+    Meta(crate::cols::ColId),
+}
+
+impl SortCol {
+    pub fn from_col(c: crate::cols::ColId) -> Self {
+        use crate::cols::ColId;
+        match c {
+            ColId::Name => SortCol::Name,
+            ColId::DateModified => SortCol::Date,
+            ColId::Size => SortCol::Size,
+            ColId::Type => SortCol::Type,
+            other => SortCol::Meta(other),
+        }
+    }
+
+    pub fn as_col(self) -> crate::cols::ColId {
+        use crate::cols::ColId;
+        match self {
+            SortCol::Name => ColId::Name,
+            SortCol::Date => ColId::DateModified,
+            SortCol::Size => ColId::Size,
+            SortCol::Type => ColId::Type,
+            SortCol::Meta(c) => c,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -634,6 +659,8 @@ pub struct Pane {
     pub focus: Option<usize>,
     pub anchor: Option<usize>,
     pub scroll: f32,
+    /// horizontal scroll offset in Details view when total column widths exceed the pane width
+    pub hscroll: f32,
     pub sort: (SortCol, bool),
     pub back: Vec<HistoryEntry>,
     pub fwd: Vec<HistoryEntry>,
@@ -688,6 +715,7 @@ impl Pane {
             focus: None,
             anchor: None,
             scroll: 0.0,
+            hscroll: 0.0,
             sort: (SortCol::Date, true),
             back: vec![],
             fwd: vec![],
@@ -809,6 +837,10 @@ impl Pane {
         self.loc.path().map(|p| p.to_path_buf())
     }
     pub fn sort_items(&mut self) {
+        self.sort_items_with_meta(None);
+    }
+
+    pub fn sort_items_with_meta(&mut self, meta: Option<&crate::cols::MetaCache>) {
         // This PC keeps its own order: drives by letter, then the pinned folders as in the sidebar
         if self.loc == Loc::ThisPc {
             return;
@@ -835,6 +867,16 @@ impl Pane {
                 // a library's folders: by how many of its files they hold
                 SortCol::Type if a.count + b.count > 0 => a.count.cmp(&b.count),
                 SortCol::Type => a.ext().cmp(&b.ext()),
+                SortCol::Meta(crate::cols::ColId::Folder) => {
+                    let fa = a.path.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+                    let fb = b.path.parent().map(|p| p.to_string_lossy()).unwrap_or_default();
+                    fmcore::list::natural_cmp(&fa, &fb)
+                }
+                SortCol::Meta(cid) => {
+                    let va = meta.map(|m| m.peek(&a.path, a.modified, a.size, cid)).unwrap_or("");
+                    let vb = meta.map(|m| m.peek(&b.path, b.modified, b.size, cid)).unwrap_or("");
+                    crate::cols::cmp_meta(cid, va, vb)
+                }
             };
             let o = if o == std::cmp::Ordering::Equal { fmcore::list::natural_cmp(&a.name, &b.name) } else { o };
             if desc { o.reverse() } else { o }
@@ -861,6 +903,7 @@ impl Tab {
             pane.fwd.clear();
         }
         pane.back_anim = false;
+        pane.hscroll = 0.0;
         pane.loc = loc;
         if searching { self.trim_search_history(); }
     }

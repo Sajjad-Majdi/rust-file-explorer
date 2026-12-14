@@ -72,7 +72,7 @@ pub enum Msg {
     Upd(crate::upd::UpdMsg),
     Cleanup(u64, crate::cleanup_page::Update),
     Listed { tab: u64, pane: usize, seq: u64, res: Result<Vec<Item>, String>, ms: f64 },
-    Sizes { dir: PathBuf, sizes: HashMap<String, u64>, done: bool },
+    Sizes { dir: PathBuf, seq: u64, sizes: HashMap<String, u64>, done: bool },
     /// search results: Everything's matches and (ranked off the UI thread) the rows to show
     /// search results; `ai` = the AI's note when "AI Search" made them
     Found { tab: u64, pane: usize, seq: u64, res: Result<(u32, Vec<Item>), String>, rows: Vec<Item>, ai: Option<String> },
@@ -82,6 +82,8 @@ pub enum Msg {
     Phones(u64, Vec<fmcore::shell::Drive>),
     /// an eject finished (drive root, how it was ejected)
     Ejected { root: String, res: Result<fmcore::volume::Eject, String> },
+    /// a Format Drive dialog closed
+    Formatted(fmcore::util::Res<()>),
     /// a disc image was mounted (its new drive)
     Mounted { path: PathBuf, res: Result<String, String> },
     Recent(Vec<fmcore::pins::Recent>),
@@ -96,6 +98,8 @@ pub enum Msg {
     Thumb { path: PathBuf, img: Option<(u32, u32, Vec<u8>)> },
     /// a real shell icon (cache key, pixel size, premultiplied pixels)
     Icon { key: String, px: u32, img: Option<crate::sicons::Img> },
+    /// Details-view metadata values read off the UI thread
+    Meta { key: crate::cols::MetaKey, keys: Vec<&'static str>, vals: HashMap<String, String> },
     /// sub-folders that complete the typed path (address bar)
     PathSug { seq: u64, items: Vec<String> },
     /// the wallpaper grid (Accent = Follow desktop)
@@ -103,7 +107,7 @@ pub enum Msg {
     Changed { dir: PathBuf },
     /// the shell's own entries and the apps that open the file (with their icons), for the "Open with" submenu
     ShellMenu { seq: u64, items: Vec<fmcore::menu::MenuItem>, apps: Vec<(fmcore::shell::Handler, Option<fmcore::menu::Icon>)> },
-    Preview { data: preview::Data },
+    Preview { seq: u64, data: preview::Data },
     WhatIs { path: PathBuf, res: Result<crate::ai::FileAnswer, String> },
     Names { seq: u64, res: Result<Vec<String>, String> },
     Toast { text: String, undo: bool },
@@ -178,6 +182,8 @@ pub enum Hit {
     LibDlg(u8),
     /// the toolbar button inside a library: its settings (the editor)
     LibEditBtn,
+    /// contextual library toolbar action (0 Play all, 1 Shuffle, 2 Slideshow)
+    LibAct(u8),
     /// the title of shelf k in pane p (a library's File view on shelves): a click folds or opens it
     Shelf(usize, usize),
     /// the small Empty button at the right end of the sidebar's Recycle Bin row
@@ -187,9 +193,18 @@ pub enum Hit {
     SideThisPc,
     SideSettings,
     SideEdge,
-    /// header divider of a column (pane, 0 date / 1 type / 2 size)
+    /// header divider on the right edge of a column (pane, ColId::to_u8())
     ColEdge(usize, u8),
+    /// column header button (pane, ColId::to_u8())
     Header(usize, u8),
+    /// empty area of the column header strip (right-click opens column chooser)
+    HeaderBg(usize),
+    /// horizontal scrollbar of a Details pane
+    HScroll(usize),
+    /// "Choose columns" modal dialog controls: 0 cancel, 1 OK, 2 move up, 3 move down, 4 reset defaults
+    ColDlg(u8),
+    /// row i in the "Choose columns" modal dialog
+    ColDlgRow(usize),
     Row(usize, usize),
     ListBg(usize),
     PaneHead(usize),
@@ -258,6 +273,7 @@ pub enum Act {
     /// paste into the selected folder (its own menu only)
     PasteInto,
     Eject,
+    FormatDrive,
     /// BitLocker on the drive: 0 unlock (Windows' prompt), 1 lock, 2 Manage BitLocker
     Bde(u8),
     EmptyBin,
@@ -312,6 +328,7 @@ pub enum Act {
     SideNewTab,
     SideUnpin,
     SideEject,
+    SideFormatDrive,
     SideBde(u8),
     SideCopyPath,
     SideProps,
@@ -321,6 +338,12 @@ pub enum Act {
     LibRemove,
     /// turn a library off (kept, not shown in the sidebar or on This PC; on again in Settings > Libraries)
     LibHide,
+    /// column header right-click menu actions (ColId::to_u8())
+    ColToggle(u8),
+    ColFitOne(u8),
+    ColFitAll,
+    ColReset,
+    ColMore,
     /// "More options ›" (the shell's other verbs, Send to)
     MoreMenu,
     /// the menu of a text box (the box is App::menu_field), the EDIT control's own entries
@@ -516,7 +539,7 @@ pub enum PwThen {
     /// run this Extract job again with the password
     Job(crate::jobs::ArcJob),
     /// list the inside of an archive whose names are encrypted
-    Browse { archive: PathBuf, inner: String },
+    Browse { tab: u64, pane: usize, seq: u64, archive: PathBuf },
     /// open one file from inside an archive
     Open { archive: PathBuf, inside: String },
 }
@@ -701,12 +724,20 @@ pub struct App {
     pub thumb_q: Arc<(Mutex<Vec<PathBuf>>, Condvar)>,
     /// real file icons (shell), made off the UI thread
     pub icons: crate::sicons::Icons,
+    /// Details-view metadata properties loaded off the UI thread
+    pub meta: crate::cols::MetaCache,
     /// Windows' app picker was opened: when the window is active again, file-type icons are made anew
     pub assoc_stale: bool,
+    /// registry fingerprint of file associations so external default-app changes refresh icons automatically
+    pub assoc_sig: u64,
     pub thumb_asked: HashSet<PathBuf>,
     pub sizes: HashMap<PathBuf, HashMap<String, u64>>,
     /// folders whose size pass is still running (their unknown cells show "…")
     pub sizes_busy: HashSet<PathBuf>,
+    /// per-directory sequence counter for folder-size passes (rejects stale overlapping replies)
+    pub sizes_seq: HashMap<PathBuf, u64>,
+    /// monotonic sequence for Space preview / PDF page loads (rejects stale rapid page turns)
+    pub pv_seq: u64,
     /// Accent = Follow desktop: the wallpaper as a small colour grid and its colour behind the window now
     pub wall: Option<theme::Wall>,
     pub desk: Option<crate::gfx::C>,
@@ -784,7 +815,11 @@ pub struct App {
     /// the sidebar's order, its drag and its slides (sidebar.rs)
     pub sb: crate::sidebar::SideState,
     /// column divider drag: (column, start x, start width)
-    pub col_drag: Option<(u8, f32, f32)>,
+    pub col_drag: Option<(crate::cols::ColId, f32, f32)>,
+    /// horizontal scrollbar drag: (pane, start x, start hscroll)
+    pub hscroll_drag: Option<(usize, f32, f32)>,
+    /// "Choose columns" modal dialog
+    pub col_chooser: Option<crate::cols::ColChooser>,
     /// the Quick settings size slider is being dragged
     /// the slider being dragged (Q_SIZE or Q_GAP)
     pub qs_drag: Option<u8>,
@@ -1283,12 +1318,31 @@ impl App {
         self.count_visit(&loc);
     }
 
+    /// Cancel any in-flight walk/phone search and drop queued search work for `(tab_id, pane)`.
+    pub fn cancel_search(&self, tab_id: u64, pane: usize) {
+        if let Ok(mut m) = WALK_STOP.lock()
+            && let Some(stop) = m.remove(&(tab_id, pane))
+        {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (m, _) = &*SEARCH_SLOT;
+        if let Ok(mut q) = m.lock() {
+            q.retain(|j| j.0 != (tab_id, pane));
+        }
+    }
+
     pub fn close_tab(&mut self, i: usize) {
         if self.tabs.get(i).is_some_and(|t| t.pane().loc == Loc::Cleanup) {
             if self.cleanup.moving() {
                 return;
             }
             self.close_cleanup();
+        }
+        if let Some(tab) = self.tabs.get(i) {
+            let tid = tab.id;
+            for p in 0..tab.panes.len() {
+                self.cancel_search(tid, p);
+            }
         }
         if self.tabs.len() <= 1 {
             unsafe {
@@ -1432,6 +1486,7 @@ impl App {
 
     pub(crate) fn after_move(&mut self, t: usize, p: usize, search: Option<Box<SearchView>>) {
         let restored = search.is_some();
+        self.cancel_search(self.tabs[t].id, p);
         // every folder opened counts for This PC's Frequent tab
         let loc = self.tabs[t].panes[p].loc.clone();
         self.count_visit(&loc);
@@ -1516,7 +1571,7 @@ impl App {
                     match crate::arcview::children(&archive, &inner, None) {
                         Err(e @ (fmcore::archive::Error::NeedPassword | fmcore::archive::Error::WrongPassword)) => Msg::AskPassword {
                             name: fmcore::archive::file_name(&archive),
-                            then: PwThen::Browse { archive, inner },
+                            then: PwThen::Browse { tab: tab_id, pane: p, seq, archive },
                             wrong: e == fmcore::archive::Error::WrongPassword,
                         },
                         res => Msg::Listed { tab: tab_id, pane: p, seq, res: res.map_err(|e| crate::arcview::say(&e)), ms: s.elapsed().as_secs_f64() * 1000.0 },
@@ -1697,6 +1752,9 @@ impl App {
             return;
         }
         let dir = dir.to_path_buf();
+        let entry = self.sizes_seq.entry(dir.clone()).or_insert(0);
+        *entry += 1;
+        let seq = *entry;
         self.sizes_busy.insert(dir.clone());
         let bg = self.bg.clone();
         let hw = self.hwnd.0 as isize;
@@ -1725,7 +1783,7 @@ impl App {
                 }
                 if last_post.elapsed() > Duration::from_millis(250) {
                     last_post = Instant::now();
-                    post_bg(&bg, hw, Msg::Sizes { dir: dir.clone(), sizes: sizes.clone(), done: false });
+                    post_bg(&bg, hw, Msg::Sizes { dir: dir.clone(), seq, sizes: sizes.clone(), done: false });
                 }
             }
             for name in outside {
@@ -1739,7 +1797,7 @@ impl App {
                 }
             }
             trace(&format!("sizes {}: {} of {} folders in {:.0} ms", dir.display(), sizes.len(), child_dirs.len(), t0.elapsed().as_secs_f64() * 1000.0));
-            post_bg(&bg, hw, Msg::Sizes { dir, sizes, done: true });
+            post_bg(&bg, hw, Msg::Sizes { dir, seq, sizes, done: true });
         });
     }
 
@@ -2022,7 +2080,7 @@ impl App {
         self.invalidate();
     }
 
-    fn find_pane(&mut self, tab: u64, pane: usize) -> Option<(usize, usize)> {
+    pub fn find_pane(&mut self, tab: u64, pane: usize) -> Option<(usize, usize)> {
         let t = self.tabs.iter().position(|t| t.id == tab)?;
         (pane < self.tabs[t].panes.len()).then_some((t, pane))
     }
@@ -2109,7 +2167,10 @@ impl App {
                 }
                 self.anim();
             }
-            Msg::Sizes { dir, sizes, done } => {
+            Msg::Sizes { dir, seq, sizes, done } => {
+                if self.sizes_seq.get(&dir).copied().unwrap_or(0) != seq {
+                    return;
+                }
                 if done {
                     self.sizes_busy.remove(&dir);
                 }
@@ -2165,6 +2226,13 @@ impl App {
             Msg::Drives(seq, d) => self.drives_arrived(seq, d),
             Msg::Phones(seq, d) => self.phones_arrived(seq, d),
             Msg::Ejected { root, res } => self.ejected(root, res),
+            Msg::Formatted(res) => {
+                if let Err(e) = res {
+                    self.toast_err(&e);
+                }
+                self.drives_changed();
+                self.hold_again_soon();
+            }
             Msg::Mounted { path, res } => self.mounted(path, res),
             Msg::Recent(r) => {
                 let same = r.len() == self.recent.len() && r.iter().zip(&self.recent).all(|(a, b)| a.target == b.target && a.used == b.used && a.exists == b.exists);
@@ -2188,6 +2256,12 @@ impl App {
                 }
             }
             Msg::AskPassword { name, then, wrong } => {
+                if let PwThen::Browse { tab, pane, seq, .. } = &then {
+                    let live = self.find_pane(*tab, *pane).is_some_and(|(t, p)| self.tabs[t].panes[p].seq == *seq);
+                    if !live {
+                        return;
+                    }
+                }
                 self.toast = None;
                 self.pw_ask = Some(PwAsk { name, then, field: Field::default(), wrong, show: false });
                 self.invalidate();
@@ -2204,6 +2278,9 @@ impl App {
             }
             Msg::Icon { key, px, img } => {
                 self.icons.done.insert((key, px), img);
+            }
+            Msg::Meta { key, keys, vals } => {
+                self.meta.insert(key, keys, vals);
             }
             Msg::Wall(w) => {
                 if w.is_some() {
@@ -2244,8 +2321,9 @@ impl App {
                     }
                 }
             }
-            Msg::Preview { data } => {
-                if let Some(pv) = self.pv.as_mut()
+            Msg::Preview { seq, data } => {
+                if seq == self.pv_seq
+                    && let Some(pv) = self.pv.as_mut()
                     && pv.path == data.path
                 {
                     self.bitmaps.remove(&PathBuf::from(format!("pv:{}", data.path.display())));
@@ -2848,7 +2926,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_NCLBUTTONDOWN => match wp.0 as u32 {
                 HTMINBUTTON | HTMAXBUTTON | HTCLOSE => {
-                    app.nc_down = app.nc_hover;
+                    app.nc_down = match wp.0 as u32 {
+                        HTMINBUTTON => Hit::Min,
+                        HTMAXBUTTON => Hit::Max,
+                        HTCLOSE => Hit::Close,
+                        _ => Hit::None,
+                    };
                     app.invalidate();
                     LRESULT(0)
                 }
@@ -2911,9 +2994,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
+                app.nc_down = Hit::None;
                 let (x, y) = lparam_xy(lp);
                 app.mouse_up(x as f32 / s, y as f32 / s);
+                let _ = ReleaseCapture();
                 LRESULT(0)
             }
             WM_MBUTTONUP => {
@@ -2942,6 +3026,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.wheel(pt.x as f32 / s, pt.y as f32 / s, d);
                 LRESULT(0)
             }
+            WM_MOUSEHWHEEL => {
+                let d = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+                let mut pt = POINT { x: lparam_xy(lp).0, y: lparam_xy(lp).1 };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                app.hwheel(pt.x as f32 / s, pt.y as f32 / s, d);
+                LRESULT(0)
+            }
             WM_SYSKEYDOWN if wp.0 == 0x73 => {
                 // Alt+F4 (no system menu to do it for us)
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2959,16 +3050,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.invalidate();
                 LRESULT(0)
             }
-            WM_CAPTURECHANGED => {
-                // the sidebar lost the pointer in the middle of a drag (not our own release): the block goes back
-                // (a press that had not moved yet is just dropped, without a click)
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                // External capture loss (Alt+Tab, UAC, OLE drag, popup): cleanly cancel any in-progress drag or press
                 if app.sb.drag.is_some() && GetKeyState(VK_LBUTTON.0 as i32) < 0 {
                     app.side_cancel();
-                    app.invalidate();
                 }
-                if app.marquee.is_some() || app.side_drag.is_some() || app.text_drag.is_some() {
+                let had_drag = app.marquee.is_some()
+                    || app.side_drag.is_some()
+                    || app.col_drag.is_some()
+                    || app.qs_drag.is_some()
+                    || app.drag_scroll.is_some()
+                    || app.hscroll_drag.is_some()
+                    || app.text_drag.is_some();
+                if had_drag {
                     app.mouse_up(app.mx, app.my);
                 }
+                app.press = None;
+                app.press_ws = false;
+                app.press_collapse = false;
+                app.slow_click = None;
+                app.pressed = Hit::None;
+                app.press_f.only(None);
+                app.nc_down = Hit::None;
+                app.invalidate();
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -3030,21 +3134,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
-                // the Windows theme or accent may have changed: the whole palette follows it live (and a new
-                // wallpaper when the accent follows the desktop)
+                // the Windows theme, accent or default app associations may have changed
                 app.apply_theme();
                 app.cleanup_motion_changed();
                 app.refresh_desk();
+                if msg == WM_SETTINGCHANGE && app.assoc_changed() {
+                    app.refresh_type_icons();
+                }
                 LRESULT(0)
             }
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) == 0 {
+                    app.nc_down = Hit::None;
                     app.close_popups();
                     // the window lost the keys: a rename in progress is kept, as in Explorer
                     app.inline_blur();
                 } else {
-                    if app.assoc_stale {
-                        // back from Windows' app picker: a new default app brings its own file icons
+                    if app.assoc_stale || app.assoc_changed() {
+                        // back from Windows' app picker, Windows Settings, or an installer: refresh file-type icons
                         app.assoc_stale = false;
                         app.refresh_type_icons();
                     }
@@ -3075,7 +3182,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         | Hit::PlaceChk(_) | Hit::PlaceExp(_) | Hit::Xfer | Hit::XferHead(_) | Hit::Job(..) | Hit::Clash(..) | Hit::SameChoice(_)
                         | Hit::Pv(_) | Hit::Cleanup(_) | Hit::SideBinEmpty => IDC_HAND,
                         Hit::LibDlg(k) if k != 10 && k != 11 => IDC_HAND,
-                        Hit::LibEditBtn => IDC_HAND,
+                        Hit::LibEditBtn | Hit::LibAct(_) | Hit::ColDlg(_) => IDC_HAND,
                         _ => IDC_ARROW,
                     };
                     SetCursor(LoadCursorW(None, cur).ok());
@@ -3330,10 +3437,14 @@ pub fn run(o: Opts) -> i32 {
             bmp_target: 0,
             thumb_q: Arc::new((Mutex::new(vec![]), Condvar::new())),
             icons: crate::sicons::Icons::default(),
+            meta: crate::cols::MetaCache::default(),
             assoc_stale: false,
+            assoc_sig: assoc_fingerprint(&[]),
             thumb_asked: HashSet::new(),
             sizes: HashMap::new(),
             sizes_busy: HashSet::new(),
+            sizes_seq: HashMap::new(),
+            pv_seq: 0,
             wall: None,
             desk: None,
             rail_scroll: 0.0,
@@ -3390,6 +3501,8 @@ pub fn run(o: Opts) -> i32 {
             side_drag: None,
             sb: crate::sidebar::SideState { order: fmcore::sideorder::SideOrder::load(), ..Default::default() },
             col_drag: None,
+            hscroll_drag: None,
+            col_chooser: None,
             qs_drag: None,
             thumb_zoom: Arc::new(std::sync::atomic::AtomicU32::new(100)),
             side_open: false,
@@ -3492,6 +3605,11 @@ pub fn run(o: Opts) -> i32 {
                 let bg = app.bg.clone();
                 let hw = hwnd.0 as isize;
                 crate::sicons::start(app.icons.q.clone(), move |key, px, img| post_bg(&bg, hw, Msg::Icon { key, px, img }));
+            }
+            {
+                let bg = app.bg.clone();
+                let hw = hwnd.0 as isize;
+                crate::cols::start_meta_worker(app.meta.q.clone(), move |key, keys, vals| post_bg(&bg, hw, Msg::Meta { key, keys, vals }));
             }
             let q = app.thumb_q.clone();
             let bg = app.bg.clone();
@@ -3662,9 +3780,86 @@ pub fn in_hidden_folder(dir: &Path, cache: &mut HashMap<PathBuf, bool>) -> bool 
 /// in_hidden_folder answers, kept for the whole run (a folder's hidden flag rarely changes)
 pub static HIDDEN_DIRS: std::sync::LazyLock<Mutex<HashMap<PathBuf, bool>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Fast (~0.05 ms, zero shell DLLs) registry fingerprint of Windows file-type associations.
+/// Combines last-write times of `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts`
+/// and `HKCU\Software\Classes` plus the `ProgId` of `UserChoice` / `UserChoiceLatest` for cached extensions.
+pub fn assoc_fingerprint(exts: &[String]) -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW};
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    let hash_key_mtime = |h: &mut u64, sub: &str| {
+        let w = fmcore::util::wide(sub);
+        let mut hk = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, windows::core::PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hk) }.is_ok() {
+            let mut ft = FILETIME::default();
+            if unsafe { RegQueryInfoKeyW(hk, None, None, None, None, None, None, None, None, None, None, Some(&mut ft)) }.is_ok() {
+                mix(h, &ft.dwLowDateTime.to_le_bytes());
+                mix(h, &ft.dwHighDateTime.to_le_bytes());
+            }
+            unsafe {
+                let _ = RegCloseKey(hk);
+            }
+        }
+    };
+    let hash_reg_str = |h: &mut u64, sub: &str, val: &str| {
+        let w = fmcore::util::wide(sub);
+        let mut hk = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, windows::core::PCWSTR(w.as_ptr()), Some(0), KEY_READ, &mut hk) }.is_ok() {
+            let vw = fmcore::util::wide(val);
+            let mut buf = [0u8; 256];
+            let mut len = buf.len() as u32;
+            let mut ty = REG_VALUE_TYPE(0);
+            let name = if val.is_empty() { windows::core::PCWSTR::null() } else { windows::core::PCWSTR(vw.as_ptr()) };
+            if unsafe { RegQueryValueExW(hk, name, None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut len)) }.is_ok() {
+                mix(h, &buf[..(len as usize).min(buf.len())]);
+            }
+            unsafe {
+                let _ = RegCloseKey(hk);
+            }
+        }
+    };
+    hash_key_mtime(&mut h, r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts");
+    hash_key_mtime(&mut h, r"Software\Classes");
+    for ext in exts {
+        if ext.is_empty() {
+            continue;
+        }
+        mix(&mut h, ext.as_bytes());
+        hash_reg_str(&mut h, &format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice"), "ProgId");
+        hash_reg_str(&mut h, &format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoiceLatest\ProgId"), "ProgId");
+        hash_reg_str(&mut h, &format!(r"Software\Classes\.{ext}"), "");
+    }
+    h
+}
+
 impl App {
-    /// File-type icons are made again (after a default app changed): the shell's own image list is reset and every
-    /// per-type icon in the cache is dropped, so the rows ask for them anew.
+    /// Check if Windows file-type associations changed since the last check.
+    pub fn assoc_changed(&mut self) -> bool {
+        let mut exts: Vec<String> = self
+            .icons
+            .done
+            .keys()
+            .filter_map(|(k, _)| k.strip_prefix("e|").map(String::from))
+            .collect();
+        exts.sort();
+        exts.dedup();
+        let sig = assoc_fingerprint(&exts);
+        if sig != self.assoc_sig {
+            self.assoc_sig = sig;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// File-type icons are made again (after a default app changed): the shell's own image list is reset,
+    /// cached D2D icon bitmaps are dropped, and every per-type icon in the cache is evicted so rows reload cleanly.
     pub fn refresh_type_icons(&mut self) {
         unsafe {
             use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -3678,7 +3873,106 @@ impl App {
         }
         self.icons.done.retain(|k, _| !k.0.starts_with("e|"));
         self.icons.asked.retain(|k| !k.0.starts_with("e|"));
+        // Drop cached GPU bitmaps for per-extension icons (keys look like "icon|20|e|mkv")
+        self.bitmaps.retain(|k, _| !k.to_string_lossy().contains("|e|"));
+        self.assoc_sig = assoc_fingerprint(&[]);
         self.invalidate();
+    }
+
+    /// Effective library profile for Details columns and contextual toolbar actions (None outside a library file view).
+    pub fn lib_profile_of(&self, p: usize) -> Option<fmcore::libraries::LibProfile> {
+        let pane = self.tab().panes.get(p)?;
+        if pane.searching() || pane.lib_list() {
+            return None;
+        }
+        pane.loc.lib().map(|l| l.profile())
+    }
+
+    /// Columns currently active in pane `p` (Recycle Bin and library folder lists keep their dedicated layouts).
+    pub fn pane_cols(&self, p: usize) -> Vec<crate::cols::ColId> {
+        use crate::cols::ColId;
+        let Some(pane) = self.tab().panes.get(p) else { return vec![ColId::Name] };
+        if pane.loc == Loc::RecycleBin || (pane.lib_list() && !pane.searching()) {
+            let mut out = vec![ColId::Name];
+            if self.look.col_date {
+                out.push(ColId::DateModified);
+            }
+            out.push(ColId::Type);
+            if self.look.col_size {
+                out.push(ColId::Size);
+            }
+            return out;
+        }
+        self.look.active_cols(self.lib_profile_of(p))
+    }
+
+    /// Contextual library toolbar actions: 0 = Play all / Play, 1 = Shuffle, 2 = Slideshow.
+    pub fn lib_media_action(&mut self, kind: u8) {
+        let pane = self.pane();
+        let Some(lib) = pane.loc.lib() else { return };
+        let profile = lib.profile();
+        let rows = pane.rows();
+        let picked: Vec<PathBuf> = {
+            let sel = pane.selected();
+            let src: Vec<&Item> = if !sel.is_empty() {
+                sel.iter().filter(|i| !i.is_dir).collect()
+            } else {
+                rows.iter().filter(|i| !i.is_dir).collect()
+            };
+            src.into_iter().map(|i| i.path.clone()).collect()
+        };
+        if picked.is_empty() {
+            self.toast("No media files in this view", "", false);
+            return;
+        }
+        match kind {
+            2 if profile == fmcore::libraries::LibProfile::Pictures => {
+                crate::viewer::open_slideshow(self, picked);
+            }
+            0 | 1 => {
+                let mut list = picked;
+                if kind == 1 && list.len() > 1 {
+                    // Fisher-Yates shuffle seeded from current monotonic + wall time
+                    let mut seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0x9e3779b97f4a7c15);
+                    for i in (1..list.len()).rev() {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let j = (seed as usize) % (i + 1);
+                        list.swap(i, j);
+                    }
+                }
+                if list.len() == 1 {
+                    if let Err(e) = fmcore::shell::open_file(&list[0]) {
+                        self.toast_err(&e);
+                    }
+                    return;
+                }
+                let dir = std::env::temp_dir().join("RustFileExplorer");
+                let _ = std::fs::create_dir_all(&dir);
+                let name = if kind == 1 { "shuffle.m3u8" } else { "play-all.m3u8" };
+                let playlist = dir.join(name);
+                let mut body = String::from("#EXTM3U\r\n");
+                for p in &list {
+                    body.push_str(&p.to_string_lossy());
+                    body.push_str("\r\n");
+                }
+                if std::fs::write(&playlist, body.as_bytes()).is_ok() {
+                    if fmcore::shell::open_file(&playlist).is_err() {
+                        // Fallback if no app is registered for .m3u8: open the first track directly
+                        if let Err(e) = fmcore::shell::open_file(&list[0]) {
+                            self.toast_err(&e);
+                        }
+                    }
+                } else if let Err(e) = fmcore::shell::open_file(&list[0]) {
+                    self.toast_err(&e);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

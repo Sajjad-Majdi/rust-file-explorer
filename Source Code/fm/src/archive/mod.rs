@@ -451,12 +451,29 @@ pub fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Safe sibling temp path for atomic extraction (caps stem at 120 chars so 240–255 char filenames never exceed
+/// Windows' 255-char component limit, and includes PID + counter so concurrent extractions never collide).
+pub(crate) fn temp_path(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let short: String = file_name(target).chars().take(120).collect();
+    target.with_file_name(format!("~{short}.{:x}{n:x}.fmpart", std::process::id()))
+}
+
 /// Walk the sources for `create`: (path on disk, inside path with `/`, is_dir), folders before their contents.
+/// Reparse points (directory symlinks and NTFS junctions) are skipped so archiving never fails with Access Denied
+/// or loops infinitely on cyclic junctions.
 pub fn walk_sources(sources: &[PathBuf]) -> AResult<Vec<(PathBuf, String, bool)>> {
+    use std::os::windows::fs::MetadataExt;
     let mut out = vec![];
     fn walk(disk: &Path, inside: String, out: &mut Vec<(PathBuf, String, bool)>) -> AResult<()> {
         let md = std::fs::symlink_metadata(disk)?;
-        if md.is_dir() {
+        let attrs = md.file_attributes();
+        if attrs & crate::util::ATTR_REPARSE != 0 {
+            return Ok(());
+        }
+        if attrs & crate::util::ATTR_DIRECTORY != 0 {
             out.push((disk.to_path_buf(), inside.clone(), true));
             let mut kids: Vec<_> = std::fs::read_dir(disk)?.filter_map(|e| e.ok()).collect();
             kids.sort_by_key(|e| e.file_name());

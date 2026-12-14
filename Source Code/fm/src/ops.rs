@@ -166,16 +166,21 @@ impl Ctx<'_> {
             return Err(Cancelled);
         }
         self.wait_if_paused();
-        let Ok(smd) = std::fs::metadata(src) else {
+        let Ok(smd) = std::fs::symlink_metadata(src) else {
             self.err(format!("not found: {}", src.display()));
             return Ok(());
         };
-        let src_dir = smd.is_dir();
+        use std::os::windows::fs::MetadataExt;
+        let s_attrs = smd.file_attributes();
+        let src_reparse = s_attrs & ATTR_REPARSE != 0;
+        let src_dir = (s_attrs & ATTR_DIRECTORY != 0) && !src_reparse;
         let mut dst = dst.to_path_buf();
         // A move that only changes letter case ("a.txt" -> "A.txt") is a plain rename, not a conflict.
         let case_only = self.mode == Mode::Move && path_eq(src, &dst) && src.as_os_str() != dst.as_os_str();
         if journal::exists(&dst) && !case_only {
-            let dst_dir = dst.is_dir();
+            let dst_dir = std::fs::symlink_metadata(&dst)
+                .map(|m| (m.file_attributes() & ATTR_DIRECTORY != 0) && (m.file_attributes() & ATTR_REPARSE == 0))
+                .unwrap_or(false);
             if path_eq(src, &dst) {
                 if self.conflict == Conflict::KeepBoth {
                     dst = unique_name(&dst);
@@ -183,7 +188,7 @@ impl Ctx<'_> {
                     self.skip(src, &smd);
                     return Ok(());
                 }
-            } else if src_dir && dst_dir && self.conflict != Conflict::KeepBoth {
+            } else if src_dir && dst_dir && !matches!(self.conflict, Conflict::KeepBoth | Conflict::Skip) {
                 return self.merge(src, &dst);
             } else {
                 match self.conflict {
@@ -233,7 +238,11 @@ impl Ctx<'_> {
                         return Ok(());
                     }
                 }
-                // Another volume.
+                // Another volume: never recurse into directory junctions/symlinks (that would empty the link target).
+                if src_reparse && (s_attrs & ATTR_DIRECTORY != 0) {
+                    self.err(format!("cannot move folder link across drives: {}", src.display()));
+                    return Ok(());
+                }
                 if src_dir {
                     if let Err(e) = std::fs::create_dir(&dst) {
                         self.fail(src, &dst, record, e.kind() == std::io::ErrorKind::PermissionDenied, format!("cannot create {}: {e}", dst.display()));
@@ -251,6 +260,10 @@ impl Ctx<'_> {
                 }
             }
             Mode::Copy => {
+                if src_reparse && (s_attrs & ATTR_DIRECTORY != 0) {
+                    self.err(format!("cannot copy folder link: {}", src.display()));
+                    return Ok(());
+                }
                 if src_dir {
                     if let Err(e) = std::fs::create_dir(&dst) {
                         self.fail(src, &dst, record, e.kind() == std::io::ErrorKind::PermissionDenied, format!("cannot create {}: {e}", dst.display()));

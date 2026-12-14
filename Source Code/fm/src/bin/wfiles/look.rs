@@ -1,6 +1,9 @@
 //! Settings > Personalize: how the window looks. Kept in its own file, `look.json`, next to fm.json
 //! (%LOCALAPPDATA%\WinTools, or WFM_DATA_DIR). Every value applies live.
+use crate::cols::{self, ColId};
+use fmcore::libraries::LibProfile;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub const BACKDROPS: [&str; 4] = ["Mica", "Mica Alt", "Acrylic", "Solid"];
 pub const TRANSPARENCY: [&str; 4] = ["Off", "Low", "Medium", "High"];
@@ -119,6 +122,12 @@ pub struct Look {
     pub w_date: f32,
     pub w_size: f32,
     pub w_type: f32,
+    /// custom widths per column key ("name", "date", "artist", ...)
+    pub col_widths: HashMap<String, f32>,
+    /// custom column order for general folders (empty = legacy col_date/col_type/col_size)
+    pub columns: Vec<String>,
+    /// per-library-profile column overrides ("music", "videos", "pictures", "documents", "general")
+    pub lib_columns: HashMap<String, Vec<String>>,
     /// "thispc", "last" or a folder path
     pub start: String,
     /// the folder open when the window last closed
@@ -177,6 +186,9 @@ impl Default for Look {
             w_date: 150.0,
             w_size: 92.0,
             w_type: 130.0,
+            col_widths: HashMap::new(),
+            columns: vec![],
+            lib_columns: HashMap::new(),
             start: "thispc".into(),
             last: String::new(),
             win: None,
@@ -243,6 +255,35 @@ impl Look {
             w_date: v["width_date"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_date),
             w_size: v["width_size"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_size),
             w_type: v["width_type"].as_f64().map(|x| (x as f32).clamp(COL_MIN, COL_MAX)).unwrap_or(d.w_type),
+            col_widths: v["col_widths"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            let c = ColId::from_key(k)?;
+                            let w = val.as_f64()? as f32;
+                            let max_w = if c == ColId::Name { 900.0 } else { COL_MAX };
+                            Some((c.key().to_string(), w.clamp(c.min_width(), max_w)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            columns: v["columns"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            lib_columns: v["lib_columns"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, val)| {
+                            let arr = val.as_array()?;
+                            let list: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                            (!list.is_empty()).then_some((k.clone(), list))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             start: v["start"].as_str().filter(|s| !s.is_empty()).unwrap_or("thispc").to_string(),
             last: v["last"].as_str().unwrap_or("").to_string(),
             win: v["window"].as_array().filter(|a| a.len() == 5).map(|a| {
@@ -263,10 +304,94 @@ impl Look {
     pub fn to_json(&self) -> Value {
         // (a second object: one json! this big hits serde_json's macro recursion limit)
         let mut v = self.to_json_main();
-        if let (Some(o), Value::Object(more)) = (v.as_object_mut(), json!({"pc_frequent": self.pc_frequent, "pc_tab": self.pc_tab, "show_frequent": self.show_frequent})) {
+        let widths: serde_json::Map<String, Value> = self.col_widths.iter().map(|(k, w)| (k.clone(), json!(w.round()))).collect();
+        if let (Some(o), Value::Object(more)) = (
+            v.as_object_mut(),
+            json!({
+                "pc_frequent": self.pc_frequent,
+                "pc_tab": self.pc_tab,
+                "show_frequent": self.show_frequent,
+                "col_widths": widths,
+                "columns": self.columns,
+                "lib_columns": self.lib_columns,
+            }),
+        ) {
             o.extend(more);
         }
         v
+    }
+
+    pub fn col_w(&self, col: ColId) -> f32 {
+        if let Some(&w) = self.col_widths.get(col.key()) {
+            return w;
+        }
+        match col {
+            ColId::DateModified => self.w_date,
+            ColId::Size => self.w_size,
+            ColId::Type => self.w_type,
+            _ => col.default_width(),
+        }
+    }
+
+    pub fn set_col_w(&mut self, col: ColId, w: f32) {
+        let max_w = if col == ColId::Name { 900.0 } else { COL_MAX };
+        let w = w.clamp(col.min_width(), max_w).round();
+        self.col_widths.insert(col.key().to_string(), w);
+        match col {
+            ColId::DateModified => self.w_date = w,
+            ColId::Size => self.w_size = w,
+            ColId::Type => self.w_type = w,
+            _ => {}
+        }
+    }
+
+    /// Active Details columns for either a general folder (`profile == None`) or a library file view.
+    pub fn active_cols(&self, profile: Option<LibProfile>) -> Vec<ColId> {
+        if let Some(p) = profile {
+            if let Some(saved) = self.lib_columns.get(p.key())
+                && !saved.is_empty()
+            {
+                return cols::parse_cols(saved);
+            }
+            return cols::profile_defaults(Some(p));
+        }
+        if !self.columns.is_empty() {
+            return cols::parse_cols(&self.columns);
+        }
+        let mut out = vec![ColId::Name];
+        if self.col_date {
+            out.push(ColId::DateModified);
+        }
+        if self.col_type {
+            out.push(ColId::Type);
+        }
+        if self.col_size {
+            out.push(ColId::Size);
+        }
+        out
+    }
+
+    pub fn set_active_cols(&mut self, profile: Option<LibProfile>, list: Vec<ColId>) {
+        let keys: Vec<String> = list.iter().filter(|c| **c != ColId::Name).map(|c| c.key().to_string()).collect();
+        if let Some(p) = profile {
+            self.lib_columns.insert(p.key().to_string(), keys);
+        } else {
+            self.col_date = list.contains(&ColId::DateModified);
+            self.col_type = list.contains(&ColId::Type);
+            self.col_size = list.contains(&ColId::Size);
+            self.columns = keys;
+        }
+    }
+
+    pub fn reset_active_cols(&mut self, profile: Option<LibProfile>) {
+        if let Some(p) = profile {
+            self.lib_columns.remove(p.key());
+        } else {
+            self.columns.clear();
+            self.col_date = true;
+            self.col_type = false;
+            self.col_size = true;
+        }
     }
 
     fn to_json_main(&self) -> Value {

@@ -160,7 +160,7 @@ pub fn recycle(paths: &[PathBuf]) -> Res<Vec<Recycled>> {
     }
     let mut list: Vec<u16> = vec![];
     for p in paths {
-        if !p.exists() {
+        if !journal_exists(p) {
             return Err(format!("not found: {}", p.display()));
         }
         if !has_recycle_bin(p) {
@@ -204,10 +204,10 @@ pub fn recycle(paths: &[PathBuf]) -> Res<Vec<Recycled>> {
 
 /// Put a recycled item back where it was. Fails (and changes nothing) when something already uses that path.
 pub fn restore(r: &Recycled) -> Res<()> {
-    if r.original.exists() {
+    if journal_exists(&r.original) {
         return Err(format!("cannot restore: {} already exists", r.original.display()));
     }
-    if !r.data.exists() {
+    if !journal_exists(&r.data) {
         return Err(format!("cannot restore {}: it is no longer in the Recycle Bin", r.original.display()));
     }
     if let Some(parent) = r.original.parent() {
@@ -233,26 +233,34 @@ fn journal_exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-/// Delete for good (no Recycle Bin). Clears read-only flags first. Folders are removed with all their content.
+/// Delete for good (no Recycle Bin). Clears read-only flags first. Real folders are removed with all their content;
+/// directory symlinks and NTFS junctions are unlinked directly without touching their target.
 pub fn delete_permanently(p: &Path) -> Res<()> {
+    use std::os::windows::fs::MetadataExt;
     let md = std::fs::symlink_metadata(p).map_err(|_| format!("not found: {}", p.display()))?;
+    let attrs = md.file_attributes();
+    let is_dir = attrs & ATTR_DIRECTORY != 0;
+    let is_reparse = attrs & ATTR_REPARSE != 0;
     clear_readonly(p);
-    if md.is_dir() && !md.file_type().is_symlink() {
-        // Clear read-only below, then remove the tree.
+    if is_dir && !is_reparse {
+        // Clear read-only below, skipping any nested junctions / directory symlinks, then remove the tree.
         let mut stack = vec![p.to_path_buf()];
         while let Some(d) = stack.pop() {
             if let Ok(rd) = std::fs::read_dir(&d) {
                 for e in rd.flatten() {
                     let ep = e.path();
                     clear_readonly(&ep);
-                    if e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
-                        stack.push(ep);
+                    if let Ok(emd) = std::fs::symlink_metadata(&ep) {
+                        let ea = emd.file_attributes();
+                        if (ea & ATTR_DIRECTORY != 0) && (ea & ATTR_REPARSE == 0) {
+                            stack.push(ep);
+                        }
                     }
                 }
             }
         }
         std::fs::remove_dir_all(p).map_err(|e| format!("cannot delete {}: {e}", p.display()))
-    } else if md.is_dir() {
+    } else if is_dir {
         std::fs::remove_dir(p).map_err(|e| format!("cannot delete {}: {e}", p.display()))
     } else {
         std::fs::remove_file(p).map_err(|e| format!("cannot delete {}: {e}", p.display()))

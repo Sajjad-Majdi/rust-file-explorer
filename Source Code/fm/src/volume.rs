@@ -61,6 +61,28 @@ pub fn letter_of(drive: &str) -> Res<char> {
     }
 }
 
+/// Can this drive be formatted? (Local fixed / removable / ramdisk volumes only; never discs, network shares, or phones.)
+pub fn can_format(kind: &str, read_only: bool) -> bool {
+    !read_only && matches!(kind, "fixed" | "removable" | "ramdisk")
+}
+
+/// Open Windows' native Format Drive dialog (`SHFormatDrive`) for `drive` (e.g. `"E:\\"`).
+/// Blocking (modal dialog): call from a worker thread.
+pub fn format_drive(hwnd: isize, drive: &str) -> Res<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{SHFMT_ID_DEFAULT, SHFMT_OPT, SHFormatDrive};
+    let l = letter_of(drive)?;
+    if is_system_drive(l) {
+        return Err(format!("Cannot format the Windows system drive ({l}:)"));
+    }
+    let idx = (l as u8 - b'A') as u32;
+    let _c = com();
+    unsafe {
+        let _ = SHFormatDrive(HWND(hwnd as *mut _), idx, SHFMT_ID_DEFAULT, SHFMT_OPT(0));
+    }
+    Ok(())
+}
+
 /// The drive Windows runs from: never ejected.
 fn is_system_drive(l: char) -> bool {
     let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());

@@ -292,48 +292,81 @@ pub fn content_h(a: &App, t: usize, p: usize) -> f32 {
 }
 
 /// Columns of the details / list view: Name, then Date modified, Type, Size from the right. When the pane is too
-/// narrow the extra columns drop out (Type first, then Date, then Size) so Name keeps NAME_MIN.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ColPos {
-    pub name: (f32, f32),
-    pub date: Option<(f32, f32)>,
-    pub ty: Option<(f32, f32)>,
-    pub size: Option<(f32, f32)>,
+/// One laid-out column in Details view (in window coordinates, already offset by `hscroll`).
+#[derive(Clone, Copy, Debug)]
+pub struct ColSlot {
+    pub col: crate::cols::ColId,
+    /// left edge of the column's text (for `Name`, this is after the icon)
+    pub x: f32,
+    /// text width of the column
+    pub w: f32,
+    /// left edge of the column cell itself (same as `x` except for `Name`, where it includes the icon)
+    pub cell_x: f32,
+    /// total width of the column cell (for header button & right-edge resize divider)
+    pub cell_w: f32,
 }
 
-pub fn col_pos(a: &App, r: Rect, name_x: f32) -> ColPos {
-    let lk = &a.look;
-    let right = r.r() - 10.0;
-    // the Recycle Bin always shows where each item came from (in the Type column's place)
-    let bin = a.pane().loc == Loc::RecycleBin;
-    let lib_list = a.pane().lib_list() && !a.pane().searching();
-    let mut want = [(lk.col_date, lk.w_date), (lk.col_type || bin || lib_list, if bin { lk.w_type.max(220.0) } else { lk.w_type }), (lk.col_size, lk.w_size)];
-    let total = |w: &[(bool, f32)]| w.iter().filter(|c| c.0).map(|c| c.1 + 12.0).sum::<f32>();
-    for drop in [1usize, 0, 2] {
-        if right - name_x - total(&want) >= crate::look::NAME_MIN {
-            break;
-        }
-        want[drop].0 = false;
+/// Complete Details-view column layout for one pane.
+#[derive(Clone, Debug, Default)]
+pub struct ColLayout {
+    pub slots: Vec<ColSlot>,
+    /// total width of all columns (unscrolled)
+    pub total_w: f32,
+    /// max horizontal scroll offset
+    pub max_hscroll: f32,
+    /// clamped horizontal scroll offset actually applied
+    pub hscroll: f32,
+}
+
+impl ColLayout {
+    pub fn name(&self) -> (f32, f32) {
+        self.slots.first().map(|s| (s.x, s.w)).unwrap_or((0.0, 0.0))
     }
-    let mut x = right;
-    let mut out = ColPos::default();
-    if want[2].0 {
-        x -= want[2].1;
-        out.size = Some((x, want[2].1));
-        x -= 12.0;
+}
+
+/// Lay out all active Details columns left-to-right (just like Windows Explorer), so EVERY column
+/// (column 1, 2, 3, ...) has its own independent width and a right-edge resize divider.
+pub fn col_layout(a: &App, p: usize, r: Rect, isz: f32) -> ColLayout {
+    use crate::cols::ColId;
+    let cols = a.pane_cols(p);
+    let bin = a.tab().panes.get(p).is_some_and(|pn| pn.loc == Loc::RecycleBin);
+    let gap = 12.0;
+    let icon_pad = 10.0 + isz + 10.0;
+    let other_widths: Vec<(ColId, f32)> = cols
+        .iter()
+        .skip(1)
+        .map(|&c| {
+            let mut w = a.look.col_w(c);
+            if bin && c == ColId::Type {
+                w = w.max(220.0);
+            }
+            (c, w)
+        })
+        .collect();
+    let others_total: f32 = other_widths.iter().map(|(_, w)| *w + gap).sum();
+    let avail = (r.w - 20.0).max(0.0);
+    // If the user has not explicitly resized Name, fill remaining space cleanly down to its default width.
+    let name_cell_w = if let Some(&saved) = a.look.col_widths.get("name") {
+        saved
+    } else {
+        (avail - others_total).max(ColId::Name.default_width())
+    };
+    let total_w = 10.0 + name_cell_w + others_total + 12.0;
+    let max_hscroll = (total_w - r.w).max(0.0);
+    let hscroll = a.tab().panes.get(p).map(|pn| pn.hscroll).unwrap_or(0.0).clamp(0.0, max_hscroll);
+
+    let mut slots = Vec::with_capacity(cols.len());
+    let mut x = r.x + 10.0 - hscroll;
+    // Column 0: Name (cell includes icon + text)
+    let name_text_x = x + (icon_pad - 10.0);
+    let name_text_w = (name_cell_w - (icon_pad - 10.0)).max(40.0);
+    slots.push(ColSlot { col: ColId::Name, x: name_text_x, w: name_text_w, cell_x: x, cell_w: name_cell_w });
+    x += name_cell_w + gap;
+    for (c, w) in other_widths {
+        slots.push(ColSlot { col: c, x, w, cell_x: x, cell_w: w });
+        x += w + gap;
     }
-    if want[1].0 {
-        x -= want[1].1;
-        out.ty = Some((x, want[1].1));
-        x -= 12.0;
-    }
-    if want[0].0 {
-        x -= want[0].1;
-        out.date = Some((x, want[0].1));
-        x -= 12.0;
-    }
-    out.name = (name_x, (x - name_x).max(0.0));
-    out
+    ColLayout { slots, total_w, max_hscroll, hscroll }
 }
 
 impl App {
@@ -824,8 +857,27 @@ impl App {
         }
     }
 
-    /// Widths of the address row's Clean up, New, Sort and Quick settings buttons (all 0 with the command bar under
-    /// it). Sort lives inside Quick settings there (Sajjad, 2026-11-26), so its width is always 0.
+    /// Contextual media action buttons for the active library view: (action_id, label, glyph).
+    fn lib_toolbar_actions(&self) -> Vec<(u8, &'static str, u32)> {
+        use fmcore::libraries::LibProfile;
+        let pane = self.pane();
+        let Some(lib) = pane.loc.lib() else { return vec![] };
+        if pane.lib_list() || pane.searching() {
+            return vec![];
+        }
+        let has_sel = !pane.sel.is_empty();
+        match lib.profile() {
+            LibProfile::Music => vec![
+                (0, if has_sel { "Play" } else { "Play all" }, 0xE768),
+                (1, "Shuffle", 0xE8B1),
+            ],
+            LibProfile::Videos => vec![(0, if has_sel { "Play" } else { "Play all" }, 0xE768)],
+            LibProfile::Pictures => vec![(2, "Slideshow", 0xE786)],
+            _ => vec![],
+        }
+    }
+
+    /// Widths of the address row's Clean up, New, Library actions + settings, and Quick settings buttons.
     fn toolbar_widths(&mut self) -> (f32, f32, f32, f32) {
         if self.cmd_bar() {
             return (0.0, 0.0, 0.0, 0.0);
@@ -841,9 +893,18 @@ impl App {
         };
         let new = if this_pc || self.w >= 560.0 { self.toolbar_action_width("New") } else { 0.0 };
         let view = if self.toolbar_compact() { 34.0 } else { 53.0 };
-        // inside a library: its settings, next to Quick settings
-        let lib = if matches!(self.pane().loc, Loc::Lib(..)) { 34.0 } else { 0.0 };
-        (cleanup, new, lib, view)
+        // inside a library: contextual media actions (Play all / Shuffle / Slideshow) + its settings button
+        let lib_acts = self.lib_toolbar_actions();
+        let mut lib_w = 0.0;
+        for (_, label, _) in &lib_acts {
+            lib_w += self.toolbar_action_width(label) + 4.0;
+        }
+        if matches!(self.pane().loc, Loc::Lib(..)) {
+            lib_w += 34.0;
+        } else if lib_w > 0.0 {
+            lib_w -= 4.0;
+        }
+        (cleanup, new, lib_w, view)
     }
 
     pub fn omni_rect(&mut self) -> Rect {
@@ -1023,6 +1084,17 @@ impl App {
             self.toolbar_action(Rect::new(x, y, cw, 32.0), "Restore", 0xE777, nsel > 0, Hit::Cmd(9), t);
             x += cw + 4.0;
         }
+        // Contextual library actions (Music: Play all / Shuffle, Videos: Play all, Pictures: Slideshow)
+        let lib_acts = self.lib_toolbar_actions();
+        if !lib_acts.is_empty() {
+            let has_files = self.pane().rows().iter().any(|i| !i.is_dir);
+            sep(self, &mut x);
+            for (aid, label, glyph) in lib_acts {
+                let cw = self.toolbar_action_width(label);
+                self.toolbar_action(Rect::new(x, y, cw, 32.0), label, glyph, has_files, Hit::LibAct(aid), t);
+                x += cw + 4.0;
+            }
+        }
         sep(self, &mut x);
         let open = self.drop_open(DropKind::CmdMore);
         let mr = Rect::new(x, y, 36.0, 32.0);
@@ -1100,8 +1172,19 @@ impl App {
         // every page (the parts that do not apply there are greyed inside the panel).
         let _ = cleanup;
         if sw > 0.0 {
-            self.icon_btn(Rect::new(nx, y, sw, 32.0), 0xE70F, 15.0, t.text, Hit::LibEditBtn, R_CTRL, t);
-            nx += sw + 4.0;
+            let lib_acts = self.lib_toolbar_actions();
+            if !lib_acts.is_empty() {
+                let has_files = self.pane().rows().iter().any(|i| !i.is_dir);
+                for (aid, label, glyph) in lib_acts {
+                    let aw = self.toolbar_action_width(label);
+                    self.toolbar_action(Rect::new(nx, y, aw, 32.0), label, glyph, has_files, Hit::LibAct(aid), t);
+                    nx += aw + 4.0;
+                }
+            }
+            if matches!(self.pane().loc, Loc::Lib(..)) {
+                self.icon_btn(Rect::new(nx, y, 34.0, 32.0), 0xE70F, 15.0, t.text, Hit::LibEditBtn, R_CTRL, t);
+                nx += 38.0;
+            }
         }
         if vw > 0.0 && !self.cmd_bar() {
             let vr = Rect::new(nx, y, vw, 32.0);
@@ -1548,48 +1631,55 @@ impl App {
         if !grid && !pc && g.cols.h > 0.0 {
             let c = g.cols;
             let (sort, desc) = self.tabs[cur].panes[p].sort;
+            let sort_col = sort.as_col();
             let rr = Rect::new(c.x + 6.0, c.y, c.w - 12.0, c.h);
-            let cp = col_pos(self, rr, rr.x + 10.0 + isz + 10.0);
-            let mut heads: Vec<(&str, f32, f32, SortCol, bool, u8)> = vec![("Name", rr.x + 10.0, cp.name.0 + cp.name.1 - rr.x - 10.0, SortCol::Name, false, 0)];
+            let layout = col_layout(self, p, rr, isz);
+            self.tabs[cur].panes[p].hscroll = layout.hscroll;
             let bin = self.tabs[cur].panes[p].loc == Loc::RecycleBin;
-            if let Some((x, w)) = cp.date {
-                heads.push((if bin { "Date deleted" } else { "Date modified" }, x, w, SortCol::Date, false, 1));
-            }
-            if let Some((x, w)) = cp.ty {
-                let cap = match lib.as_ref().map(|l| l.noun().1) {
-                    Some("videos") => "Videos",
-                    Some("songs") => "Songs",
-                    Some("pictures") => "Pictures",
-                    _ => "Files",
+            self.hit(c, Hit::HeaderBg(p));
+            self.gfx.clip(Rect::new(c.x + 4.0, c.y, (c.w - 8.0).max(0.0), c.h));
+            for slot in &layout.slots {
+                use crate::cols::ColId;
+                let label: &str = match slot.col {
+                    ColId::DateModified if bin => "Date deleted",
+                    ColId::Type if bin => "Original location",
+                    ColId::Type if lib_list => match lib.as_ref().map(|l| l.noun().1) {
+                        Some("videos") => "Videos",
+                        Some("songs") => "Songs",
+                        Some("pictures") => "Pictures",
+                        _ => "Files",
+                    },
+                    other => other.label(),
                 };
-                heads.push((if bin { "Original location" } else if lib_list { cap } else { "Type" }, x, w, SortCol::Type, false, 3));
-            }
-            if let Some((x, w)) = cp.size {
-                heads.push(("Size", x, w, SortCol::Size, true, 2));
-            }
-            for (label, x, w, col, right, idx) in heads.iter().copied() {
-                let hr = Rect::new(x - 6.0, c.y + 4.0, w + 12.0, c.h - 8.0);
-                let h = Hit::Header(p, idx);
-                self.gfx.fill_round(hr, R_SMALL, t.hover.a(t.hover.3 * self.hk(h)));
-                self.gfx.fill_round(hr, R_SMALL, t.press.a(t.press.3 * self.pk(h) * 0.7));
-                let lw = self.gfx.measure(label, Font::Ui, 12.0, 400).min(w);
-                let tx = if right { x + w - lw } else { x };
-                let arrow_x = if right { tx - 14.0 } else { tx + lw + 6.0 };
-                self.gfx.text(label, Rect::new(tx, c.y, lw + 2.0, c.h), Font::Ui, 12.0, 400, Align::Left, t.text2);
-                if sort == col && !pane_searching && arrow_x + 8.0 < x + w + 6.0 {
-                    self.gfx.glyph(if desc { 0xE70D } else { 0xE70E }, Rect::new(arrow_x, c.y, 8.0, c.h), 8.0, t.text2);
+                let right = slot.col.right_aligned();
+                let cid = slot.col.to_u8();
+                let hr = Rect::new(slot.cell_x - 4.0, c.y + 4.0, slot.cell_w + 8.0, c.h - 8.0);
+                let vis_l = hr.x.max(c.x + 4.0);
+                let vis_r = hr.r().min(c.r() - 4.0);
+                if vis_r > vis_l {
+                    let h = Hit::Header(p, cid);
+                    self.gfx.fill_round(hr, R_SMALL, t.hover.a(t.hover.3 * self.hk(h)));
+                    self.gfx.fill_round(hr, R_SMALL, t.press.a(t.press.3 * self.pk(h) * 0.7));
+                    let lw = self.gfx.measure(label, Font::Ui, 12.0, 400).min(slot.cell_w);
+                    let tx = if right { slot.cell_x + slot.cell_w - lw } else { slot.cell_x };
+                    let arrow_x = if right { tx - 14.0 } else { tx + lw + 6.0 };
+                    self.gfx.text(label, Rect::new(tx, c.y, lw + 2.0, c.h), Font::Ui, 12.0, 400, Align::Left, t.text2);
+                    if sort_col == slot.col && !pane_searching && arrow_x + 8.0 < slot.cell_x + slot.cell_w + 6.0 {
+                        self.gfx.glyph(if desc { 0xE70D } else { 0xE70E }, Rect::new(arrow_x, c.y, 8.0, c.h), 8.0, t.text2);
+                    }
+                    self.hit(Rect::new(vis_l, hr.y, vis_r - vis_l, hr.h), h);
                 }
-                self.hit(hr, h);
-            }
-            for (k, col) in [cp.date, cp.ty, cp.size].iter().enumerate() {
-                if let Some((x, _)) = col {
-                    let h = Hit::ColEdge(p, k as u8);
-                    let on = self.col_drag.map(|d| d.0 == k as u8).unwrap_or(false);
-                    let hk = if on { 1.0 } else { self.hk(h) };
-                    self.gfx.fill(Rect::new(x - 6.5, c.y + 9.0, 1.0, c.h - 18.0), t.divider.mix(t.accent, hk));
-                    self.hit(Rect::new(x - 10.0, c.y, 8.0, c.h), h);
+                // Right-edge resize divider for EVERY column (Name, col 2, col 3, ..., last column)
+                let ex = slot.cell_x + slot.cell_w + 5.5;
+                if ex >= c.x + 4.0 && ex <= c.r() - 2.0 {
+                    let eh = Hit::ColEdge(p, cid);
+                    let on = self.col_drag.map(|d| d.0 == slot.col).unwrap_or(false);
+                    let hk = if on { 1.0 } else { self.hk(eh) };
+                    self.gfx.fill(Rect::new(ex, c.y + 9.0, 1.0, c.h - 18.0), t.divider.mix(t.accent, hk));
+                    self.hit(Rect::new(ex - 4.0, c.y, 9.0, c.h), eh);
                 }
             }
+            self.gfx.unclip();
             self.gfx.fill(Rect::new(c.x + 6.0, c.b() - 1.0, c.w - 12.0, 1.0), t.divider);
         }
         let list = g.list;
@@ -1912,10 +2002,14 @@ impl App {
                     self.gfx.para(&self.display_name(it), Rect::new(r.x + 6.0, th.b() + 6.0, r.w - 12.0, 34.0), Font::Ui, 12.0, 400, Align::Center, t.text, 16.0, false, 2);
                 }
             } else {
+                use crate::cols::ColId;
                 let rh = r.h;
-                self.item_icon_a(&it.path, &it.name, it.is_dir, it.attrs, it.modified, it.kind, Rect::new(r.x + 10.0, r.cy() - isz / 2.0, isz, isz), t);
-                let cp = col_pos(self, r, r.x + 10.0 + isz + 10.0);
-                let (nx, nw) = cp.name;
+                let layout = col_layout(self, p, r, isz);
+                let (nx, nw) = layout.name();
+                let icon_x = layout.slots.first().map(|s| s.cell_x).unwrap_or(r.x + 10.0);
+                if icon_x + isz > r.x && icon_x < r.r() {
+                    self.item_icon_a(&it.path, &it.name, it.is_dir, it.attrs, it.modified, it.kind, Rect::new(icon_x, r.cy() - isz / 2.0, isz, isz), t);
+                }
                 self.name_w.push((h, nw));
                 let name = self.display_name(it);
                 if let Some((_, f)) = inline.as_ref().filter(|x| x.0 == it.path) {
@@ -1923,39 +2017,67 @@ impl App {
                     self.inline_rect = fr;
                     self.field_box(fr, true, t);
                     self.field_text(FieldId::Inline, f, Rect::new(fr.x + 6.0, fr.y, fr.w - 12.0, fr.h), 13.0, true, t, &[]);
-                } else if pane_searching || lib_list || lib_run {
-                    let spans: Vec<Span> = it.hl.iter().map(|(s, l)| Span { start: *s, len: *l, color: t.accent_text, weight: 600, italic: false }).collect();
-                    self.gfx.text_spans(&name, Rect::new(nx, r.y + 5.0, nw, 20.0), Font::Ui, fs, 400, t.text, &spans);
-                    self.gfx.text(&it.folder, Rect::new(nx, r.y + 25.0, nw, 16.0), Font::Ui, fs2, 400, Align::Left, t.text3);
-                } else {
-                    self.gfx.text(&name, Rect::new(nx, r.y, nw, rh), Font::Ui, fs, 400, Align::Left, t.text);
-                }
-                if let Some((x, w)) = cp.date {
-                    let date = if it.kind == Kind::Drive { it.folder.clone() } else { fmt::date(it.modified, w < 130.0) };
-                    self.gfx.text(&date, Rect::new(x, r.y, w, rh), Font::Ui, fs2, 400, Align::Left, t.text2);
-                }
-                if let Some((x, w)) = cp.ty {
-                    let ty = if it.recycled.is_some() {
-                        it.folder.clone()
-                    } else if let (true, Some(l)) = (lib_list, lib.as_ref()) {
-                        l.count_text(it.count)
-                    } else if it.kind == Kind::Drive {
-                        "Drive".to_string()
+                } else if nx + nw > r.x && nx < r.r() {
+                    if pane_searching || lib_list || lib_run {
+                        let spans: Vec<Span> = it.hl.iter().map(|(s, l)| Span { start: *s, len: *l, color: t.accent_text, weight: 600, italic: false }).collect();
+                        self.gfx.text_spans(&name, Rect::new(nx, r.y + 5.0, nw, 20.0), Font::Ui, fs, 400, t.text, &spans);
+                        self.gfx.text(&it.folder, Rect::new(nx, r.y + 25.0, nw, 16.0), Font::Ui, fs2, 400, Align::Left, t.text3);
                     } else {
-                        ficons::type_label(&it.name, it.is_dir)
-                    };
-                    self.gfx.text(&ty, Rect::new(x, r.y, w, rh), Font::Ui, fs2, 400, Align::Left, t.text2);
+                        self.gfx.text(&name, Rect::new(nx, r.y, nw, rh), Font::Ui, fs, 400, Align::Left, t.text);
+                    }
                 }
-                if let Some((x, w)) = cp.size {
-                    // a folder: its size when known; a verified empty folder says so (never "0 bytes" for unknown)
-                    let (size, c) = match it.size {
-                        Some(0) if it.empty => ("Empty".to_string(), t.text3),
-                        Some(s) => (fmt::size(s), t.text2),
-                        // a folder still being measured: "…" (never "0 bytes" for unknown)
-                        None if it.is_dir && sizing => ("\u{2026}".to_string(), t.text3),
-                        None => (String::new(), t.text2),
+                let req_keys: Vec<&'static str> = layout.slots.iter().filter_map(|s| s.col.prop_key()).collect();
+                for slot in layout.slots.iter().skip(1) {
+                    if slot.x + slot.w <= r.x || slot.x >= r.r() {
+                        continue;
+                    }
+                    let align = if slot.col.right_aligned() { Align::Right } else { Align::Left };
+                    let (val, col_c) = match slot.col {
+                        ColId::DateModified => {
+                            let s = if it.kind == Kind::Drive { it.folder.clone() } else { fmt::date(it.modified, slot.w < 130.0) };
+                            (s, t.text2)
+                        }
+                        ColId::Type => {
+                            let s = if it.recycled.is_some() {
+                                it.folder.clone()
+                            } else if let (true, Some(l)) = (lib_list, lib.as_ref()) {
+                                l.count_text(it.count)
+                            } else if it.kind == Kind::Drive {
+                                "Drive".to_string()
+                            } else {
+                                ficons::type_label(&it.name, it.is_dir)
+                            };
+                            (s, t.text2)
+                        }
+                        ColId::Size => match it.size {
+                            Some(0) if it.empty => ("Empty".to_string(), t.text3),
+                            Some(s) => (fmt::size(s), t.text2),
+                            None if it.is_dir && sizing => ("\u{2026}".to_string(), t.text3),
+                            None => (String::new(), t.text2),
+                        },
+                        ColId::Folder => {
+                            let s = if !it.folder.is_empty() {
+                                it.folder.clone()
+                            } else {
+                                it.path.parent().map(|pp| pp.display().to_string()).unwrap_or_default()
+                            };
+                            (s, t.text3)
+                        }
+                        other => {
+                            let s = if it.is_dir && other != ColId::DateCreated {
+                                String::new()
+                            } else {
+                                self.meta
+                                    .get_or_ask(&it.path, it.modified, it.size, other, &req_keys)
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            (s, t.text2)
+                        }
                     };
-                    self.gfx.text(&size, Rect::new(x, r.y, w, rh), Font::Ui, fs2, 400, Align::Right, c);
+                    if !val.is_empty() {
+                        self.gfx.text(&val, Rect::new(slot.x, r.y, slot.w, rh), Font::Ui, fs2, 400, align, col_c);
+                    }
                 }
             }
             if dim {
@@ -1978,13 +2100,27 @@ impl App {
         }
         // scroll bar
         if max > 0.0 {
-            let track = Rect::new(list.r() - 8.0, list.y + 4.0, 6.0, (list.h - 8.0).max(0.0));
+            let track = Rect::new(list.r() - 8.0, list.y + 4.0, 6.0, (list.h - 14.0).max(0.0));
             let th = (track.h * list.h / ch).max(30.0).min(track.h);
             let ty = track.y + (track.h - th) * (scroll / max);
             let wk = if self.drag_scroll.is_some() { 1.0 } else { self.hk(Hit::Scroll(p)) };
             let bw = 3.0 + 3.0 * wk;
             self.gfx.fill_round(Rect::new(track.r() - bw - 1.0, ty, bw, th), bw / 2.0, t.text3.a(0.45 + 0.25 * wk));
             self.hit(track, Hit::Scroll(p));
+        }
+        // horizontal scrollbar in Details view when columns exceed the viewport width
+        if !grid && !pc {
+            let rr = Rect::new(list.x + 6.0, list.y, list.w - 12.0, 32.0);
+            let hl = col_layout(self, p, rr, isz);
+            if hl.max_hscroll > 0.5 {
+                let htrack = Rect::new(list.x + 6.0, list.b() - 8.0, (list.w - 20.0).max(0.0), 6.0);
+                let tw = (htrack.w * rr.w / hl.total_w).max(36.0).min(htrack.w);
+                let tx = htrack.x + (htrack.w - tw) * (hl.hscroll / hl.max_hscroll);
+                let wk = if self.hscroll_drag.is_some() { 1.0 } else { self.hk(Hit::HScroll(p)) };
+                let bh = 3.0 + 3.0 * wk;
+                self.gfx.fill_round(Rect::new(tx, htrack.b() - bh - 1.0, tw, bh), bh / 2.0, t.text3.a(0.45 + 0.25 * wk));
+                self.hit(htrack, Hit::HScroll(p));
+            }
         }
         self.gfx.unclip();
     }
@@ -3138,6 +3274,9 @@ impl App {
         if self.lib_edit.is_some() {
             self.paint_lib_edit(t);
         }
+        if self.col_chooser.is_some() {
+            self.paint_col_chooser(t);
+        }
         if self.confirm.is_some() {
             self.paint_confirm(t);
         }
@@ -4185,6 +4324,81 @@ pub fn menu_glyph(verb: &str, label: &str) -> u32 {
         0xE724 // send
     } else {
         0xEA86 // puzzle: a verb some extension added
+    }
+}
+
+impl App {
+    /// Modal "Choose columns" dialog (opened from "More..." in the column header right-click menu).
+    fn paint_col_chooser(&mut self, t: &Theme) {
+        let Some(cc) = self.col_chooser.clone() else { return };
+        self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), C(0.0, 0.0, 0.0, if t.dark { 0.45 } else { 0.25 }));
+        self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
+        let dw = 380.0f32.min(self.w - 32.0);
+        let dh = 460.0f32.min(self.h - 48.0);
+        let r = Rect::new(((self.w - dw) / 2.0).round(), ((self.h - dh) / 2.0).round(), dw, dh);
+        self.gfx.shadow(r, R_CARD, 4.0, 24.0, if t.dark { 0.55 } else { 0.2 });
+        self.gfx.fill_round(r, R_CARD, t.card);
+        self.gfx.stroke_round(r, R_CARD, t.stroke, 1.0);
+        let title = match cc.profile {
+            Some(p) => format!("Choose columns ({})", match p {
+                fmcore::libraries::LibProfile::Music => "Music",
+                fmcore::libraries::LibProfile::Videos => "Videos",
+                fmcore::libraries::LibProfile::Pictures => "Pictures",
+                fmcore::libraries::LibProfile::Documents => "Documents",
+                fmcore::libraries::LibProfile::General => "Library",
+            }),
+            None => "Choose columns".into(),
+        };
+        self.gfx.text(&title, Rect::new(r.x + 20.0, r.y + 16.0, r.w - 60.0, 24.0), Font::Ui, 16.0, 600, Align::Left, t.text);
+        self.icon_btn(Rect::new(r.r() - 40.0, r.y + 12.0, 28.0, 28.0), 0xE711, 11.0, t.text2, Hit::ColDlg(0), R_SMALL, t);
+        self.gfx.text("Select metadata columns to show in Details view", Rect::new(r.x + 20.0, r.y + 42.0, r.w - 40.0, 18.0), Font::Ui, 12.0, 400, Align::Left, t.text3);
+
+        // Column list area (left) + Move up / Move down / Reset buttons (right)
+        let list_r = Rect::new(r.x + 20.0, r.y + 68.0, r.w - 134.0, (r.h - 134.0).max(80.0));
+        self.gfx.fill_round(list_r, R_CTRL, t.layer);
+        self.gfx.stroke_round(list_r, R_CTRL, t.stroke, 1.0);
+        let row_h = 30.0f32;
+        let vis = ((list_r.h - 8.0) / row_h).floor().max(1.0) as usize;
+        let max_scroll = cc.rows.len().saturating_sub(vis);
+        let scroll = cc.scroll.min(max_scroll);
+        if let Some(c) = self.col_chooser.as_mut() {
+            c.scroll = scroll;
+        }
+        self.gfx.clip(list_r.inset(2.0, 2.0));
+        for (vi, i) in (scroll..(scroll + vis).min(cc.rows.len())).enumerate() {
+            let (col, on) = cc.rows[i];
+            let rr = Rect::new(list_r.x + 4.0, list_r.y + 4.0 + vi as f32 * row_h, list_r.w - 8.0, row_h - 2.0);
+            let h = Hit::ColDlgRow(i);
+            let sel = i == cc.selected;
+            if sel {
+                self.gfx.fill_round(rr, R_SMALL, t.sel);
+            }
+            self.gfx.fill_round(rr, R_SMALL, t.hover.a(t.hover.3 * self.hk(h) * if sel { 0.5 } else { 1.0 }));
+            let cb = Rect::new(rr.x + 8.0, rr.cy() - 8.0, 16.0, 16.0);
+            if on {
+                self.gfx.fill_round(cb, 3.0, t.accent);
+                self.gfx.glyph(0xE73E, cb, 10.0, t.on_accent);
+            } else {
+                self.gfx.stroke_round(cb, 3.0, t.text3, 1.2);
+            }
+            self.gfx.text(col.label(), Rect::new(cb.r() + 10.0, rr.y, rr.w - 38.0, rr.h), Font::Ui, 13.0, 400, Align::Left, t.text);
+            self.hit(rr, h);
+        }
+        self.gfx.unclip();
+
+        // Side reorder buttons
+        let bx = list_r.r() + 10.0;
+        let bw = r.r() - 20.0 - bx;
+        let can_up = cc.selected > 0;
+        let can_dn = cc.selected + 1 < cc.rows.len();
+        self.button(Rect::new(bx, list_r.y, bw, 32.0), "Move up", 0xE70E, if can_up { Btn::Std } else { Btn::Disabled }, Hit::ColDlg(2), t);
+        self.button(Rect::new(bx, list_r.y + 40.0, bw, 32.0), "Move down", 0xE70D, if can_dn { Btn::Std } else { Btn::Disabled }, Hit::ColDlg(3), t);
+        self.button(Rect::new(bx, list_r.y + 88.0, bw, 32.0), "Reset", 0xE72C, Btn::Std, Hit::ColDlg(4), t);
+
+        // Footer OK / Cancel
+        let fy = r.b() - 48.0;
+        self.button(Rect::new(r.r() - 104.0, fy, 84.0, 32.0), "Cancel", 0, Btn::Std, Hit::ColDlg(0), t);
+        self.button(Rect::new(r.r() - 196.0, fy, 84.0, 32.0), "OK", 0, Btn::Accent, Hit::ColDlg(1), t);
     }
 }
 

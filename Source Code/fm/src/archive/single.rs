@@ -223,7 +223,7 @@ pub fn extract(path: &Path, dest: &Path, pick: &Pick, opts: &Opts) -> AResult<Re
     let (_, mut r, counter) = open(path)?;
     let total = std::fs::metadata(path)?.len();
     let mut prog = Progress { done: 0, total, current: name.clone() };
-    let tmp = target.with_file_name(format!("{}.{}.fmpart", file_name(&target), std::process::id()));
+    let tmp = super::temp_path(&target);
     let res = (|| -> AResult<()> {
         let mut out = File::create(&tmp)?;
         copy_counted(&mut r, &mut out, &counter, opts, &mut prog)?;

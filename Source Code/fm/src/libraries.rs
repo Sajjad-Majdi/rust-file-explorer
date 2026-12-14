@@ -93,9 +93,63 @@ impl Library {
     }
 }
 
+/// Effective content profile of a library (drives adaptive columns and contextual toolbar actions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LibProfile {
+    General,
+    Music,
+    Videos,
+    Pictures,
+    Documents,
+}
+
+impl LibProfile {
+    pub fn key(self) -> &'static str {
+        match self {
+            LibProfile::General => "general",
+            LibProfile::Music => "music",
+            LibProfile::Videos => "videos",
+            LibProfile::Pictures => "pictures",
+            LibProfile::Documents => "documents",
+        }
+    }
+}
+
 pub const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "flv", "mpg", "mpeg", "3gp", "ts", "m2ts", "vob", "ogv"];
 pub const MUSIC_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "alac", "aiff", "aif", "ape", "mka"];
 pub const PICTURE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "jxl", "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2"];
+pub const DOC_EXTS: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "csv", "epub", "djvu"];
+
+impl Library {
+    /// Classify a library (built-in or user-created) by its kind or extensions so columns and toolbar
+    /// actions adapt automatically.
+    pub fn profile(&self) -> LibProfile {
+        match self.kind.as_str() {
+            "music" => return LibProfile::Music,
+            "videos" => return LibProfile::Videos,
+            "pictures" => return LibProfile::Pictures,
+            _ => {}
+        }
+        if self.any_type() || self.exts.is_empty() {
+            return LibProfile::General;
+        }
+        let n = self.exts.len();
+        let count = |set: &[&str]| self.exts.iter().filter(|e| set.contains(&e.as_str())).count();
+        let scores = [
+            (LibProfile::Music, count(MUSIC_EXTS)),
+            (LibProfile::Videos, count(VIDEO_EXTS)),
+            (LibProfile::Pictures, count(PICTURE_EXTS)),
+            (LibProfile::Documents, count(DOC_EXTS)),
+        ];
+        if let Some((best, hits)) = scores.into_iter().max_by_key(|(_, c)| *c)
+            && hits > 0
+            && hits * 2 >= n
+        {
+            return best;
+        }
+        LibProfile::General
+    }
+}
 
 /// The three built-in libraries, in sidebar order.
 pub fn defaults() -> Vec<Library> {
@@ -695,6 +749,15 @@ mod tests {
         assert!(!m.matches("notes.mp3.txt"));
         assert_eq!(m.count_text(1), "1 song");
         assert_eq!(defaults()[0].count_text(12), "12 videos");
+        assert_eq!(defaults()[0].profile(), LibProfile::Videos);
+        assert_eq!(defaults()[1].profile(), LibProfile::Music);
+        assert_eq!(defaults()[2].profile(), LibProfile::Pictures);
+        let custom_music = Library { id: "beats".into(), name: "Beats".into(), kind: String::new(), exts: vec!["mp3".into(), "flac".into()], paths: vec![], icon: String::new(), excluded: vec![], hidden: false, files: true, shelves: false };
+        assert_eq!(custom_music.profile(), LibProfile::Music);
+        let custom_docs = Library { id: "books".into(), name: "Books".into(), kind: String::new(), exts: vec!["pdf".into(), "epub".into(), "docx".into()], paths: vec![], icon: String::new(), excluded: vec![], hidden: false, files: true, shelves: false };
+        assert_eq!(custom_docs.profile(), LibProfile::Documents);
+        let custom_all = Library { id: "all".into(), name: "All".into(), kind: String::new(), exts: vec!["*".into()], paths: vec![r"D:\Work".into()], icon: String::new(), excluded: vec![], hidden: false, files: true, shelves: false };
+        assert_eq!(custom_all.profile(), LibProfile::General);
     }
 
     #[test]

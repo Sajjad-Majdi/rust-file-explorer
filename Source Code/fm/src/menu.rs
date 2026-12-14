@@ -76,7 +76,15 @@ fn build(paths: &[PathBuf], extended: bool) -> Res<Menu> {
     if paths.is_empty() {
         return Err("no items".into());
     }
-    let mut pidls = vec![];
+    struct PidlGuard(Vec<*mut ITEMIDLIST>);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                unsafe { ILFree(Some(*p)) };
+            }
+        }
+    }
+    let mut guard = PidlGuard(vec![]);
     let mut parent: Option<IShellFolder> = None;
     let mut kids: Vec<*const ITEMIDLIST> = vec![];
     let first_parent = abs(&paths[0]).parent().map(|p| p.to_path_buf());
@@ -85,7 +93,12 @@ fn build(paths: &[PathBuf], extended: bool) -> Res<Menu> {
         if !std::fs::symlink_metadata(&p).is_ok() {
             return Err(format!("not found: {}", p.display()));
         }
-        if p.parent().map(|x| x.to_path_buf()) != first_parent {
+        let same_parent = match (p.parent(), first_parent.as_deref()) {
+            (Some(a), Some(b)) => path_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_parent {
             return Err("all items of one menu must be in the same folder".into());
         }
         let w = wide(p.as_os_str());
@@ -93,7 +106,7 @@ fn build(paths: &[PathBuf], extended: bool) -> Res<Menu> {
         if pidl.is_null() {
             return Err(format!("cannot open {}", p.display()));
         }
-        pidls.push(pidl);
+        guard.0.push(pidl);
         let mut last: *mut ITEMIDLIST = std::ptr::null_mut();
         let f: IShellFolder = unsafe { SHBindToParent(pidl, Some(&mut last)) }.map_err(|e| win_err("cannot open the folder", &e))?;
         if parent.is_none() {
@@ -101,16 +114,12 @@ fn build(paths: &[PathBuf], extended: bool) -> Res<Menu> {
         }
         kids.push(last);
     }
+    let cm: IContextMenu = unsafe { parent.unwrap().GetUIObjectOf(HWND::default(), &kids, None) }
+        .map_err(|e| win_err("no menu for these items", &e))?;
+    let pidls = std::mem::take(&mut guard.0);
     let cleanup = |pidls: &Vec<*mut ITEMIDLIST>| {
         for p in pidls {
             unsafe { ILFree(Some(*p)) };
-        }
-    };
-    let cm: IContextMenu = match unsafe { parent.unwrap().GetUIObjectOf(HWND::default(), &kids, None) } {
-        Ok(c) => c,
-        Err(e) => {
-            cleanup(&pidls);
-            return Err(win_err("no menu for these items", &e));
         }
     };
     let hmenu = match unsafe { CreatePopupMenu() } {
@@ -497,7 +506,7 @@ fn icon_source(s: &str, command: bool) -> Option<(String, i32)> {
         let exe = if let Some(r) = s.strip_prefix('"') {
             r.split('"').next()?.to_string()
         } else {
-            match s.to_lowercase().find(".exe") {
+            match s.to_ascii_lowercase().find(".exe") {
                 Some(i) => s[..i + 4].to_string(),
                 None => s.split_whitespace().next()?.to_string(),
             }
@@ -601,10 +610,110 @@ fn image_icon(file: &str) -> Option<Icon> {
     }
 }
 
+/// Exact integer area-box resampling for premultiplied BGRA bitmaps: avoids GDI DrawIconEx's nearest-neighbor
+/// pixel-dropping when shrinking a 32x32 shell icon to 20x20 or 24x24 in Details view, with bit-exact symmetry.
+pub(crate) fn resample_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return vec![];
+    }
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let (sw64, sh64, dw64, dh64) = (sw as u64, sh as u64, dw as u64, dh as u64);
+    let denom = sw64 * sh64;
+    let half = denom / 2;
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh64 {
+        let y0 = dy * sh64;
+        let y1 = (dy + 1) * sh64;
+        let sy_start = y0 / dh64;
+        let sy_end = y1.div_ceil(dh64).min(sh64);
+        for dx in 0..dw64 {
+            let x0 = dx * sw64;
+            let x1 = (dx + 1) * sw64;
+            let sx_start = x0 / dw64;
+            let sx_end = x1.div_ceil(dw64).min(sw64);
+            let mut acc = [0u64; 4];
+            for sy in sy_start..sy_end {
+                let wy = y1.min((sy + 1) * dh64).saturating_sub(y0.max(sy * dh64));
+                if wy == 0 {
+                    continue;
+                }
+                let row = (sy * sw64) as usize;
+                for sx in sx_start..sx_end {
+                    let wx = x1.min((sx + 1) * dw64).saturating_sub(x0.max(sx * dw64));
+                    let w = wx * wy;
+                    if w == 0 {
+                        continue;
+                    }
+                    let i = (row + sx as usize) * 4;
+                    acc[0] += src[i] as u64 * w;
+                    acc[1] += src[i + 1] as u64 * w;
+                    acc[2] += src[i + 2] as u64 * w;
+                    acc[3] += src[i + 3] as u64 * w;
+                }
+            }
+            let o = ((dy * dw64 + dx) * 4) as usize;
+            let a = ((acc[3] + half) / denom).min(255) as u8;
+            dst[o] = (((acc[0] + half) / denom).min(255) as u8).min(a);
+            dst[o + 1] = (((acc[1] + half) / denom).min(255) as u8).min(a);
+            dst[o + 2] = (((acc[2] + half) / denom).min(255) as u8).min(a);
+            dst[o + 3] = a;
+        }
+    }
+    dst
+}
+
+/// Native pixel dimensions of an HICON (from its color or mask bitmap), falling back to `fallback`.
+fn hicon_size(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, fallback: u32) -> (u32, u32) {
+    use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    unsafe {
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(hicon, &mut ii).is_err() {
+            return (fallback, fallback);
+        }
+        let mut sz = (fallback, fallback);
+        let bmp = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
+        if !bmp.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(HGDIOBJ(bmp.0), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) > 0 {
+                let w = bm.bmWidth.max(0) as u32;
+                let h = if ii.hbmColor.is_invalid() { (bm.bmHeight.unsigned_abs() / 2).max(1) } else { bm.bmHeight.unsigned_abs() };
+                if w > 0 && h > 0 {
+                    sz = (w, h);
+                }
+            }
+        }
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+        }
+        sz
+    }
+}
+
+/// Render an HICON at its native size and area-box resample to `px x px` when needed.
+fn render_hicon(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, native_fallback: u32, px: u32) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+    let (nw, nh) = hicon_size(hicon, native_fallback);
+    let mut icon = render_alpha(nw, nh, |dc| unsafe {
+        let _ = DrawIconEx(dc, 0, 0, hicon, nw as i32, nh as i32, 0, None, DI_NORMAL);
+    })?;
+    if icon.width != px || icon.height != px {
+        icon.bgra = resample_box(&icon.bgra, icon.width, icon.height, px, px);
+        icon.width = px;
+        icon.height = px;
+    }
+    Some(icon)
+}
+
 /// An icon file + index at `px` pixels (exe, dll, ico; negative index = resource id), premultiplied.
 pub fn extract_icon(file: &str, idx: i32, px: u32) -> Option<Icon> {
     use windows::Win32::UI::Shell::SHDefExtractIconW;
-    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
     let file = expand(file.trim().trim_matches('"'));
     if file.is_empty() {
         return None;
@@ -615,9 +724,7 @@ pub fn extract_icon(file: &str, idx: i32, px: u32) -> Option<Icon> {
     if hr.is_err() || big.is_invalid() {
         return None;
     }
-    let r = render_alpha(px, px, |dc| unsafe {
-        let _ = DrawIconEx(dc, 0, 0, big, px as i32, px as i32, 0, None, DI_NORMAL);
-    });
+    let r = render_hicon(big, px, px);
     unsafe {
         let _ = DestroyIcon(big);
     }
@@ -648,12 +755,35 @@ pub fn shgetfileinfo_type_icon(path: &Path, px: u32, folder: bool) -> Option<Ico
 }
 
 fn shfile_icon(path: &Path, px: u32, attrs: Option<windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES>) -> Option<Icon> {
-    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW};
-    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_ICONLOCATION, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetSystemMetrics, SM_CXICON, SM_CXSMICON};
     let _c = com();
     let w = wide(path.as_os_str());
+    let sm = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) as u32 };
+    let lg = unsafe { GetSystemMetrics(SM_CXICON).max(32) as u32 };
+    let ext = ext_of(&path.to_string_lossy());
+    // When asking for an intermediate size (e.g. 20 px or 24 px at 96 DPI), pull the exact native
+    // icon frame via SHGFI_ICONLOCATION + SHDefExtractIconW first (skipping shortcuts, whose arrow
+    // overlay comes from SHGFI_ICON).
+    if px != sm && px != lg && !matches!(ext.as_str(), "lnk" | "url") {
+        let mut loc = SHFILEINFOW::default();
+        let mut lflags = SHGFI_ICONLOCATION;
+        if attrs.is_some() {
+            lflags |= SHGFI_USEFILEATTRIBUTES;
+        }
+        let lr = unsafe { SHGetFileInfoW(PCWSTR(w.as_ptr()), attrs.unwrap_or_default(), Some(&mut loc), size_of::<SHFILEINFOW>() as u32, lflags) };
+        if lr != 0 {
+            let file = from_wide(&loc.szDisplayName);
+            if !file.is_empty()
+                && let Some(icon) = extract_icon(&file, loc.iIcon, px)
+            {
+                return Some(icon);
+            }
+        }
+    }
     let mut sfi = SHFILEINFOW::default();
-    let mut flags = SHGFI_ICON | if px <= 16 { SHGFI_SMALLICON } else { SHGFI_LARGEICON };
+    let use_small = px <= sm;
+    let mut flags = SHGFI_ICON | if use_small { SHGFI_SMALLICON } else { SHGFI_LARGEICON };
     if attrs.is_some() {
         flags |= SHGFI_USEFILEATTRIBUTES;
     }
@@ -661,9 +791,7 @@ fn shfile_icon(path: &Path, px: u32, attrs: Option<windows::Win32::Storage::File
     if r == 0 || sfi.hIcon.is_invalid() {
         return None;
     }
-    let out = render_alpha(px, px, |dc| unsafe {
-        let _ = DrawIconEx(dc, 0, 0, sfi.hIcon, px as i32, px as i32, 0, None, DI_NORMAL);
-    });
+    let out = render_hicon(sfi.hIcon, if use_small { sm } else { lg }, px);
     unsafe {
         let _ = DestroyIcon(sfi.hIcon);
     }
@@ -779,4 +907,40 @@ fn file_icon(file: &str, idx: i32) -> Option<Icon> {
 /// Convenience for one path.
 pub fn list_one(path: &Path) -> Res<Vec<MenuItem>> {
     list(&[path.to_path_buf()], false)
+}
+
+#[cfg(test)]
+mod resample_tests {
+    use super::*;
+
+    #[test]
+    fn box_downscale_preserves_symmetry_and_premultiplied_alpha() {
+        // Symmetric 32x32 filled square (margin 4..28) -> 20x20 must stay horizontally & vertically symmetric
+        let (sw, sh) = (32u32, 32u32);
+        let mut src = vec![0u8; (sw * sh * 4) as usize];
+        for y in 4..28 {
+            for x in 4..28 {
+                let i = ((y * sw + x) * 4) as usize;
+                src[i] = 200;
+                src[i + 1] = 210;
+                src[i + 2] = 220;
+                src[i + 3] = 255;
+            }
+        }
+        let dst = resample_box(&src, sw, sh, 20, 20);
+        assert_eq!(dst.len(), 20 * 20 * 4);
+        for y in 0..20 {
+            for x in 0..20 {
+                let a = ((y * 20 + x) * 4) as usize;
+                let b = ((y * 20 + (19 - x)) * 4) as usize;
+                let c = (((19 - y) * 20 + x) * 4) as usize;
+                assert_eq!(&dst[a..a + 4], &dst[b..b + 4], "horizontal symmetry failed at ({x},{y})");
+                assert_eq!(&dst[a..a + 4], &dst[c..c + 4], "vertical symmetry failed at ({x},{y})");
+                assert!(dst[a] <= dst[a + 3] && dst[a + 1] <= dst[a + 3] && dst[a + 2] <= dst[a + 3]);
+            }
+        }
+        // Edge pixels must be smoothly anti-aliased (not binary 0/255 like nearest-neighbor)
+        let edge_alpha = dst[((2 * 20 + 10) * 4 + 3) as usize];
+        assert!(edge_alpha > 0 && edge_alpha < 255, "expected smooth AA alpha, got {edge_alpha}");
+    }
 }

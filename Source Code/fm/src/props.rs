@@ -95,10 +95,76 @@ pub fn keys_for(g: Group) -> &'static [(&'static str, &'static str)] {
 const COMMON: &[(&str, &str)] = &[("System.ItemTypeText", "Type"), ("System.Size", "Size"), ("System.DateCreated", "Date created"), ("System.DateModified", "Date modified")];
 
 fn key_of(name: &str) -> Res<PROPERTYKEY> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEYS: OnceLock<Mutex<HashMap<String, Option<PROPERTYKEY>>>> = OnceLock::new();
+    let map = KEYS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = map.lock()
+        && let Some(cached) = g.get(name)
+    {
+        return cached.ok_or_else(|| format!("unknown property {name}"));
+    }
     let mut k = PROPERTYKEY::default();
     let w = wide(name);
-    unsafe { PSGetPropertyKeyFromName(PCWSTR(w.as_ptr()), &mut k) }.map_err(|e| win_err(&format!("unknown property {name}"), &e))?;
-    Ok(k)
+    let res = unsafe { PSGetPropertyKeyFromName(PCWSTR(w.as_ptr()), &mut k) };
+    let val = res.ok().map(|_| k);
+    if let Ok(mut g) = map.lock() {
+        g.insert(name.to_string(), val);
+    }
+    val.ok_or_else(|| format!("unknown property {name}"))
+}
+
+/// Fast batch read of specific display-formatted property values for Details-view columns.
+/// Opens the property store once per file; handles `System.DateCreated` from filesystem metadata and
+/// `System.Image.Dimensions` with automatic video frame-size fallback (`FrameWidth x FrameHeight`).
+pub fn read_values(path: &Path, keys: &[&str]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return out;
+    }
+    let _c = com();
+    let meta = std::fs::metadata(path).ok();
+    let mut need_store = false;
+    for &key in keys {
+        if key == "System.DateCreated"
+            && let Some(m) = meta.as_ref()
+            && let Some(pv) = fs_value(key, m)
+            && let Ok(k) = key_of(key)
+        {
+            let v = shown(&k, &pv);
+            if !v.is_empty() {
+                out.insert(key.to_string(), v);
+            }
+        } else {
+            need_store = true;
+        }
+    }
+    if !need_store || meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return out;
+    }
+    let Ok(st) = store(path, GPS_BESTEFFORT) else { return out };
+    for &key in keys {
+        if out.contains_key(key) {
+            continue;
+        }
+        let Ok(k) = key_of(key) else { continue };
+        let pv = unsafe { st.GetValue(&k) }.unwrap_or_default();
+        let mut v = shown(&k, &pv);
+        if v.is_empty() && key == "System.Image.Dimensions" {
+            // Video files expose FrameWidth / FrameHeight instead of Image.Dimensions
+            if let (Ok(kw), Ok(kh)) = (key_of("System.Video.FrameWidth"), key_of("System.Video.FrameHeight")) {
+                let w = text_of(&unsafe { st.GetValue(&kw) }.unwrap_or_default());
+                let h = text_of(&unsafe { st.GetValue(&kh) }.unwrap_or_default());
+                if !w.is_empty() && !h.is_empty() {
+                    v = format!("{w} x {h}");
+                }
+            }
+        }
+        if !v.is_empty() {
+            out.insert(key.to_string(), v);
+        }
+    }
+    out
 }
 
 fn description(k: &PROPERTYKEY) -> Option<IPropertyDescription> {

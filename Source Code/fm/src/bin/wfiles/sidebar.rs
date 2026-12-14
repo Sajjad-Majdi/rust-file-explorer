@@ -802,8 +802,7 @@ impl App {
                 let sel = self.side_selected(&loc);
                 self.nav_bg(r, sel, h, t);
                 let name = crate::drives::drive_name(&d);
-                let l1 = Rect::new(r.x, r.y + 9.5, r.w, 18.0);
-                // network share, USB drive, disc (DVD drive, mounted ISO), disk
+                // network share, USB drive, disc (DVD drive, mounted ISO), phone, disk
                 let glyph = match d.kind {
                     "network" => 0xE8CE,
                     "removable" => 0xE88E,
@@ -811,36 +810,47 @@ impl App {
                     "phone" => 0xE8EA,
                     _ => 0xEDA2,
                 };
-                self.gfx.glyph(glyph, Rect::new(r.x + 10.0, l1.y, 16.0, l1.h), 16.0, t.text2);
+                self.gfx.glyph(glyph, Rect::new(r.x + 10.0, r.cy() - 8.0, 16.0, 16.0), 16.0, t.text2);
                 let bde = self.bde_glyph(std::path::Path::new(&d.root));
                 if let Some(g) = bde {
-                    self.lock_badge(r.x + 24.0, l1.y + 4.0, 4.0, g, t.card, t);
+                    self.lock_badge(r.x + 24.0, r.cy() - 4.0, 4.0, g, t.card, t);
                 }
-                let free = if bde == Some(0xE72E) {
+                let locked = bde == Some(0xE72E);
+                let show_ring = !d.read_only && !locked && d.total > 0 && r.w > 130.0;
+                let ring_r = 12.0;
+                let ring_cx = r.r() - 10.0 - ring_r;
+                let text_right = if show_ring { ring_cx - ring_r - 8.0 } else { r.r() - 10.0 };
+                let text_w = (text_right - (r.x + 36.0)).max(20.0);
+                let sub = if locked {
                     "Locked".to_string()
-                } else if d.total > 0 && !d.read_only {
+                } else if d.read_only {
+                    if d.total > 0 { format!("{} \u{00B7} read-only", fmt::size(d.total)) } else { "Read-only".into() }
+                } else if d.total > 0 {
                     format!("{} free", fmt::size(d.free))
                 } else {
                     String::new()
                 };
-                let fw = if r.w > 170.0 { self.gfx.measure(&free, Font::Ui, 12.0, 400) } else { 0.0 };
-                self.gfx.text(&name, Rect::new(r.x + 38.0, l1.y, r.w - 38.0 - fw - 16.0, l1.h), Font::Ui, fs, 400, Align::Left, t.text);
-                if fw > 0.0 {
-                    self.gfx.text(&free, Rect::new(r.r() - 10.0 - fw - 2.0, l1.y, fw + 2.0, l1.h), Font::Ui, 12.0, 400, Align::Right, t.text3);
+                if sub.is_empty() {
+                    self.gfx.text(&name, Rect::new(r.x + 36.0, r.y, text_w, r.h), Font::Ui, fs, 400, Align::Left, t.text);
+                } else {
+                    self.gfx.text(&name, Rect::new(r.x + 36.0, r.y + 6.0, text_w, 18.0), Font::Ui, fs, 400, Align::Left, t.text);
+                    self.gfx.text(&sub, Rect::new(r.x + 36.0, r.y + 24.0, text_w, 15.0), Font::Ui, 11.0, 400, Align::Left, t.text3);
                 }
-                let mr = Rect::new(r.x + 38.0, l1.b() + 5.0, r.w - 48.0, 4.0);
-                if d.read_only {
-                    // a disc: no usage bar (it is always full), its size instead
-                    if d.total > 0 {
-                        self.gfx.text(&format!("{} \u{00B7} read-only", fmt::size(d.total)), Rect::new(mr.x, mr.y - 4.0, mr.w, 14.0), Font::Ui, 11.0, 400, Align::Left, t.text3);
-                    }
-                } else if bde != Some(0xE72E) {
-                    self.gfx.fill_round(mr, 2.0, t.track);
-                }
-                // a locked drive: no usage bar (its size cannot be read until it is unlocked)
-                if d.total > 0 && !d.read_only && bde != Some(0xE72E) {
-                    let used = 1.0 - d.free as f32 / d.total as f32;
-                    self.gfx.fill_round(Rect::new(mr.x, mr.y, (mr.w * used).max(4.0), 4.0), 2.0, if used > 0.9 { t.danger } else { t.accent });
+                // Circular usage gauge on the right instead of a linear bar
+                if show_ring {
+                    let used = (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0);
+                    let pct = (used * 100.0).round() as u32;
+                    let col = if used > 0.9 { t.danger } else { t.accent };
+                    self.gfx.ring(ring_cx, r.cy(), ring_r, used, 2.8, t.track, col);
+                    self.gfx.text(
+                        &format!("{pct}"),
+                        Rect::new(ring_cx - ring_r, r.cy() - 7.0, ring_r * 2.0, 14.0),
+                        Font::Ui,
+                        8.5,
+                        600,
+                        Align::Center,
+                        t.text2,
+                    );
                 }
                 sel
             }

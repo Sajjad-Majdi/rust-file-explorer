@@ -11,6 +11,7 @@ mod app;
 mod arcview;
 mod ask;
 mod cleanup_page;
+mod cols;
 mod drives;
 mod dnd;
 mod ficons;

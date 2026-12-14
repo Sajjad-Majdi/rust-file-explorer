@@ -540,7 +540,7 @@ pub fn exe_of_command(cmd: &str) -> Option<std::path::PathBuf> {
     let p = if let Some(rest) = c.strip_prefix('"') {
         rest.split('"').next()?.to_string()
     } else {
-        let i = c.to_lowercase().find(".exe")?;
+        let i = c.to_ascii_lowercase().find(".exe")?;
         c[..i + 4].to_string()
     };
     (!p.is_empty()).then(|| std::path::PathBuf::from(p))

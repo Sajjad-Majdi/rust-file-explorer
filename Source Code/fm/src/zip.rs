@@ -40,10 +40,10 @@ pub fn zip(srcs: &[PathBuf], out: &Path) -> Res<PathBuf> {
     Ok(out)
 }
 
-fn record_created(kind: &str, paths: Vec<PathBuf>) {
+pub fn record_created(kind: &str, paths: Vec<PathBuf>) -> u64 {
     let mut op = crate::journal::Op::new(kind);
     op.created = paths;
-    crate::journal::record_quiet(op);
+    crate::journal::record_quiet(op)
 }
 
 /// Extract `archive` into `dir` (made when missing). Existing files with the same names are replaced.
@@ -71,7 +71,7 @@ pub fn extract_safe(archive_path: &Path, parent: &Path, stem: &str, here: bool) 
 
 /// `extract_safe` with the archive's password (`Err(NEED_PASSWORD | WRONG_PASSWORD)`: ask for it and call again).
 pub fn extract_safe_pw(archive_path: &Path, parent: &Path, stem: &str, here: bool, pw: Option<&str>) -> Res<(PathBuf, bool)> {
-    let (out, moved, rep) = extract_engine(archive_path, parent, stem, here, None, "", &Opts::with_password(pw)).map_err(text)?;
+    let (out, moved, rep, _) = extract_engine(archive_path, parent, stem, here, None, "", &Opts::with_password(pw)).map_err(text)?;
     if let Some((p, why)) = rep.failed.first() {
         return Err(format!("extracted to {}, but {} item(s) failed (first: {p}: {why})", out.display(), rep.failed.len()));
     }
@@ -85,8 +85,8 @@ pub fn extract_safe_pw(archive_path: &Path, parent: &Path, stem: &str, here: boo
 ///   else they stay together in `parent\stem (2)`.
 ///
 /// `select` / `strip`: only those inside items, written from inside folder `strip` down. One undo step removes what
-/// this run made. Returns (where it went, true when a new name had to be used, the report).
-pub fn extract_engine(archive_path: &Path, parent: &Path, stem: &str, here: bool, select: Option<&[String]>, strip: &str, opts: &Opts) -> Result<(PathBuf, bool, Report), Error> {
+/// this run made. Returns (where it went, true when a new name had to be used, the report, journal id).
+pub fn extract_engine(archive_path: &Path, parent: &Path, stem: &str, here: bool, select: Option<&[String]>, strip: &str, opts: &Opts) -> Result<(PathBuf, bool, Report, u64), Error> {
     let archive_path = abs(archive_path);
     let parent = abs(parent);
     let want = parent.join(stem);
@@ -104,7 +104,7 @@ pub fn extract_engine(archive_path: &Path, parent: &Path, stem: &str, here: bool
         return Err(Error::Other(format!("nothing could be extracted ({why})")));
     }
     let finish = |from: &Path, to: &Path| -> Result<(), Error> { std::fs::rename(from, to).map_err(|e| Error::Io(format!("cannot move {}: {e}", from.display()))) };
-    let (out, moved) = if !here {
+    let (out, moved, jid) = if !here {
         // one folder with the archive's own name inside: lift its contents (no "name\name")
         let mut src = tmp.clone();
         if names.len() == 1 && names[0].eq_ignore_ascii_case(stem) && tmp.join(&names[0]).is_dir() {
@@ -113,17 +113,17 @@ pub fn extract_engine(archive_path: &Path, parent: &Path, stem: &str, here: bool
         let target = if crate::journal::exists(&want) { crate::ops::unique_name(&want) } else { want.clone() };
         finish(&src, &target)?;
         let _ = std::fs::remove_dir_all(&tmp);
-        record_created("unzip", vec![target.clone()]);
+        let jid = record_created("unzip", vec![target.clone()]);
         let moved = target != want;
-        (target, moved)
+        (target, moved, jid)
     } else {
         names.sort();
         let clash = names.iter().any(|n| crate::journal::exists(&parent.join(n)));
         if clash {
             let target = crate::ops::unique_name(&want);
             finish(&tmp, &target)?;
-            record_created("unzip", vec![target.clone()]);
-            (target, true)
+            let jid = record_created("unzip", vec![target.clone()]);
+            (target, true, jid)
         } else {
             let mut made = vec![];
             for n in &names {
@@ -132,11 +132,11 @@ pub fn extract_engine(archive_path: &Path, parent: &Path, stem: &str, here: bool
                 made.push(to);
             }
             let _ = std::fs::remove_dir(&tmp);
-            record_created("unzip", made);
-            (parent.clone(), false)
+            let jid = record_created("unzip", made);
+            (parent.clone(), false, jid)
         }
     };
-    Ok((out, moved, rep))
+    Ok((out, moved, rep, jid))
 }
 
 /// An archive downloaded from the internet carries Windows' "Mark of the Web" (the `Zone.Identifier` stream): every

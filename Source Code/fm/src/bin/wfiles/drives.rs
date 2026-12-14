@@ -542,7 +542,7 @@ impl App {
     }
 
     /// Watch the folders that were let go of again, a bit later (the volume lock or removal may still be going on).
-    fn hold_again_soon(&mut self) {
+    pub fn hold_again_soon(&mut self) {
         self.dw.hold_tries = 0;
         self.timer(T_HOLD, 800);
     }
@@ -607,6 +607,34 @@ impl App {
 
     pub fn is_ejecting(&self, root: &Path) -> bool {
         self.dw.ejecting.keys().any(|r| fmcore::util::path_eq(Path::new(r), root))
+    }
+
+    /// Whether "Format..." should be offered for this drive root.
+    pub fn can_format_drive(&self, root: &Path) -> bool {
+        let Some(r) = root_of(root) else { return false };
+        if fmcore::bitlocker::is_system_drive(&r) {
+            return false;
+        }
+        self.drives.iter().any(|d| d.root.eq_ignore_ascii_case(&r) && fmcore::volume::can_format(d.kind, d.read_only))
+    }
+
+    /// Open Windows' native Format Drive dialog on a worker thread, releasing open folder watches on
+    /// that volume first so Format never fails with "drive is in use".
+    pub fn format_drive(&mut self, root: &Path) {
+        let Some(root) = root_of(root) else { return };
+        for t in 0..self.tabs.len() {
+            let id = self.tabs[t].id;
+            for p in 0..self.tabs[t].panes.len() {
+                let inside = self.tabs[t].panes[p].loc.path().and_then(root_of).is_some_and(|r| r.eq_ignore_ascii_case(&root));
+                if inside && !self.tabs[t].panes[p].watch.is_empty() {
+                    self.tabs[t].panes[p].watch.clear();
+                    self.dw.released.push((id, p));
+                }
+            }
+        }
+        let hwnd = self.hwnd.0 as isize;
+        let r = root.clone();
+        self.spawn(move || Msg::Formatted(fmcore::volume::format_drive(hwnd, &r)));
     }
 
     /// Eject a drive (menu "Eject"): the panes inside it let go of it first, the eject runs on a worker thread, and

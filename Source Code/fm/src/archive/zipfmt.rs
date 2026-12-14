@@ -856,8 +856,7 @@ pub fn extract(path: &Path, dest: &Path, pick: &Pick, opts: &Opts) -> AResult<Re
 
 /// The temp name an item is written under until it is complete.
 fn temp_for(target: &Path) -> PathBuf {
-    let n = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    target.with_file_name(format!("{n}.{}.fmpart", std::process::id()))
+    super::temp_path(target)
 }
 
 fn write_item(za: &mut Za, i: usize, r: &Rec, target: &Path, pw: Option<&str>, opts: &Opts, prog: &mut Progress) -> AResult<()> {

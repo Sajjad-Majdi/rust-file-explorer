@@ -191,7 +191,7 @@ pub fn extract(path: &Path, dest: &Path, pick: &Pick, opts: &Opts) -> AResult<Re
                     continue;
                 }
                 prog.current = it.name.clone();
-                let tmp = target.with_file_name(format!("{}.{}.fmpart", file_name(&target), std::process::id()));
+                let tmp = super::temp_path(&target);
                 let res = (|| -> AResult<()> {
                     let mut out = File::create(&tmp)?;
                     single::copy_counted(&mut e, &mut out, &counter, opts, &mut prog)?;

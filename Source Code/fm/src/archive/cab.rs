@@ -128,7 +128,7 @@ pub fn extract(path: &Path, dest: &Path, pick: &Pick, opts: &Opts) -> AResult<Re
             continue;
         }
         prog.current = it.path.clone();
-        let tmp = target.with_file_name(format!("{}.{}.fmpart", file_name(&target), std::process::id()));
+        let tmp = super::temp_path(&target);
         let before = prog.done;
         let res = (|| -> AResult<()> {
             let mut r = cab.read_file(&it.key)?;

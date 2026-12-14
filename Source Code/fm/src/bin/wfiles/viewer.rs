@@ -43,6 +43,7 @@ const T_TIP: usize = 2;
 const T_TOAST: usize = 3;
 const T_IDLE: usize = 4;
 const T_LOAD: usize = 5;
+const T_SLIDE: usize = 6;
 
 /// light ink on the dark picture area (the same in both themes)
 const INK: C = C(0.95, 0.96, 0.98, 1.0);
@@ -165,6 +166,7 @@ pub struct Viewer {
     dragged: bool,
     pressed: VHit,
     pub full: bool,
+    pub slideshow: bool,
     saved: Option<WINDOWPLACEMENT>,
     pub strip: bool,
     ask_delete: bool,
@@ -238,11 +240,29 @@ pub fn open(a: &mut App, list: Vec<PathBuf>, idx: usize) {
     }
 }
 
+/// Start a fullscreen auto-advancing slideshow of `list` (Space pauses/resumes, Esc exits).
+pub fn open_slideshow(a: &mut App, list: Vec<PathBuf>) {
+    if list.is_empty() {
+        return;
+    }
+    open(a, list, 0);
+    if let Some(v) = get() {
+        if !v.full {
+            v.toggle_full();
+        }
+        v.set_slideshow(true);
+    }
+}
+
 /// The main window is closing: the viewer goes with it (one process, one message loop).
 pub fn close() {
-    if let Some(v) = get() {
+    let h = VIEWER.load(Ordering::Relaxed);
+    if h != 0 {
         unsafe {
-            let _ = DestroyWindow(v.hwnd);
+            let hw = HWND(h as *mut _);
+            if IsWindow(Some(hw)).as_bool() {
+                let _ = DestroyWindow(hw);
+            }
         }
     }
 }
@@ -389,6 +409,7 @@ fn create(a: &mut App, list: Vec<PathBuf>, idx: usize) -> Result<(), String> {
             dragged: false,
             pressed: VHit::None,
             full: false,
+            slideshow: false,
             saved: None,
             strip: cfg["filmstrip"].as_bool().unwrap_or(true),
             ask_delete: a.ui.ask_delete,
@@ -576,14 +597,17 @@ impl Viewer {
     }
 
     fn stop_workers(&self) {
-        self.quit.store(true, Ordering::Relaxed);
+        self.quit.store(true, Ordering::Release);
         {
             let (m, cv) = &*self.dq;
             m.lock().unwrap().quit = true;
             cv.notify_all();
         }
-        let (_, cv) = &*self.tq;
-        cv.notify_all();
+        {
+            let (m, cv) = &*self.tq;
+            let _g = m.lock().unwrap();
+            cv.notify_all();
+        }
     }
 
     /// A new list (another picture opened while the viewer is open, or the first one).
@@ -713,11 +737,14 @@ impl Viewer {
     fn take_bg(&mut self) {
         let msgs: Vec<VMsg> = std::mem::take(&mut *self.bg.lock().unwrap());
         for m in msgs {
-            self.apply(m);
+            if self.apply(m) {
+                break;
+            }
         }
     }
 
-    fn apply(&mut self, m: VMsg) {
+    /// Apply one background message; returns `true` if the window is closing so no further messages run.
+    fn apply(&mut self, m: VMsg) -> bool {
         match m {
             VMsg::Decoded { path, full, res, ms } => {
                 {
@@ -727,7 +754,7 @@ impl Viewer {
                 let near = self.list.iter().position(|p| p == &path).is_some_and(|i| (i as i32 - self.idx as i32).abs() <= if full { 0 } else { 2 });
                 // a screen-size copy never replaces the whole picture
                 if !near || (!full && self.pics.get(&path).is_some_and(|p| p.full)) {
-                    return;
+                    return false;
                 }
                 let at = if full { self.pics.get(&path).map(|p| p.at).unwrap_or_else(Instant::now) } else { Instant::now() };
                 let pic = match res {
@@ -737,7 +764,7 @@ impl Viewer {
                         if let Some(p) = self.pics.get_mut(&path) {
                             p.full = true;
                         }
-                        return;
+                        return false;
                     }
                     Err(e) => Pic { w: 0, h: 0, bw: 0, full: true, px: None, bmp: None, err: Some(e), approx: false, ms, at },
                 };
@@ -792,12 +819,10 @@ impl Viewer {
                 Ok(()) => {
                     post_bg(&self.main_bg, self.main.0 as isize, Msg::Refresh);
                     if self.list.is_empty() {
-                        // nothing left to show: the main window offers the undo
+                        // nothing left to show: close asynchronously so `&mut self` is never freed on the stack
                         post_bg(&self.main_bg, self.main.0 as isize, Msg::Toast { text: "Moved to the Recycle Bin: 1 item".into(), undo: true });
-                        unsafe {
-                            let _ = DestroyWindow(self.hwnd);
-                        }
-                        return;
+                        self.close();
+                        return true;
                     }
                     self.show_toast("Moved to the Recycle Bin", Some((path, at)), false);
                 }
@@ -823,6 +848,7 @@ impl Viewer {
             },
             VMsg::Error(e) => self.show_toast(&crate::app::humanize(&e), None, true),
         }
+        false
     }
 
     /// Make the Direct2D bitmap of a decoded picture (on the window's target) and let the pixels go.
@@ -1446,8 +1472,12 @@ impl Viewer {
             0x45 if ctrl => self.open_app(),
             0x2E => self.delete_current(),
             0x7A => self.toggle_full(),
+            0x20 => self.set_slideshow(!self.slideshow),
             0x57 if ctrl => self.close(),
             0x1B => {
+                if self.slideshow {
+                    self.set_slideshow(false);
+                }
                 if self.full {
                     self.toggle_full();
                 } else {
@@ -1493,9 +1523,30 @@ impl Viewer {
                     self.anim();
                     self.invalidate();
                 }
+                T_SLIDE => {
+                    if self.slideshow && self.list.len() > 1 {
+                        let next = (self.idx + 1) % self.list.len();
+                        self.go(next);
+                        self.invalidate();
+                    } else {
+                        self.set_slideshow(false);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    pub fn set_slideshow(&mut self, on: bool) {
+        self.slideshow = on && self.list.len() > 1;
+        unsafe {
+            if self.slideshow {
+                let _ = SetTimer(Some(self.hwnd), T_SLIDE, 3500, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_SLIDE);
+            }
+        }
+        self.invalidate();
     }
 
     // ------------------------------------------------------------------ painting
@@ -2347,7 +2398,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_NCLBUTTONDOWN => match wp.0 as u32 {
                 HTMINBUTTON | HTMAXBUTTON | HTCLOSE => {
-                    v.nc_down = v.nc_hover;
+                    v.nc_down = match wp.0 as u32 {
+                        HTMINBUTTON => VHit::Min,
+                        HTMAXBUTTON => VHit::Max,
+                        HTCLOSE => VHit::Close,
+                        _ => VHit::None,
+                    };
                     v.invalidate();
                     LRESULT(0)
                 }
@@ -2379,17 +2435,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
+                v.nc_down = VHit::None;
                 let (x, y) = lparam_xy(lp);
                 v.mouse_up(x as f32 / s, y as f32 / s);
+                let _ = ReleaseCapture();
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                if v.drag.is_some() {
-                    v.drag = None;
-                    v.dragged = false;
-                    v.pressed = VHit::None;
-                }
+                v.drag = None;
+                v.dragged = false;
+                v.pressed = VHit::None;
+                v.press_f.only(None);
+                v.nc_down = VHit::None;
+                v.invalidate();
                 LRESULT(0)
             }
             WM_XBUTTONUP => {
