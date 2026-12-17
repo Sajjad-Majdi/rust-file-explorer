@@ -1,4 +1,16 @@
-Rust File Explorer 2.6.0: a fast file manager for Windows 10/11.
+Rust File Explorer 2.7.0: a fast file manager for Windows 10/11.
+
+New in 2.7.0
+- Details columns: drag any column edge to resize it, drag a title to move it, double-click an edge to fit it.
+  Widths are kept per view. Right-click a column title to add more columns (artist, album, length, size in pixels
+  and 17 more), or use "Choose columns".
+- Libraries pick their own columns: Music shows artist and album, Videos show length. Play all, Shuffle and a full
+  screen Slideshow for pictures.
+- Format drive in the right-click menu of a drive.
+- Phones: less waiting before and after a copy, the right speed while copying, and search inside a phone finds its files.
+- Edited tags show in the list at once; right-click menus are as wide as their longest row.
+- Sharper icons in Details view, and the Compress box opens and closes smoothly.
+- 19 smaller fixes.
 
 New in 2.6.0
 - Phones: a phone connected by USB (File transfer mode) shows beside the drives and in the sidebar. Open its folders,

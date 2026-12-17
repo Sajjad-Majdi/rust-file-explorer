@@ -161,10 +161,6 @@ impl ColId {
         }
     }
 
-    pub fn right_aligned(self) -> bool {
-        matches!(self, ColId::Size | ColId::Track | ColId::Duration | ColId::Year | ColId::Bitrate | ColId::Pages)
-    }
-
     pub fn default_width(self) -> f32 {
         match self {
             ColId::Name => 280.0,
@@ -201,19 +197,6 @@ impl ColId {
 
     pub fn max_width(self) -> f32 {
         if self == ColId::Name { crate::look::NAME_MAX } else { crate::look::COL_MAX }
-    }
-
-    /// The longest value a right-aligned column normally shows: its numbers stand in a block this wide at the left of
-    /// the column, so a wider column gives room on their right. (Windows' digits all have one width.)
-    pub fn widest(self) -> &'static str {
-        match self {
-            ColId::Size => "1023 bytes",
-            ColId::Track => "88",
-            ColId::Duration => "88:88:88",
-            ColId::Year | ColId::Pages => "8888",
-            ColId::Bitrate => "8888kbps",
-            _ => "",
-        }
     }
 
     pub fn to_u8(self) -> u8 {
@@ -364,12 +347,6 @@ impl ColView {
     }
 }
 
-/// The block a right-aligned column's numbers (and its title) stand in: as wide as its longest value or its title,
-/// from the column's left edge; a narrower column is the block itself.
-pub fn num_block(col_w: f32, title_w: f32, widest_w: f32) -> f32 {
-    title_w.max(widest_w).ceil().min(col_w)
-}
-
 /// The order while the header of `col` is dragged with its left edge at `left`: it changes place with a neighbour once
 /// its own leading edge passes that neighbour's middle. Name stays first. None: nothing changes.
 pub fn reorder(cells: &[Cell], col: ColId, left: f32) -> Option<Vec<ColId>> {
@@ -497,6 +474,10 @@ pub struct MetaCache {
     pub done: HashMap<MetaKey, HashMap<String, String>>,
     /// which (file key, prop key) pairs have already been requested or completed
     pub asked: HashSet<(MetaKey, &'static str)>,
+    /// the newest read of each file: its values stay on screen while a changed file is read again
+    pub newest: HashMap<PathBuf, MetaKey>,
+    /// files whose values were changed (`changed`) and not read again yet
+    pub stale: HashSet<PathBuf>,
 }
 
 impl MetaCache {
@@ -505,10 +486,8 @@ impl MetaCache {
     pub fn get_or_ask(&mut self, path: &Path, modified: u64, size: Option<u64>, col: ColId, req_keys: &[&'static str]) -> Option<&str> {
         let pk = col.prop_key()?;
         let mk: MetaKey = (path.to_path_buf(), modified, size);
-        if let Some(map) = self.done.get(&mk)
-            && let Some(val) = map.get(pk)
-        {
-            return Some(val.as_str());
+        if !self.stale.contains(path) && self.done.get(&mk).is_some_and(|m| m.contains_key(pk)) {
+            return self.done[&mk].get(pk).map(|v| v.as_str());
         }
         // Only queue keys not yet asked for this file
         let mut missing = vec![];
@@ -522,13 +501,26 @@ impl MetaCache {
             if let Ok(mut g) = m.lock() {
                 // Keep queue bounded so rapid scrolling never builds a huge backlog of stale off-screen rows
                 if g.len() > 512 {
-                    g.drain(0..256);
+                    // dropped rows are asked for again when they are back on screen
+                    for (k, keys) in g.drain(0..256) {
+                        for p in keys {
+                            self.asked.remove(&(k.clone(), p));
+                        }
+                    }
                 }
                 g.push((mk, missing));
                 cv.notify_one();
             }
         }
-        None
+        // until the new values are here: the ones this file had
+        self.done.get(self.newest.get(path)?)?.get(pk).map(|v| v.as_str())
+    }
+
+    /// The file's properties were written: read them again, whatever time and size the list still has for it (a
+    /// library's come from Everything, which hears of a change a moment later).
+    pub fn changed(&mut self, path: &Path) {
+        self.asked.retain(|(k, _)| k.0 != path);
+        self.stale.insert(path.to_path_buf());
     }
 
     /// Merge completed metadata values for one file.
@@ -536,6 +528,14 @@ impl MetaCache {
         if self.done.len() >= META_CACHE_MAX && !self.done.contains_key(&key) {
             self.done.clear();
             self.asked.clear();
+            self.newest.clear();
+        }
+        self.stale.remove(&key.0);
+        if let Some(old) = self.newest.insert(key.0.clone(), key.clone())
+            && old != key
+        {
+            self.done.remove(&old);
+            self.asked.retain(|(k, _)| *k != old);
         }
         let entry = self.done.entry(key).or_default();
         for k in keys {
@@ -712,19 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn numbers_stand_in_a_block_at_the_left_of_their_column() {
-        // the block is as wide as the longest value or the title, however wide the column is
-        assert_eq!(num_block(84.0, 22.0, 57.4), 58.0);
-        assert_eq!(num_block(300.0, 22.0, 57.4), 58.0);
-        assert_eq!(num_block(300.0, 70.0, 57.4), 70.0);
-        // a column narrower than that is the block itself
-        assert_eq!(num_block(40.0, 22.0, 57.4), 40.0);
-        for &c in ColId::EXTRA {
-            assert_eq!(c.right_aligned(), !c.widest().is_empty());
-        }
-    }
-
-    #[test]
     fn a_dragged_header_changes_places_once_and_name_stays_first() {
         let v = ColView::new("folder");
         let (c, _) = v.lay(&FOUR, 1200.0);
@@ -756,6 +743,45 @@ mod tests {
         assert!(v.contains(&ColId::Duration) && v.contains(&ColId::Dimensions));
         let d = profile_defaults(Some(LibProfile::Documents));
         assert!(d.contains(&ColId::Authors) && d.contains(&ColId::Pages));
+    }
+
+    #[test]
+    fn edited_metadata_is_read_again_and_the_old_value_stays_until_then() {
+        let keys = ["System.Title", "System.Music.Artist"];
+        let p = Path::new("D:\\m\\a.mp3");
+        let mut m = MetaCache::default();
+        let queued = |m: &MetaCache| std::mem::take(&mut *m.q.0.lock().unwrap()).len();
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Title, &keys), None);
+        assert_eq!(queued(&m), 1);
+        m.insert((p.into(), 1, Some(9)), keys.to_vec(), HashMap::from([("System.Title".to_string(), "old".to_string())]));
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Title, &keys), Some("old"));
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Artist, &keys), Some(""));
+        assert_eq!(queued(&m), 0);
+        // written in the Details pane, the list still has the old time and size
+        m.changed(p);
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Title, &keys), Some("old"));
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Artist, &keys), Some(""));
+        assert_eq!(queued(&m), 1);
+        m.insert((p.into(), 1, Some(9)), keys.to_vec(), HashMap::from([("System.Title".to_string(), "new".to_string())]));
+        assert_eq!(m.get_or_ask(p, 1, Some(9), ColId::Title, &keys), Some("new"));
+        // then the list hears of the new time and size: read once more, nothing goes blank
+        assert_eq!(m.get_or_ask(p, 2, Some(10), ColId::Title, &keys), Some("new"));
+        assert_eq!(queued(&m), 1);
+        m.insert((p.into(), 2, Some(10)), keys.to_vec(), HashMap::from([("System.Title".to_string(), "new".to_string())]));
+        assert_eq!((m.done.len(), m.newest.len(), m.stale.len()), (1, 1, 0));
+    }
+
+    #[test]
+    fn rows_dropped_from_a_long_queue_are_asked_again() {
+        let keys = ["System.Title"];
+        let mut m = MetaCache::default();
+        let path = |i: usize| PathBuf::from(format!("D:\\m\\{i}.mp3"));
+        for i in 0..600 {
+            m.get_or_ask(&path(i), 1, None, ColId::Title, &keys);
+        }
+        m.q.0.lock().unwrap().clear();
+        m.get_or_ask(&path(0), 1, None, ColId::Title, &keys);
+        assert_eq!(m.q.0.lock().unwrap().len(), 1);
     }
 
     #[test]

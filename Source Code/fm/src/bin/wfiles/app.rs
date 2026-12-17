@@ -65,6 +65,8 @@ pub const T_DRAGTAB: usize = 13;
 pub const T_FIELD: usize = 14;
 /// one-shot: the Recent folder changed (a file was opened somewhere): read the recent items again
 pub const T_RECENT: usize = 41;
+/// the libraries are listed once more: Everything hears of a change a moment after it happened
+pub const T_LIBS: usize = 43;
 
 /// Results of background work, applied on the UI thread.
 pub enum Msg {
@@ -75,7 +77,7 @@ pub enum Msg {
     Sizes { dir: PathBuf, seq: u64, sizes: HashMap<String, u64>, done: bool },
     /// search results: Everything's matches and (ranked off the UI thread) the rows to show
     /// search results; `ai` = the AI's note when "AI Search" made them
-    Found { tab: u64, pane: usize, seq: u64, res: Result<(u32, Vec<Item>), String>, rows: Vec<Item>, ai: Option<String> },
+    Found { tab: u64, pane: usize, seq: u64, res: Result<(u32, Vec<Item>), String>, rows: Vec<Item>, ai: Option<String>, done: bool, complete: bool },
     /// a drive list (which read, the drives)
     Drives(u64, Vec<Drive>),
     /// the phones plugged in (which read, the list)
@@ -558,7 +560,10 @@ pub struct PwAsk {
 }
 
 /// The "Compress" box: format, level, optional password (ZIP / 7z) and, for 7z, encrypted names.
+#[derive(Clone)]
 pub struct CompDlg {
+    /// when it opened (the pop-in)
+    pub at: std::time::Instant,
     pub srcs: Vec<PathBuf>,
     pub dir: PathBuf,
     /// the new archive's name (the extension follows the format)
@@ -684,6 +689,8 @@ pub struct App {
     pub path_edit: Option<Field>,
     pub search_focus: bool,
     pub menu: Option<CtxMenu>,
+    /// the right-click menu's width: as wide as its longest row needs (`paint::fit_menu`)
+    pub menu_w: f32,
     pub drop: Option<DropMenu>,
     /// the Quick settings panel, while open
     pub qs: Option<crate::quick::Quick>,
@@ -776,6 +783,8 @@ pub struct App {
     pub confirm: Option<(String, Act)>,
     pub pw_ask: Option<PwAsk>,
     pub comp: Option<CompDlg>,
+    /// the Compress box while it fades away after closing
+    pub comp_out: Option<(CompDlg, std::time::Instant)>,
     pub pending_rename: Option<PathBuf>,
     pub toast_job: Option<u64>,
     pub shot_hover: bool,
@@ -952,6 +961,37 @@ impl App {
             std::thread::spawn(|| {
                 let _c = fmcore::util::com();
                 let (m, cv) = &*SEARCH_SLOT;
+                loop {
+                    let job = {
+                        let mut q = m.lock().unwrap();
+                        while q.is_empty() {
+                            q = cv.wait(q).unwrap();
+                        }
+                        q.remove(0)
+                    };
+                    let (_, f, bg, hw) = job;
+                    let msg = f();
+                    post_bg(&bg, hw, msg);
+                }
+            });
+        });
+    }
+
+    /// Run a phone walk on its own single thread (MTP is serial per device, and a slow walk must never block
+    /// Everything searches in other tabs). Per pane only the newest request waits; older queued ones are replaced.
+    pub fn spawn_phone_search(&self, tab: u64, pane: usize, f: impl FnOnce() -> Msg + Send + 'static) {
+        static WORKER: std::sync::Once = std::sync::Once::new();
+        let (m, cv) = &*PHONE_SEARCH_SLOT;
+        {
+            let mut q = m.lock().unwrap();
+            q.retain(|j| j.0 != (tab, pane));
+            q.push(((tab, pane), Box::new(f), self.bg.clone(), self.hwnd.0 as isize));
+        }
+        cv.notify_one();
+        WORKER.call_once(|| {
+            std::thread::spawn(|| {
+                let _c = fmcore::util::com();
+                let (m, cv) = &*PHONE_SEARCH_SLOT;
                 loop {
                     let job = {
                         let mut q = m.lock().unwrap();
@@ -1244,7 +1284,12 @@ impl App {
 
     /// The Details pane takes the right side of the content (not on Settings / Clean up, nor in a very narrow window).
     pub fn details_shown(&self) -> bool {
-        self.look.details && !matches!(self.pane().loc, Loc::Settings | Loc::Cleanup) && self.main_rect().w > DETAILS_W + 320.0
+        self.look.details && self.details_fit()
+    }
+
+    /// There is room for the Details pane here.
+    pub fn details_fit(&self) -> bool {
+        !matches!(self.pane().loc, Loc::Settings | Loc::Cleanup) && self.main_rect().w > DETAILS_W + 320.0
     }
 
     /// The content layer (right of the sidebar, below the top bar).
@@ -1336,9 +1381,10 @@ impl App {
         {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let (m, _) = &*SEARCH_SLOT;
-        if let Ok(mut q) = m.lock() {
-            q.retain(|j| j.0 != (tab_id, pane));
+        for slot in [&*SEARCH_SLOT, &*PHONE_SEARCH_SLOT] {
+            if let Ok(mut q) = slot.0.lock() {
+                q.retain(|j| j.0 != (tab_id, pane));
+            }
         }
     }
 
@@ -1857,6 +1903,9 @@ impl App {
     /// still asks at once on every key.
     pub fn search_typed(&mut self) {
         let ai_on = self.ai_on;
+        let dir = self.pane().dir();
+        let tab_id = self.tab().id;
+        let p = self.tab().active;
         let Some(s) = self.pane().search.as_ref() else { return };
         let words = fold_words(&s.field.text);
         if !words.is_empty() && words == s.asked {
@@ -1866,7 +1915,16 @@ impl App {
             self.invalidate();
             return;
         }
-        let calm = ai_on && !words.is_empty() && (s.ai.is_some() || s.was_empty || words.split(' ').count() >= 3);
+        let in_phone = dir.as_deref().is_some_and(fmcore::phone::is) && !s.pc;
+        let can_refine = s.can_refine(s.field.text.trim(), plain_words(s.field.text.trim()));
+        if in_phone && !words.is_empty() && !can_refine {
+            // stop any previous phone walk immediately and wait briefly so typing a word does not restart MTP per key
+            self.cancel_search(tab_id, p);
+            self.timer(T_SEARCH, 250);
+            self.invalidate();
+            return;
+        }
+        let calm = ai_on && !in_phone && !words.is_empty() && (s.ai.is_some() || s.was_empty || words.split(' ').count() >= 3);
         if calm {
             self.timer(T_SEARCH, 350);
         } else {
@@ -1915,36 +1973,38 @@ impl App {
             s.items.clear();
             s.all.clear();
             s.total = 0;
+            s.busy = false;
             s.was_empty = false;
+            s.done_words.clear();
+            s.pending_words.clear();
+            s.note.clear();
             self.invalidate();
             return;
         }
         // more letters typed onto a search whose answer was complete (every match came back): filter those rows
         // right here, no query, no wait
-        if !s.busy && s.ai.is_none() && plain_words(&words) && !s.done_words.is_empty() {
-            let (lw, dw) = (words.to_lowercase(), s.done_words.to_lowercase());
-            if lw.len() > dw.len() && lw.starts_with(&dw) && (s.total as usize) <= s.all.len() {
-                let ws: Vec<&str> = lw.split_whitespace().collect();
-                s.all.retain(|i| {
-                    let n = i.name.to_lowercase();
-                    ws.iter().all(|w| n.contains(w))
-                });
-                for i in s.all.iter_mut() {
-                    i.hl = match_ranges(&i.name, &words);
-                }
-                s.total = s.all.len() as u32;
-                s.done_words = words;
-                s.open.clear();
-                s.rearrange();
-                s.was_empty = s.items.is_empty();
-                let pn = self.pane_mut();
-                pn.scroll = 0.0;
-                pn.sel.clear();
-                pn.focus = None;
-                pn.anchor = None;
-                self.invalidate();
-                return;
+        if s.can_refine(&words, plain_words(&words)) {
+            let lw = words.to_lowercase();
+            let ws: Vec<&str> = lw.split_whitespace().collect();
+            s.all.retain(|i| {
+                let n = i.name.to_lowercase();
+                ws.iter().all(|w| n.contains(w))
+            });
+            for i in s.all.iter_mut() {
+                i.hl = match_ranges(&i.name, &words);
             }
+            s.total = s.all.len() as u32;
+            s.done_words = words;
+            s.open.clear();
+            s.rearrange();
+            s.was_empty = s.items.is_empty();
+            let pn = self.pane_mut();
+            pn.scroll = 0.0;
+            pn.sel.clear();
+            pn.focus = None;
+            pn.anchor = None;
+            self.invalidate();
+            return;
         }
         s.busy = true;
         s.own = own.clone();
@@ -1966,7 +2026,110 @@ impl App {
         }
         // not for 1-2 letters: they match millions and are rarely the final word
         let prefix = (plain_words(&words) && words.chars().count() >= 3).then(|| format!("startwith:{}{}", fmcore::evipc::quote(&words), &q[words.len().min(q.len())..]));
+        let (ftype, fsize, fdate) = (s.ftype, s.fsize, s.fdate);
+        let phone_dir = (!s.pc).then(|| here.first().filter(|d| fmcore::phone::is(d)).cloned()).flatten();
         s.pending_words = words.clone();
+        if let Some(d) = phone_dir {
+            // show any matching direct children of the already-loaded phone folder at once while MTP walks subfolders
+            let now_ft = fmcore::util::now_ft();
+            let ws: Vec<String> = words.split_whitespace().map(str::to_string).collect();
+            let ws_lc: Vec<String> = ws.iter().map(|w| w.to_lowercase()).collect();
+            let seed_folder = fmcore::phone::display(&d);
+            let mut seed: Vec<Item> = vec![];
+            let mut seen: HashSet<String> = HashSet::new();
+            let loaded_items: Vec<Item> = if !self.pane().loading { self.pane().items.clone() } else { vec![] };
+            for it in loaded_items {
+                if !show_hidden && it.name.starts_with('.') {
+                    continue;
+                }
+                let n = it.name.to_lowercase();
+                if !ws_lc.iter().all(|w| n.contains(w.as_str())) {
+                    continue;
+                }
+                if !matches_search_filters(ftype, fsize, fdate, &it.name, it.is_dir, it.size, it.modified, now_ft) {
+                    continue;
+                }
+                let key = it.path.to_string_lossy().to_lowercase();
+                if seen.insert(key) {
+                    let mut it = it;
+                    it.folder = seed_folder.clone();
+                    it.hl = match_ranges(&it.name, &words);
+                    seed.push(it);
+                }
+            }
+            let seed_rows = crate::rank::arrange(&seed, &words, &own, junk, &open, now_ft);
+            if let Some(s) = self.pane_mut().search.as_mut() {
+                s.was_empty = false;
+                s.done_words.clear();
+                s.note.clear();
+                s.ai = None;
+                s.total = seed.len() as u32;
+                s.all = seed.clone();
+                s.items = seed_rows;
+            }
+            let pn = self.pane_mut();
+            pn.scroll = 0.0;
+            pn.sel.clear();
+            pn.focus = None;
+            pn.anchor = None;
+            self.invalidate();
+            let bg = self.bg.clone();
+            let hw = self.hwnd.0 as isize;
+            let has_filters = ftype + fsize + fdate > 0 || !show_hidden;
+            let cap = if has_filters { 1000 } else { 300 };
+            self.spawn_phone_search(tab_id, p, move || {
+                let mut all = seed;
+                let mut seen = seen;
+                let outcome = fmcore::phone::search_stream(&d, &ws, cap, Duration::from_secs(20), &stop, |batch| {
+                    let mut added = false;
+                    for (f, e) in batch {
+                        if all.len() >= 300 {
+                            break;
+                        }
+                        if !show_hidden && e.name.starts_with('.') {
+                            continue;
+                        }
+                        if !matches_search_filters(ftype, fsize, fdate, &e.name, e.is_dir, e.size, e.modified, now_ft) {
+                            continue;
+                        }
+                        let path = f.join(&e.name);
+                        let key = path.to_string_lossy().to_lowercase();
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        all.push(Item {
+                            kind: crate::ficons::kind_of(&e.name, e.is_dir),
+                            hl: match_ranges(&e.name, &words),
+                            size: if e.is_dir { e.size.filter(|sz| *sz > 0) } else { e.size },
+                            modified: e.modified,
+                            attrs: 0,
+                            folder: fmcore::phone::display(f),
+                            is_dir: e.is_dir,
+                            name: e.name.clone(),
+                            path,
+                            recycled: None,
+                            empty: false,
+                            count: 0,
+                        });
+                        added = true;
+                    }
+                    if added && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let rows = crate::rank::arrange(&all, &words, &own, junk, &open, now_ft);
+                        post_bg(&bg, hw, Msg::Found { tab: tab_id, pane: p, seq, res: Ok((all.len() as u32, all.clone())), rows, ai: None, done: false, complete: false });
+                    }
+                });
+                if outcome == fmcore::phone::SearchStop::Cancelled {
+                    return Msg::Nothing;
+                }
+                let complete = outcome == fmcore::phone::SearchStop::Complete && all.len() < 300;
+                if outcome == fmcore::phone::SearchStop::TimedOut && all.is_empty() {
+                    return Msg::Found { tab: tab_id, pane: p, seq, res: Err("Search stopped after 20 s — no matches found yet".into()), rows: vec![], ai: None, done: true, complete: false };
+                }
+                let rows = crate::rank::arrange(&all, &words, &own, junk, &open, now_ft);
+                Msg::Found { tab: tab_id, pane: p, seq, res: Ok((all.len() as u32, all)), rows, ai: None, done: true, complete }
+            });
+            return;
+        }
         self.spawn_search(tab_id, p, move || {
             // the 200 newest matches (attributes are not indexed: every extra row is read from disk), then a fast
             // second look (~20 ms) for names that START with the words: they rank best and may be older
@@ -1993,7 +2156,7 @@ impl App {
                 empty: false,
                 count: 0,
             };
-            let res: Result<(u32, Vec<Item>), String> = match r {
+            let (res, complete): (Result<(u32, Vec<Item>), String>, bool) = match r {
                 Ok(r) => {
                     let n = r.items.len();
                     // folders read once per run of the app (each keystroke searches again)
@@ -2026,7 +2189,7 @@ impl App {
                         items.push(item(name, p.clone(), parent.to_string_lossy().to_string(), true, None, md.last_write_time(), attrs));
                         added += 1;
                     }
-                    Ok((r.total.saturating_sub(gone) + added, items))
+                    (Ok((r.total.saturating_sub(gone) + added, items)), true)
                 }
                 // Everything not running, or a place it does not index: the folder walk from fmcore (slower, this
                 // place only: every real folder; stopped by a newer search)
@@ -2052,9 +2215,12 @@ impl App {
                             Err(e) => err = Some(e),
                         }
                     }
+                    let now_ft = fmcore::util::now_ft();
+                    all.retain(|i| matches_search_filters(ftype, fsize, fdate, &i.name, i.is_dir, i.size, i.modified, now_ft));
+                    let complete = all.len() < 300 && !stop.load(std::sync::atomic::Ordering::Relaxed);
                     match err {
-                        Some(e) if all.is_empty() => Err(e),
-                        _ => Ok((all.len() as u32, all)),
+                        Some(e) if all.is_empty() => (Err(e), false),
+                        _ => (Ok((all.len() as u32, all)), complete),
                     }
                 }
             };
@@ -2062,7 +2228,7 @@ impl App {
                 Ok((_, all)) => crate::rank::arrange(all, &words, &own, junk, &open, fmcore::util::now_ft()),
                 Err(_) => vec![],
             };
-            Msg::Found { tab: tab_id, pane: p, seq, res, rows, ai: None }
+            Msg::Found { tab: tab_id, pane: p, seq, res, rows, ai: None, done: true, complete }
         });
     }
 
@@ -2134,7 +2300,7 @@ impl App {
                             pn.items = items;
                             pn.shelves.clear();
                             pn.shelf_all.clear();
-                            pn.sort_items();
+                            pn.sort_items_with_meta(Some(&self.meta));
                         }
                         pn.error = None;
                         let searching = pn.searching();
@@ -2201,15 +2367,18 @@ impl App {
                 }
                 self.sizes.insert(dir, sizes);
             }
-            Msg::Found { tab, pane, seq, res, rows, ai } => {
+            Msg::Found { tab, pane, seq, res, rows, ai, done, complete } => {
                 let Some((t, p)) = self.find_pane(tab, pane) else { return };
                 let Some(s) = self.tabs[t].panes[p].search.as_mut() else { return };
                 if s.seq != seq {
                     return;
                 }
-                s.busy = false;
-                // the words this answer is for (a later keystroke may filter it locally)
-                s.done_words = if ai.is_none() && res.is_ok() { std::mem::take(&mut s.pending_words) } else { String::new() };
+                let was_empty_before = s.all.is_empty();
+                s.busy = !done;
+                // the words this answer is for (a later keystroke may filter it locally only when the walk finished completely)
+                if done {
+                    s.done_words = if ai.is_none() && complete && res.is_ok() { std::mem::take(&mut s.pending_words) } else { String::new() };
+                }
                 s.ai = ai;
                 match res {
                     Ok((total, items)) => {
@@ -2217,7 +2386,7 @@ impl App {
                         s.all = items;
                         s.items = rows;
                         s.note.clear();
-                        s.was_empty = s.ai.is_none() && s.items.is_empty();
+                        s.was_empty = done && s.ai.is_none() && s.items.is_empty();
                     }
                     Err(e) => {
                         s.items.clear();
@@ -2228,11 +2397,14 @@ impl App {
                     }
                 }
                 let pn = &mut self.tabs[t].panes[p];
-                pn.scroll = 0.0;
-                // new results select nothing (the keys stay in the search box; Enter opens the first result)
-                pn.sel.clear();
-                pn.focus = None;
-                pn.anchor = None;
+                // keep scroll/selection intact while more streaming results arrive for the same query
+                if (done && was_empty_before) || (done && pn.sel.is_empty() && pn.scroll == 0.0) || (!done && was_empty_before) {
+                    pn.scroll = 0.0;
+                    // new results select nothing (the keys stay in the search box; Enter opens the first result)
+                    pn.sel.clear();
+                    pn.focus = None;
+                    pn.anchor = None;
+                }
             }
             Msg::Drives(seq, d) => self.drives_arrived(seq, d),
             Msg::Phones(seq, d) => self.phones_arrived(seq, d),
@@ -2367,6 +2539,10 @@ impl App {
                 self.toast(&text, "", undo);
                 // a delete, an undo or a restore may have filled or emptied the Recycle Bin
                 self.refresh_bin();
+                // and a library has no folder to watch: its page is listed again
+                if self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc.is_lib_list())) {
+                    self.timer(T_RELIST, 300);
+                }
             }
             Msg::ToastErr(e) => self.toast_err(&e),
             Msg::Refresh => self.refresh_all(),
@@ -2388,7 +2564,9 @@ impl App {
             Msg::PropSaved { path, res } => {
                 match res {
                     Ok(()) => {
-                        // the file changed: its row (date, size) and its properties are read again
+                        // the file changed: its row (date, size, the columns of its properties) is read again
+                        self.meta.changed(&path);
+                        self.restat(&path);
                         self.refresh_all();
                         // read again without closing a box opened meanwhile (Tab to the next value)
                         if self.dp.path.as_ref() == Some(&path) {
@@ -2490,9 +2668,35 @@ impl App {
         for t in 0..self.tabs.len() {
             for p in 0..self.tabs[t].panes.len() {
                 // (This PC too: its Recent and Frequent tabs follow what was just opened)
-                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, Some(_)) | Loc::ThisPc | Loc::Quick(_)) {
+                if matches!(self.tabs[t].panes[p].loc, Loc::Folder(_) | Loc::RecycleBin | Loc::Lib(_, _) | Loc::ThisPc | Loc::Quick(_)) {
                     self.load(t, p, true);
                 }
+            }
+        }
+        if self.tabs.iter().any(|t| t.panes.iter().any(|p| p.loc.is_lib_list())) {
+            self.timer(T_LIBS, 1500);
+        }
+    }
+
+    /// List the libraries' own pages again (their rows come from Everything).
+    pub fn refresh_libs(&mut self) {
+        for t in 0..self.tabs.len() {
+            for p in 0..self.tabs[t].panes.len() {
+                if self.tabs[t].panes[p].loc.is_lib_list() {
+                    self.load(t, p, true);
+                }
+            }
+        }
+    }
+
+    /// A file was written by us: its time and size in every list that shows it.
+    fn restat(&mut self, path: &Path) {
+        let Ok(m) = std::fs::metadata(path) else { return };
+        let (size, time) = (m.len(), std::os::windows::fs::MetadataExt::last_write_time(&m));
+        for pn in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+            let found = pn.search.iter_mut().flat_map(|s| s.items.iter_mut());
+            for it in pn.items.iter_mut().chain(pn.shelf_all.iter_mut()).chain(found).filter(|i| i.path == path) {
+                (it.size, it.modified) = (Some(size), time);
             }
         }
     }
@@ -3420,6 +3624,7 @@ pub fn run(o: Opts) -> i32 {
             path_edit: None,
             search_focus: false,
             menu: None,
+            menu_w: crate::paint::MENU_W,
             drop: None,
             qs: None,
             sub: None,
@@ -3491,6 +3696,7 @@ pub fn run(o: Opts) -> i32 {
             confirm: None,
             pw_ask: None,
             comp: None,
+            comp_out: None,
             pending_rename: None,
             toast_job: None,
             shot_hover: false,
@@ -3995,6 +4201,8 @@ impl App {
 type SearchJob = ((u64, usize), Box<dyn FnOnce() -> Msg + Send>, Arc<Mutex<Vec<Msg>>>, isize);
 /// The waiting searches (at most one per pane) for the single search thread.
 static SEARCH_SLOT: std::sync::LazyLock<(Mutex<Vec<SearchJob>>, Condvar)> = std::sync::LazyLock::new(|| (Mutex::new(vec![]), Condvar::new()));
+/// Separate single-worker queue for phone (MTP) walks so they never stall Everything searches in other tabs.
+static PHONE_SEARCH_SLOT: std::sync::LazyLock<(Mutex<Vec<SearchJob>>, Condvar)> = std::sync::LazyLock::new(|| (Mutex::new(vec![]), Condvar::new()));
 /// Per pane (tab id, pane): the stop flag of its newest search's folder walk.
 type StopFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
 static WALK_STOP: std::sync::LazyLock<Mutex<HashMap<(u64, usize), StopFlag>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));

@@ -571,9 +571,74 @@ impl SearchPrefs {
 pub const SIZES: [(&str, &str); 5] = [("Any", ""), ("Under 1 MB", "size:<1mb"), ("1 - 100 MB", "size:1mb..100mb"), ("Over 100 MB", "size:>100mb"), ("Over 1 GB", "size:>1gb")];
 pub const DATES: [(&str, &str); 6] = [("Any", ""), ("Today", "dm:today"), ("This week", "dm:thisweek"), ("This month", "dm:thismonth"), ("This year", "dm:thisyear"), ("Older", "dm:<thisyear")];
 
+/// Inside a phone folder, opening search defaults to that folder (Everything does not index MTP), without changing
+/// the user's saved `scope_pc` preference for PC folders.
+pub fn default_scope_pc(ui_scope_pc: bool, dir: Option<&Path>) -> bool {
+    if dir.is_some_and(fmcore::phone::is) { false } else { ui_scope_pc }
+}
+
+/// Apply the search strip's Type / Size / Date filters locally (for folder/phone walks that bypass Everything).
+pub fn matches_search_filters(ftype: usize, fsize: usize, fdate: usize, name: &str, is_dir: bool, size: Option<u64>, modified: u64, now_ft: u64) -> bool {
+    if ftype == 1 && !is_dir {
+        return false;
+    }
+    if ftype >= 2 {
+        if is_dir {
+            return false;
+        }
+        let exts = TYPES.get(ftype).and_then(|(_, q)| q.strip_prefix("ext:")).unwrap_or("");
+        let ext = fmcore::util::ext_of(name);
+        if ext.is_empty() || !exts.split(';').any(|e| e.eq_ignore_ascii_case(&ext)) {
+            return false;
+        }
+    }
+    if fsize > 0 {
+        let Some(sz) = size.filter(|_| !is_dir) else { return false };
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        let ok = match fsize {
+            1 => sz < MB,
+            2 => (MB..=100 * MB).contains(&sz),
+            3 => sz > 100 * MB,
+            4 => sz > GB,
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if fdate > 0 {
+        if modified == 0 {
+            return false;
+        }
+        const DAY: u64 = 864_000_000_000;
+        let age = now_ft.saturating_sub(modified);
+        let ok = match fdate {
+            1 => age < DAY,
+            2 => age < 7 * DAY,
+            3 => age < 31 * DAY,
+            4 => age < 366 * DAY,
+            5 => age >= 366 * DAY,
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 impl Search {
     pub fn new(text: &str, pc: bool) -> Search {
         Search { ai: None, done_words: String::new(), pending_words: String::new(), asked: String::new(), was_empty: false, field: Field::new(text), pc, ftype: 0, fsize: 0, fdate: 0, items: vec![], total: 0, seq: 0, busy: false, note: String::new(), all: vec![], junk: false, scope_junk: false, open: HashSet::new(), own: vec![] }
+    }
+    /// True when `words` extends a finished, complete plain-word search whose full match list is already in `all`.
+    pub fn can_refine(&self, words: &str, plain: bool) -> bool {
+        if self.busy || self.ai.is_some() || !plain || self.done_words.is_empty() {
+            return false;
+        }
+        let (lw, dw) = (words.to_lowercase(), self.done_words.to_lowercase());
+        lw.len() > dw.len() && lw.starts_with(&dw) && (self.total as usize) <= self.all.len()
     }
     pub fn next_request(&mut self) -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1533,5 +1598,37 @@ mod lib_tests {
         // a search in the library shows no shelves
         p.lib_view = 1;
         assert!(!p.shelved() && !p.lib_list());
+    }
+
+    #[test]
+    fn phone_search_scope_and_filters() {
+        assert!(!default_scope_pc(true, Some(Path::new(r"\\?\phone\Dev\Storage"))));
+        assert!(default_scope_pc(true, Some(Path::new(r"C:\Users"))));
+        assert!(!default_scope_pc(false, Some(Path::new(r"C:\Users"))));
+        assert!(default_scope_pc(true, None));
+        let now = 10_000u64 * 864_000_000_000;
+        let day = 864_000_000_000;
+        // type: Folders (1), Images (3)
+        assert!(matches_search_filters(1, 0, 0, "DCIM", true, None, 0, now));
+        assert!(!matches_search_filters(1, 0, 0, "a.jpg", false, Some(10), 0, now));
+        assert!(matches_search_filters(3, 0, 0, "a.JPG", false, Some(10), 0, now));
+        assert!(!matches_search_filters(3, 0, 0, "a.pdf", false, Some(10), 0, now));
+        // size: 1-100 MB (2)
+        assert!(matches_search_filters(0, 2, 0, "a.bin", false, Some(5 << 20), 0, now));
+        assert!(!matches_search_filters(0, 2, 0, "a.bin", false, Some(100), 0, now));
+        assert!(!matches_search_filters(0, 2, 0, "dir", true, Some(5 << 20), 0, now));
+        // date: Today (1), Older (5)
+        assert!(matches_search_filters(0, 0, 1, "a.bin", false, Some(1), now - day / 2, now));
+        assert!(!matches_search_filters(0, 0, 1, "a.bin", false, Some(1), now - 2 * day, now));
+        assert!(matches_search_filters(0, 0, 5, "a.bin", false, Some(1), now - 400 * day, now));
+        assert!(!matches_search_filters(0, 0, 1, "a.bin", false, Some(1), 0, now));
+        // can_refine only when done_words is set and not busy
+        let mut s = Search::new("img", false);
+        assert!(!s.can_refine("img1", true));
+        s.done_words = "img".into();
+        s.total = 0;
+        assert!(s.can_refine("img1", true));
+        s.busy = true;
+        assert!(!s.can_refine("img1", true));
     }
 }

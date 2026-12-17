@@ -293,13 +293,6 @@ impl App {
         }
     }
 
-    /// The width of the block a right-aligned column's numbers stand in.
-    pub fn num_block(&mut self, p: usize, col: ColId, w: f32) -> f32 {
-        let title = self.gfx.measure(self.col_label(p, col), Font::Ui, 12.0, 400);
-        let widest = self.gfx.measure(col.widest(), Font::Ui, self.look.small_text(), 400);
-        cols::num_block(w, title, widest)
-    }
-
     /// From this width on a date shows its time too.
     pub fn date_w(&mut self) -> f32 {
         self.gfx.measure("28 Aug 88:88", Font::Ui, self.look.small_text(), 400) + 4.0

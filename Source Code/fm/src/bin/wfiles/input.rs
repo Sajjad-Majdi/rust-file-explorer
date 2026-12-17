@@ -287,6 +287,10 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd), T_RELIST);
                     self.refresh_all();
                 }
+                crate::app::T_LIBS => {
+                    let _ = KillTimer(Some(self.hwnd), id);
+                    self.refresh_libs();
+                }
                 crate::drives::T_DRIVES | crate::drives::T_DRIVES2 => self.drives_timer(id),
                 crate::drives::T_HOLD => self.hold_timer(),
                 crate::drives::T_WATCH => {
@@ -536,7 +540,8 @@ impl App {
 
     /// The viewer's "Show in folder": the picture's folder in this window with the picture selected, window in front.
     pub fn reveal_picture(&mut self, p: &Path) {
-        let Some(dir) = p.parent().map(|d| d.to_path_buf()) else { return };
+        let dir = if fmcore::phone::is(p) { fmcore::phone::parent(p) } else { p.parent().map(|d| d.to_path_buf()) };
+        let Some(dir) = dir else { return };
         let here = self.pane().dir().is_some_and(|d| fmcore::util::path_eq(&d, &dir)) && !self.pane().searching();
         if here && self.pane().rows().iter().any(|r| fmcore::util::path_eq(&r.path, p)) {
             self.select_path(p);
@@ -745,7 +750,8 @@ impl App {
                 let mut name = Field::new(&stem);
                 name.caret = name.text.chars().count();
                 name.anchor = 0;
-                self.comp = Some(crate::app::CompDlg { srcs: paths.clone(), dir: d, name, fmt: 0, level: 2, pw: Field::default(), pw2: Field::default(), show: false, names: true, split: 0, focus: 0 });
+                self.comp_out = None;
+                self.comp = Some(crate::app::CompDlg { at: Instant::now(), srcs: paths.clone(), dir: d, name, fmt: 0, level: 2, pw: Field::default(), pw2: Field::default(), show: false, names: true, split: 0, focus: 0 });
             }
             Act::NewFolder => {
                 let Some(d) = dir else { return self.toast("New items can only be made inside a folder", "", false) };
@@ -1114,7 +1120,7 @@ impl App {
                         items.push(e);
                     }
                     if self.can_format_drive(p) {
-                        items.push(MItem::new("Format\u{2026}", 0xEDA2, Act::SideFormatDrive).sep());
+                        items.push(MItem::new("Format", 0xEDA2, Act::SideFormatDrive).sep());
                     }
                 } else if i < side_n && fmcore::pins::pins().iter().any(|x| fmcore::util::path_eq(Path::new(&x.path), p)) {
                     items.push(MItem::new("Unpin from sidebar", 0xE77A, Act::SideUnpin).sep());
@@ -2581,7 +2587,7 @@ impl App {
         fit_all.sep = clicked.is_none();
         items.push(fit_all);
         items.push(MItem::new("Reset columns", 0xE72C, Act::ColReset));
-        items.push(MItem::new("More\u{2026}", 0xE712, Act::ColMore).sep());
+        items.push(MItem::new("More columns", 0xE712, Act::ColMore).sep());
         self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq: self.menu_gen, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
     }
 
@@ -2682,7 +2688,7 @@ impl App {
         if matches!(self.pane().loc, Loc::Settings | Loc::Cleanup) {
             return;
         }
-        let pc = self.ui.scope_pc;
+        let pc = default_scope_pc(self.ui.scope_pc, self.pane().dir().as_deref());
         let junk = self.sp.junk;
         let pane = self.pane_mut();
         if pane.search.is_none() {
@@ -3586,12 +3592,13 @@ impl App {
             return true;
         }
         if self.search_focus && self.pane().search.is_some() {
+            let in_phone = self.pane().dir().as_deref().is_some_and(fmcore::phone::is) && !self.pane().search.as_ref().is_some_and(|s| s.pc);
             match vk {
                 ESC => {
                     self.end_search();
                     return true;
                 }
-                ENTER if !ctrl && self.ai_on && (shift || self.pane().sel.is_empty()) => {
+                ENTER if !ctrl && !in_phone && self.ai_on && (shift || self.pane().sel.is_empty()) => {
                     // Enter with no result picked: AI Search (plain words become up to three searches). A result picked
                     // with the arrows or a click opens with Enter as before (Sajjad, 2026-11-23: Enter, not Shift+Enter)
                     self.ask_search();
@@ -3601,11 +3608,17 @@ impl App {
                     if ctrl {
                         // containing folder, with the item selected
                         if let Some(it) = self.sel_items().first().cloned()
-                            && let Some(parent) = it.path.parent()
+                            && let Some(parent) = if fmcore::phone::is(&it.path) { fmcore::phone::parent(&it.path) } else { it.path.parent().map(|p| p.to_path_buf()) }
                         {
-                            self.go(Loc::Folder(parent.to_path_buf()));
+                            self.go(Loc::Folder(parent));
                             self.pane_mut().want = Some(it.path);
                         }
+                    } else if in_phone && self.pane().search.as_ref().is_some_and(|s| {
+                        let w = fold_words(&s.field.text);
+                        !w.is_empty() && w != s.asked
+                    }) {
+                        // user pressed Enter while the phone-search debounce timer is pending: run immediately
+                        self.start_search();
                     } else {
                         // nothing picked yet: Enter opens the first result
                         if self.pane().sel.is_empty()
@@ -3828,7 +3841,11 @@ impl App {
                 items.push(MItem::new("Open in Terminal", 0xE756, Act::Terminal).keys("Ctrl+`").sep());
                 items.push(MItem::new("Copy path", 0xE71B, Act::CopyPath));
                 items.push(pin_item(self.pane().loc.path().map(|p| p.to_path_buf()).as_deref()));
-                items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter").sep());
+                let d = self.details_item();
+                let mut pr = MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter");
+                pr.sep = d.is_none();
+                items.extend(d.map(|d| d.sep()));
+                items.push(pr);
             }
             let _ = recycle;
             self.menu = Some(CtxMenu { x, y, items, paths: vec![], bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
@@ -3847,7 +3864,7 @@ impl App {
                 items.push(e);
             }
             if self.can_format_drive(&sel[0].path) {
-                items.push(MItem::new("Format\u{2026}", 0xEDA2, Act::FormatDrive).sep());
+                items.push(MItem::new("Format", 0xEDA2, Act::FormatDrive).sep());
             }
             // BitLocker: Unlock drive / Lock drive / Manage BitLocker (Farhadian, 2026-12-04)
             items.extend(self.bde_items(&sel[0].path, false));
@@ -3855,7 +3872,11 @@ impl App {
             if !self.is_disc(&sel[0].path) {
                 items.push(MItem::new("Clean up", crate::cleanup_page::BROOM, Act::Cleanup(crate::cleanup_page::Command::Drive)).sep());
             }
-            items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter").sep());
+            let d = self.details_item();
+            let mut pr = MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter");
+            pr.sep = d.is_none();
+            items.extend(d.map(|d| d.sep()));
+            items.push(pr);
             self.menu = Some(CtxMenu { x, y, items, paths, bg: true, seq, loading: false, shell: vec![], apps: vec![], more: vec![], at: Instant::now() });
             return;
         }
@@ -3916,7 +3937,7 @@ impl App {
             more.push(MItem::new("Compress to zip", 0xF012, Act::Zip));
         }
         if !ro {
-            more.push(MItem::new("Compress...", 0xF012, Act::CompressDlg));
+            more.push(MItem::new("Compress with options", 0xF012, Act::CompressDlg));
         }
         if one && sel[0].is_dir {
             more.push(pin_item(Some(&sel[0].path)));
@@ -3940,6 +3961,7 @@ impl App {
         let mut mo = MItem::new("More options", 0xE712, Act::MoreMenu).sep();
         mo.sub = true;
         items.push(mo);
+        items.extend(self.details_item());
         items.push(MItem::new("Properties", 0xE946, Act::Properties).keys("Alt+Enter"));
         self.menu = Some(CtxMenu { x, y, items, paths: paths.clone(), bg: false, seq, loading: true, shell: vec![], apps: vec![], more, at: Instant::now() });
         // the shell's own items and the file's apps load in the background while the menu opens
@@ -3949,6 +3971,11 @@ impl App {
             let (items, apps) = crate::outproc::menu_data(&paths, ext.as_deref());
             Msg::ShellMenu { seq, items, apps }
         });
+    }
+
+    /// "Open details pane", while it is closed and has room here.
+    fn details_item(&self) -> Option<MItem> {
+        (!self.look.details && self.details_fit()).then(|| MItem::new("Open details pane", 0xE90D, Act::DetailsPane).keys("Alt+Shift+P"))
     }
 
     fn open_sub(&mut self, i: usize) {
@@ -4185,7 +4212,7 @@ impl App {
                     v.push(m);
                 }
                 // any other folder: Windows' own folder picker
-                let mut m = MItem::new("Choose location...", 0xE838, Act::None).sep();
+                let mut m = MItem::new("Choose location", 0xE838, Act::None).sep();
                 m.value = 99;
                 v.push(m);
             }
@@ -5178,6 +5205,8 @@ impl App {
             return;
         }
         let c = self.comp.take().unwrap();
+        self.comp_out = Some((c.clone(), Instant::now()));
+        self.anim();
         use fmcore::archive::{CreateFormat, CreateOpts};
         let format = [CreateFormat::Zip, CreateFormat::SevenZ, CreateFormat::TarGz, CreateFormat::TarZst][c.fmt.min(3) as usize];
         let name = c.name.text.trim().to_string();
@@ -5207,7 +5236,7 @@ impl App {
     pub fn comp_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> bool {
         let Some(c) = self.comp.as_mut() else { return false };
         match vk {
-            0x1B => self.comp = None,
+            0x1B => self.close_comp(),
             0x0D => self.comp_submit(),
             // Tab: name -> password -> again (only these three take text)
             0x09 => {
@@ -5249,7 +5278,7 @@ impl App {
             }
             Hit::Dlg(n @ 64..=67) => c.level = n - 64,
             Hit::Dlg(68) => c.names = !c.names,
-            Hit::Dlg(69) => self.comp = None,
+            Hit::Dlg(69) => self.close_comp(),
             Hit::Dlg(70) => self.comp_submit(),
             Hit::Dlg(n @ 71..=73) => c.focus = n - 71,
             Hit::Dlg(74) => c.show = !c.show,
@@ -5260,8 +5289,32 @@ impl App {
         self.invalidate();
     }
 
+    /// Close the Compress box with a short fade (it stays drawn, without its clicks, until the fade ends).
+    fn close_comp(&mut self) {
+        if let Some(c) = self.comp.take() {
+            self.comp_out = Some((c, Instant::now()));
+            self.anim();
+        }
+    }
+
     pub fn paint_comp(&mut self, t: &crate::theme::Theme) {
-        let Some(c) = self.comp.as_ref() else { return };
+        // opening: a quick spring in; closing: a quicker fade out
+        let (k, closing) = if let Some(c) = self.comp.as_ref() {
+            (crate::paint::prog(c.at, 180.0, self.shooting), false)
+        } else if let Some((_, at)) = self.comp_out.as_ref() {
+            let e = (at.elapsed().as_secs_f32() / 0.14).min(1.0);
+            if e >= 1.0 || self.shooting {
+                self.comp_out = None;
+                return;
+            }
+            (1.0 - e * e * (3.0 - 2.0 * e), true)
+        } else {
+            return;
+        };
+        if k != 1.0 {
+            self.anim();
+        }
+        let c = if closing { &self.comp_out.as_ref().unwrap().0 } else { self.comp.as_ref().unwrap() };
         use crate::gfx::{Align, Font};
         let (fmt, level, names, show, split, focus) = (c.fmt, c.level, c.names, c.show, c.split, c.focus);
         let pw_on = fmt < 2;
@@ -5269,11 +5322,17 @@ impl App {
         let (pw1, pw2) = (c.pw.clone(), c.pw2.clone());
         let ready = Self::comp_ready(c);
         let ext = ["zip", "7z", "tar.gz", "tar.zst"][fmt.min(3) as usize];
-        self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim);
-        self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
+        let kk = k.clamp(0.0, 1.0);
+        self.gfx.fill(Rect::new(0.0, 0.0, self.w, self.h), t.scrim.a(t.scrim.3 * kk));
+        if !closing {
+            self.hit(Rect::new(0.0, 0.0, self.w, self.h), Hit::Block);
+        }
         let w = 520.0;
         let h = if pw_on { 498.0 } else { 356.0 };
         let r = Rect::new((self.w - w) / 2.0, ((self.h - h) / 2.0).max(8.0), w, h);
+        // grows a little and rises into place; the layer fades the whole card with it
+        self.gfx.opacity_layer(r.inset(-60.0, -60.0), kk.max(0.02));
+        self.gfx.push_scale(r.cx(), r.cy(), 0.94 + 0.06 * k, 0.0, 12.0 * (1.0 - k));
         self.card(r, crate::theme::R_MENU, t, true);
         self.hit(r, Hit::Block);
         self.gfx.text("Compress", Rect::new(r.x + 24.0, r.y + 20.0, w - 48.0, 28.0), Font::Display, 20.0, 600, Align::Left, t.text);
@@ -5341,6 +5400,8 @@ impl App {
         let bw = 110.0;
         self.button(Rect::new(r.r() - 24.0 - bw, r.b() - 24.0 - 32.0, bw, 32.0), "Compress", 0, if ready.is_ok() { crate::paint::Btn::Accent } else { crate::paint::Btn::Disabled }, Hit::Dlg(70), t);
         self.button(Rect::new(r.r() - 24.0 - 2.0 * bw - 8.0, r.b() - 24.0 - 32.0, bw, 32.0), "Cancel", 0, crate::paint::Btn::Std, Hit::Dlg(69), t);
+        self.gfx.pop_xf();
+        self.gfx.pop_layer();
     }
 
     // ------------------------------------------------------------------ confirm box
@@ -5423,7 +5484,14 @@ pub fn archive_stem(name: &str) -> String {
 
 fn clean(s: &str) -> String {
     let s = s.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&");
-    s.split('\t').next().unwrap_or("").trim().to_string()
+    // no dots at the end: in a menu they read as a cut-off name (Sajjad, 2026-12-15)
+    s.split('\t').next().unwrap_or("").trim().trim_end_matches(['.', '\u{2026}']).trim_end().to_string()
+}
+
+/// A shell entry whose own text ends with dots (it opens a window).
+fn opens_dialog(raw: &str) -> bool {
+    let s = raw.split('\t').next().unwrap_or("").trim_end();
+    s.ends_with("...") || s.ends_with('\u{2026}')
 }
 
 fn expand_env(s: &str) -> String {
@@ -5491,12 +5559,12 @@ pub fn more_items(m: &CtxMenu) -> Vec<MItem> {
         && let Some(exe) = fmcore::zip::winrar_exe()
     {
         static ICON: std::sync::OnceLock<Option<std::sync::Arc<fmcore::menu::Icon>>> = std::sync::OnceLock::new();
-        let mut it = MItem::new("Compress to RAR...", 0xF012, Act::CompressRar);
+        let mut it = MItem::new("Compress to RAR", 0xF012, Act::CompressRar);
         it.icon = ICON.get_or_init(|| fmcore::menu::extract_icon(&exe.to_string_lossy(), 0, 32).map(std::sync::Arc::new)).clone();
         v.push(it);
     }
     let shell = if m.loading {
-        let mut l = MItem::new("Loading\u{2026}", 0, Act::None);
+        let mut l = MItem::new("Loading", 0, Act::None);
         l.enabled = false;
         vec![l]
     } else {
@@ -5560,7 +5628,7 @@ fn shell_rows(m: &CtxMenu, more: bool) -> Vec<MItem> {
     };
     // Run as administrator is already at the top of the menu: not again in More options
     let runas_top = m.items.iter().any(|i| matches!(i.act, Act::RunAsAdmin));
-    let keep = |s: &fmcore::menu::MenuItem, text: &str| !(text.is_empty() || (runas_top && s.verb.eq_ignore_ascii_case("runas")) || SKIP_VERBS.contains(&s.verb.to_lowercase().as_str()) || SKIP_TEXT.contains(&text.to_lowercase().as_str()) || (!s.enabled && text.ends_with("...")));
+    let keep = |s: &fmcore::menu::MenuItem, text: &str| !(text.is_empty() || (runas_top && s.verb.eq_ignore_ascii_case("runas")) || SKIP_VERBS.contains(&s.verb.to_lowercase().as_str()) || SKIP_TEXT.contains(&text.to_lowercase().as_str()) || (!s.enabled && opens_dialog(&s.text)));
     for s in m.shell.iter().filter(|s| s.parent.is_empty()) {
         let text = clean(&s.text);
         if !keep(s, &text) || repeats(&text) || app_like(&text) == more || !seen.insert(text.to_lowercase()) {
@@ -5604,7 +5672,7 @@ fn shell_rows(m: &CtxMenu, more: bool) -> Vec<MItem> {
 
 pub fn open_with_items(m: &CtxMenu) -> Vec<MItem> {
     if m.loading {
-        let mut l = MItem::new("Loading\u{2026}", 0, Act::None);
+        let mut l = MItem::new("Loading", 0, Act::None);
         l.enabled = false;
         return vec![l];
     }
@@ -5644,7 +5712,7 @@ pub fn open_with_items(m: &CtxMenu) -> Vec<MItem> {
         v.push(n);
     }
     if file {
-        let mut w = MItem::new("Choose default app\u{2026}", 0xE713, Act::None).sep();
+        let mut w = MItem::new("Choose default app", 0xE713, Act::None).sep();
         w.value = -2;
         v.push(w);
     }
@@ -6677,5 +6745,27 @@ mod archive_name_tests {
         ] {
             assert_eq!(super::archive_stem(name), stem, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_name_tests {
+    /// No menu name ends with dots: they read as a cut-off name (Sajjad, 2026-12-15).
+    #[test]
+    fn no_menu_name_ends_with_dots() {
+        for src in [include_str!("input.rs"), include_str!("app.rs"), include_str!("sidebar.rs"), include_str!("cleanup_page.rs")] {
+            for rest in src.split("MItem::new(\"").skip(1) {
+                let name = rest.split('"').next().unwrap_or("");
+                assert!(!name.ends_with("...") && !name.ends_with('\u{2026}') && !name.ends_with("\\u{2026}"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_name_loses_its_dots() {
+        for (raw, shown) in [("&Add to archive...", "Add to archive"), ("Edit\u{2026}\tCtrl+E", "Edit"), ("Save && send...", "Save & send"), ("Print", "Print"), ("Add to \"a.rar\"", "Add to \"a.rar\"")] {
+            assert_eq!(super::clean(raw), shown);
+        }
+        assert!(super::opens_dialog("&Scan...\tF5") && !super::opens_dialog("Print"));
     }
 }

@@ -1,6 +1,6 @@
 //! Compress and extract for the window and `wfm`, on our own archive engine (`crate::archive`): no tar.exe,
 //! PowerShell, 7-Zip or WinRAR is ever started for them. Every run records one undo step that removes exactly what
-//! it made. The one exception is "Compress to RAR...", which opens WinRAR's own window when WinRAR is installed.
+//! it made. The one exception is "Compress to RAR", which opens WinRAR's own window when WinRAR is installed.
 use crate::archive::{self, Error, Opts, Report};
 use crate::util::*;
 use std::path::{Path, PathBuf};

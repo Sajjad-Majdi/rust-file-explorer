@@ -27,6 +27,11 @@ impl App {
         if words.is_empty() {
             return;
         }
+        let whole = s.pc || here.is_empty();
+        if !whole && here.iter().all(|d| fmcore::phone::is(d)) {
+            self.toast("AI Search works on PC folders, not phones", "", false);
+            return;
+        }
         let seq = s.next_request();
         s.asked = fold_words(&words);
         s.busy = true;
@@ -35,14 +40,13 @@ impl App {
         let text = std::mem::take(&mut s.field.text);
         let base = s.query_with(&here, &sp);
         s.field.text = text;
-        let whole = s.pc || here.is_empty();
         s.scope_junk = !whole && here.iter().any(|d| crate::rank::junk(d));
         let junk_ok = s.junk || s.scope_junk;
         self.invalidate();
         self.spawn_search(tab_id, p, move || match run(&words, &base, &sp, whole, show_hidden, junk_ok) {
-            Ok((items, note)) => Msg::Found { tab: tab_id, pane: p, seq, res: Ok((items.len() as u32, items.clone())), rows: items, ai: Some(note) },
+            Ok((items, note)) => Msg::Found { tab: tab_id, pane: p, seq, res: Ok((items.len() as u32, items.clone())), rows: items, ai: Some(note), done: true, complete: false },
             // one plain line, never the names of the AIs or their reasons (those go to the AI log)
-            Err(e) => Msg::Found { tab: tab_id, pane: p, seq, res: Err(fmcore::ai::plain(&e, "AI search")), rows: vec![], ai: None },
+            Err(e) => Msg::Found { tab: tab_id, pane: p, seq, res: Err(fmcore::ai::plain(&e, "AI search")), rows: vec![], ai: None, done: true, complete: false },
         });
     }
 }

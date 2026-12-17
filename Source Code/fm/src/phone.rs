@@ -94,6 +94,37 @@ pub fn forget() {
     cache().lock().unwrap().clear();
 }
 
+fn cache_key(p: &Path) -> String {
+    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+fn forget_prefix_in(map: &mut HashMap<String, Ids>, key: &str) {
+    let prefix = format!(r"{key}\");
+    map.retain(|k, _| k != key && !k.starts_with(&prefix));
+}
+
+fn forget_device(p: &Path) {
+    let names = parts(p);
+    let mut c = cache().lock().unwrap();
+    if let Some(first) = names.first() {
+        let key = format!("{PREFIX}{first}").to_lowercase();
+        forget_prefix_in(&mut c, &key);
+    } else {
+        c.clear();
+    }
+}
+
+/// Longest cached ancestor of `names` (returns `(count_of_names_matched, ids)`).
+fn longest_cached_prefix(map: &HashMap<String, Ids>, names: &[String]) -> Option<(usize, Ids)> {
+    for len in (1..=names.len()).rev() {
+        let key = format!("{PREFIX}{}", names[..len].join(r"\")).to_lowercase();
+        if let Some(ids) = map.get(&key) {
+            return Some((len, ids.clone()));
+        }
+    }
+    None
+}
+
 fn ids_of(it: &IShellItem) -> Option<Ids> {
     unsafe {
         let pidl = SHGetIDListFromObject(it).ok()?;
@@ -109,11 +140,18 @@ fn item_of(ids: &Ids) -> Option<IShellItem> {
 }
 
 fn children_of(folder: &IShellItem) -> Res<Vec<IShellItem>> {
+    children_of_stop(folder, None)
+}
+
+fn children_of_stop(folder: &IShellItem, stop: Option<&AtomicBool>) -> Res<Vec<IShellItem>> {
     unsafe {
         let en: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).map_err(|e| win_err("cannot open this folder", &e))?;
         let mut out = vec![];
         loop {
-            let mut slot: [Option<IShellItem>; 32] = [const { None }; 32];
+            if stop.is_some_and(|s| s.load(Relaxed)) {
+                break;
+            }
+            let mut slot: [Option<IShellItem>; 128] = [const { None }; 128];
             let mut got = 0u32;
             let r = en.Next(&mut slot, Some(&mut got));
             out.extend(slot.into_iter().flatten());
@@ -127,8 +165,13 @@ fn children_of(folder: &IShellItem) -> Res<Vec<IShellItem>> {
 
 /// The full file name (with its extension, whatever Explorer's "hide extensions" says).
 fn name_of(it: &IShellItem) -> String {
+    let i2 = it.cast::<IShellItem2>().ok();
+    name_of_with(it, i2.as_ref())
+}
+
+fn name_of_with(it: &IShellItem, i2: Option<&IShellItem2>) -> String {
     unsafe {
-        if let Ok(i2) = it.cast::<IShellItem2>()
+        if let Some(i2) = i2
             && let Ok(s) = i2.GetString(&K_NAME)
         {
             let s = take_pwstr(s);
@@ -158,26 +201,45 @@ fn device_items() -> Vec<IShellItem> {
     namespace::portable_devices().unwrap_or_default().iter().filter_map(|e| namespace::item(&e.parsing).ok()).collect()
 }
 
-/// The shell item of a virtual path: from the kept ID list, else by walking down from the device.
+/// The shell item of a virtual path: from the kept ID list (or its longest cached ancestor), else by walking down
+/// from the device. Siblings read while walking are cached together under one lock.
 fn find(p: &Path) -> Res<IShellItem> {
-    let key = p.to_string_lossy().to_lowercase();
-    if let Some(ids) = cache().lock().unwrap().get(&key).cloned()
-        && let Some(it) = item_of(&ids)
-    {
-        return Ok(it);
-    }
+    let key = cache_key(p);
     let names = parts(p);
     let gone = || "The phone is not connected, or it is locked".to_string();
     let first = names.first().ok_or_else(gone)?;
-    let mut cur = device_items().into_iter().find(|i| name_of(i).eq_ignore_ascii_case(first)).ok_or_else(gone)?;
-    let mut at = format!("{PREFIX}{first}");
-    for n in &names[1..] {
+    let (mut cur, mut at, start) = {
+        let c = cache().lock().unwrap();
+        if let Some(ids) = c.get(&key)
+            && let Some(it) = item_of(ids)
+        {
+            return Ok(it);
+        }
+        match longest_cached_prefix(&c, &names).and_then(|(len, ids)| item_of(&ids).map(|it| (len, it))) {
+            Some((len, it)) => (it, format!("{PREFIX}{}", names[..len].join(r"\")), len),
+            None => {
+                drop(c);
+                let dev = device_items().into_iter().find(|i| name_of(i).eq_ignore_ascii_case(first)).ok_or_else(gone)?;
+                let root = format!("{PREFIX}{first}");
+                keep(&root, &dev);
+                (dev, root, 1)
+            }
+        }
+    };
+    for n in &names[start..] {
         let kids = children_of(&cur)?;
+        let named: Vec<String> = kids.iter().map(name_of).collect();
+        let mut batch = Vec::with_capacity(kids.len());
+        for (k, kn) in kids.iter().zip(&named) {
+            if let Some(ids) = ids_of(k) {
+                batch.push((format!(r"{at}\{kn}").to_lowercase(), ids));
+            }
+        }
+        keep_many(batch);
         // Android keeps names that differ only in case apart: the exact one first
-        let i = kids.iter().position(|k| name_of(k) == *n).or_else(|| kids.iter().position(|k| name_of(k).eq_ignore_ascii_case(n)));
+        let i = named.iter().position(|kn| kn == n).or_else(|| named.iter().position(|kn| kn.eq_ignore_ascii_case(n)));
         cur = kids.into_iter().nth(i.ok_or_else(|| format!("Not found on the phone: {n}"))?).unwrap();
         at = format!(r"{at}\{n}");
-        keep(&at, &cur);
     }
     Ok(cur)
 }
@@ -188,7 +250,20 @@ fn keep(path: &str, it: &IShellItem) {
         if c.len() > 50_000 {
             c.clear();
         }
-        c.insert(path.to_lowercase(), ids);
+        c.insert(path.trim_end_matches('\\').to_lowercase(), ids);
+    }
+}
+
+fn keep_many(entries: Vec<(String, Ids)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut c = cache().lock().unwrap();
+    if c.len() + entries.len() > 50_000 {
+        c.clear();
+    }
+    for (k, v) in entries {
+        c.insert(k, v);
     }
 }
 
@@ -219,8 +294,8 @@ pub fn list(p: &Path) -> Res<Vec<Entry>> {
     let kids = match children_of(&find(p)?) {
         Ok(k) => k,
         Err(_) => {
-            // the kept ID list is of an earlier connection: walk down again
-            forget();
+            // the kept ID list may be of an earlier connection: drop only this device's cache and retry
+            forget_device(p);
             children_of(&find(p)?).map_err(|_| "The phone does not answer. Unlock it and try again".to_string())?
         }
     };
@@ -228,17 +303,27 @@ pub fn list(p: &Path) -> Res<Vec<Entry>> {
         return Err("The phone shows no files. Unlock it, and choose File transfer in its USB notification".into());
     }
     let base = p.to_string_lossy().trim_end_matches('\\').to_string();
-    Ok(kids
+    let mut batch = Vec::with_capacity(kids.len());
+    let entries = kids
         .iter()
         .map(|k| {
-            let name = name_of(k);
-            keep(&format!(r"{base}\{name}"), k);
-            let dir = is_dir(k);
             let i2 = k.cast::<IShellItem2>().ok();
+            let name = name_of_with(k, i2.as_ref());
+            if let Some(ids) = ids_of(k) {
+                batch.push((format!(r"{base}\{name}").to_lowercase(), ids));
+            }
+            let dir = is_dir(k);
             let modified = i2.as_ref().and_then(|i| unsafe { i.GetFileTime(&K_TIME) }.ok()).map(ft_u64).unwrap_or(0);
             Entry { name, is_dir: dir, size: if dir { None } else { i2.map(|i| num(&i, &K_SIZE)) }, modified }
         })
-        .collect())
+        .collect();
+    keep_many(batch);
+    Ok(entries)
+}
+
+/// Lowercase names of direct children of `folder` only (no PIDL capture, attributes, size or time lookups).
+fn list_names(folder: &IShellItem) -> Res<std::collections::HashSet<String>> {
+    Ok(children_of(folder)?.iter().map(|k| name_of(k).to_lowercase()).collect())
 }
 
 /// The shell item behind a virtual path (its picture, its drag data).
@@ -264,49 +349,153 @@ pub fn dragged() -> Vec<PathBuf> {
     DRAGGED.lock().unwrap().clone()
 }
 
+/// Why a phone search walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStop {
+    Complete,
+    Capped,
+    TimedOut,
+    Cancelled,
+}
+
+fn should_skip_dir(storage: bool, name: &str) -> bool {
+    name.starts_with('.') || (storage && name.eq_ignore_ascii_case("Android"))
+}
+
+fn matches_words(name: &str, words_lc: &[String]) -> bool {
+    if words_lc.is_empty() {
+        return false;
+    }
+    let n = name.to_lowercase();
+    words_lc.iter().all(|w| n.contains(w.as_str()))
+}
+
 /// Items below `dir` whose name holds every word: (folder, entry), at most `top`, for at most `limit`.
 pub fn search(dir: &Path, words: &[String], top: usize, limit: std::time::Duration, stop: &AtomicBool) -> Vec<(PathBuf, Entry)> {
-    let _c = com();
-    let t0 = std::time::Instant::now();
-    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-    let mut todo = std::collections::VecDeque::from([dir.to_path_buf()]);
     let mut out = vec![];
-    while let Some(d) = todo.pop_front() {
-        if out.len() >= top || t0.elapsed() > limit || stop.load(Relaxed) {
-            break;
-        }
-        // Android's own data folder (thousands of app folders, closed to other programs) and dot folders are left out
-        let storage = parts(&d).len() == 2;
-        for e in list(&d).unwrap_or_default() {
-            if e.is_dir && !e.name.starts_with('.') && !(storage && e.name == "Android") {
-                todo.push_back(d.join(&e.name));
-            }
-            let n = e.name.to_lowercase();
-            if words.iter().all(|w| n.contains(w)) {
-                out.push((d.clone(), e));
-            }
-        }
-    }
+    search_stream(dir, words, top, limit, stop, |batch| out.extend_from_slice(batch));
     out.truncate(top);
     out
 }
 
-/// Files and bytes below these phone items (stops when `cancel` is set).
-fn measure(p: &Path, dir: bool, cancel: &AtomicBool, files: &mut u64, bytes: &mut u64) {
+/// Walk `dir` breadth-first and deliver matching `(folder, entry)` batches to `on_batch` as they are found.
+/// Only matching entries query size, modified time and PIDL cache; dot folders and a storage's `Android\` folder
+/// are skipped. Checks `stop` between every enumeration batch and child item.
+pub fn search_stream(
+    dir: &Path,
+    words: &[String],
+    top: usize,
+    limit: std::time::Duration,
+    stop: &AtomicBool,
+    mut on_batch: impl FnMut(&[(PathBuf, Entry)]),
+) -> SearchStop {
+    let words_lc: Vec<String> = words.iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect();
+    if words_lc.is_empty() || top == 0 {
+        return SearchStop::Complete;
+    }
+    let _c = com();
+    let root = match find(dir) {
+        Ok(it) => it,
+        Err(_) => {
+            forget_device(dir);
+            match find(dir) {
+                Ok(it) => it,
+                Err(_) => return SearchStop::Complete,
+            }
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let mut last_flush = t0;
+    let mut first_batch = true;
+    let mut total = 0usize;
+    let mut pending: Vec<(PathBuf, Entry)> = vec![];
+    let mut todo = std::collections::VecDeque::from([(dir.to_path_buf(), root)]);
+    while let Some((d, cur)) = todo.pop_front() {
+        if stop.load(Relaxed) {
+            return SearchStop::Cancelled;
+        }
+        if total >= top {
+            if !pending.is_empty() {
+                on_batch(&pending);
+            }
+            return SearchStop::Capped;
+        }
+        if t0.elapsed() > limit {
+            if !pending.is_empty() {
+                on_batch(&pending);
+            }
+            return SearchStop::TimedOut;
+        }
+        let Ok(kids) = children_of_stop(&cur, Some(stop)) else {
+            continue;
+        };
+        if stop.load(Relaxed) {
+            return SearchStop::Cancelled;
+        }
+        // Android's own data folder (thousands of app folders, closed to other programs) and dot folders are left out
+        let storage = parts(&d).len() == 2;
+        let base = d.to_string_lossy().trim_end_matches('\\').to_string();
+        for k in kids {
+            if stop.load(Relaxed) {
+                return SearchStop::Cancelled;
+            }
+            if t0.elapsed() > limit {
+                if !pending.is_empty() {
+                    on_batch(&pending);
+                }
+                return SearchStop::TimedOut;
+            }
+            let i2 = k.cast::<IShellItem2>().ok();
+            let name = name_of_with(&k, i2.as_ref());
+            let dir_flag = is_dir(&k);
+            if dir_flag && !should_skip_dir(storage, &name) {
+                todo.push_back((d.join(&name), k.clone()));
+            }
+            if matches_words(&name, &words_lc) {
+                keep(&format!(r"{base}\{name}"), &k);
+                let modified = i2.as_ref().and_then(|i| unsafe { i.GetFileTime(&K_TIME) }.ok()).map(ft_u64).unwrap_or(0);
+                let size = if dir_flag { None } else { i2.map(|i| num(&i, &K_SIZE)) };
+                pending.push((d.clone(), Entry { name, is_dir: dir_flag, size, modified }));
+                total += 1;
+                if total >= top {
+                    on_batch(&pending);
+                    return SearchStop::Capped;
+                }
+                if first_batch || pending.len() >= 16 || last_flush.elapsed() >= std::time::Duration::from_millis(120) {
+                    on_batch(&pending);
+                    pending.clear();
+                    last_flush = std::time::Instant::now();
+                    first_batch = false;
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        on_batch(&pending);
+    }
+    SearchStop::Complete
+}
+
+/// Files and bytes below a phone shell item (stops when `cancel` is set). Reads only directory flag and size.
+fn measure_item(it: &IShellItem, dir: bool, cancel: &AtomicBool, files: &mut u64, bytes: &mut u64) {
     if cancel.load(Relaxed) {
         return;
     }
     if !dir {
         *files += 1;
-        *bytes += find(p).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| num(&i, &K_SIZE)).unwrap_or(0);
+        *bytes += it.cast::<IShellItem2>().ok().map(|i| num(&i, &K_SIZE)).unwrap_or(0);
         return;
     }
-    for e in list(p).unwrap_or_default() {
-        if e.is_dir {
-            measure(&p.join(&e.name), true, cancel, files, bytes);
+    let Ok(kids) = children_of_stop(it, Some(cancel)) else { return };
+    for k in kids {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        if is_dir(&k) {
+            measure_item(&k, true, cancel, files, bytes);
         } else {
             *files += 1;
-            *bytes += e.size.unwrap_or(0);
+            *bytes += k.cast::<IShellItem2>().ok().map(|i| num(&i, &K_SIZE)).unwrap_or(0);
         }
     }
 }
@@ -322,7 +511,11 @@ struct Sink {
     so_far: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     errors: Arc<Mutex<Vec<String>>>,
-    made: Arc<Mutex<Vec<String>>>,
+    made_count: Arc<AtomicU64>,
+    to_phone: bool,
+    dest_ids: Option<Ids>,
+    dest_base: String,
+    made_top: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Sink {
@@ -359,14 +552,32 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
         self.go_on()
     }
-    fn PostCopyItem(&self, _: u32, it: Item, _: Item, _: &PCWSTR, hr: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
-        let name = it.as_ref().map(name_of).unwrap_or_default();
+    fn PostCopyItem(&self, _: u32, it: Item, dst: Item, new_name: &PCWSTR, hr: windows::core::HRESULT, created: Item) -> windows::core::Result<()> {
         if hr.is_err() {
             if hr != E_ABORT && !self.cancel.load(Relaxed) {
+                let name = it.as_ref().map(name_of).unwrap_or_default();
                 self.errors.lock().unwrap().push(format!("{name}: {}", win_err("not copied", &hr.into())));
             }
         } else {
-            self.made.lock().unwrap().push(name);
+            self.made_count.fetch_add(1, Relaxed);
+            if self.to_phone
+                && let (Some(want), Some(got_dst)) = (self.dest_ids.as_ref(), dst.as_ref().and_then(ids_of))
+                && unsafe { ILIsEqual(want.as_ptr() as *const ITEMIDLIST, got_dst.as_ptr() as *const ITEMIDLIST) }.as_bool()
+            {
+                let name = created
+                    .as_ref()
+                    .map(name_of)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!new_name.is_null()).then(|| unsafe { new_name.to_string().ok() }.unwrap_or_default()).filter(|s| !s.is_empty()))
+                    .or_else(|| it.as_ref().map(name_of))
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    if let Some(c) = created.as_ref() {
+                        keep(&format!(r"{}\{name}", self.dest_base), c);
+                    }
+                    self.made_top.lock().unwrap().insert(name.to_lowercase());
+                }
+            }
         }
         Ok(())
     }
@@ -406,6 +617,8 @@ pub struct Live {
     /// the operation's own units
     pub so_far: Arc<AtomicU64>,
     pub total: Arc<AtomicU64>,
+    /// true once pre-copy listing/measuring finished and transfer started
+    pub started: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
 }
@@ -445,40 +658,61 @@ pub fn copy(srcs: &[PathBuf], dest: &Path, live: &Live) -> Res<Report> {
     let _c = com();
     let to_phone = is(dest);
     let d = if to_phone { find(dest)? } else { namespace::item(&abs(dest).to_string_lossy())? };
-    let there: std::collections::HashSet<String> = if to_phone { list(dest)?.into_iter().map(|e| e.name.to_lowercase()).collect() } else { Default::default() };
+    let there: std::collections::HashSet<String> = if to_phone { list_names(&d)? } else { Default::default() };
     let mut given: std::collections::HashSet<String> = Default::default();
+    let mut resolved: Vec<(&PathBuf, IShellItem)> = Vec::with_capacity(srcs.len());
     for s in srcs {
+        if live.cancel.load(Relaxed) {
+            return Ok(Report { cancelled: true, ..Default::default() });
+        }
+        let it = if is(s) { find(s)? } else { namespace::item(&abs(s).to_string_lossy())? };
         let (mut f, mut b) = (0, 0);
         if is(s) {
-            measure(s, is_dir(&find(s)?), &live.cancel, &mut f, &mut b);
+            measure_item(&it, is_dir(&it), &live.cancel, &mut f, &mut b);
         } else {
             let (size, files) = crate::ops::tree_size(s);
             (f, b) = (files, size);
         }
         live.files.fetch_add(f, Relaxed);
         live.bytes.fetch_add(b, Relaxed);
+        resolved.push((s, it));
     }
     if live.cancel.load(Relaxed) {
         return Ok(Report { cancelled: true, ..Default::default() });
     }
-    let (errors, made) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let errors = Arc::new(Mutex::new(vec![]));
+    let made_count = Arc::new(AtomicU64::new(0));
+    let made_top = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let dest_ids = to_phone.then(|| ids_of(&d)).flatten();
+    let dest_base = dest.to_string_lossy().trim_end_matches('\\').to_string();
     let mut results = vec![];
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| win_err("cannot start the copy", &e))?;
         op.SetOperationFlags(FOF_NO_UI).map_err(|e| win_err("cannot start the copy", &e))?;
-        let sink: IFileOperationProgressSink =
-            Sink { cancel: live.cancel.clone(), pause: live.pause.clone(), so_far: live.so_far.clone(), total: live.total.clone(), errors: errors.clone(), made: made.clone() }.into();
+        let sink: IFileOperationProgressSink = Sink {
+            cancel: live.cancel.clone(),
+            pause: live.pause.clone(),
+            so_far: live.so_far.clone(),
+            total: live.total.clone(),
+            errors: errors.clone(),
+            made_count: made_count.clone(),
+            to_phone,
+            dest_ids,
+            dest_base,
+            made_top: made_top.clone(),
+        }
+        .into();
         let cookie = op.Advise(&sink).map_err(|e| win_err("cannot start the copy", &e))?;
-        for s in srcs {
-            let it = if is(s) { find(s)? } else { namespace::item(&abs(s).to_string_lossy())? };
+        for (s, it) in &resolved {
             let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let new = free_name(&name, |n| given.contains(&n.to_lowercase()) || if to_phone { there.contains(&n.to_lowercase()) } else { dest.join(n).symlink_metadata().is_ok() });
             given.insert(new.to_lowercase());
             let w = wide(&new);
             let arg = if new == name { PCWSTR::null() } else { PCWSTR(w.as_ptr()) };
-            op.CopyItem(&it, &d, arg, None::<&IFileOperationProgressSink>).map_err(|e| win_err(&format!("cannot copy {name}"), &e))?;
+            op.CopyItem(it, &d, arg, None::<&IFileOperationProgressSink>).map_err(|e| win_err(&format!("cannot copy {name}"), &e))?;
             results.push(dest.join(new));
         }
+        live.started.store(true, Relaxed);
         let r = op.PerformOperations();
         let _ = op.Unadvise(cookie);
         let cancelled = live.cancel.load(Relaxed);
@@ -489,13 +723,17 @@ pub fn copy(srcs: &[PathBuf], dest: &Path, live: &Live) -> Res<Report> {
         {
             errors.push(win_err("the copy stopped", &e));
         }
-        if !cancelled && errors.is_empty() && made.lock().unwrap().is_empty() {
+        let made = made_count.load(Relaxed);
+        if !cancelled && errors.is_empty() && made == 0 {
             errors.push("nothing was copied (is the phone locked?)".into());
         }
         if to_phone {
-            // what is on the phone now decides
-            let now: std::collections::HashSet<String> = list(dest).unwrap_or_default().into_iter().map(|e| e.name).collect();
-            results.retain(|p| p.file_name().is_some_and(|n| now.contains(&*n.to_string_lossy())));
+            let mut top = std::mem::take(&mut *made_top.lock().unwrap());
+            // if the WPD driver did not match the destination PIDL in PostCopyItem, fall back to a name-only list
+            if top.is_empty() && made > 0 {
+                top = list_names(&d).unwrap_or_default();
+            }
+            results.retain(|p| p.file_name().is_some_and(|n| top.contains(&n.to_string_lossy().to_lowercase())));
         } else {
             results.retain(|p| p.exists());
         }
@@ -622,5 +860,116 @@ mod tests {
         assert_eq!(free_name("a.jpg", t), "a (3).jpg");
         assert_eq!(free_name("b", t), "b (2)");
         assert_eq!(free_name(".x", t), ".x (2)");
+    }
+
+    #[test]
+    fn cache_longest_prefix_and_forget_prefix() {
+        let mut map = HashMap::new();
+        map.insert(r"\\?\phone\dev".to_string(), vec![1]);
+        map.insert(r"\\?\phone\dev\storage\dcim".to_string(), vec![2]);
+        map.insert(r"\\?\phone\dev\storage\dcim\camera".to_string(), vec![3]);
+        map.insert(r"\\?\phone\dev2\storage".to_string(), vec![4]);
+        let names = ["Dev", "Storage", "DCIM", "Camera", "a.jpg"].map(str::to_string);
+        assert_eq!(longest_cached_prefix(&map, &names), Some((4, vec![3])));
+        let names2 = ["Dev", "Storage", "Download", "x.zip"].map(str::to_string);
+        assert_eq!(longest_cached_prefix(&map, &names2), Some((1, vec![1])));
+        let names3 = ["Other", "Storage"].map(str::to_string);
+        assert_eq!(longest_cached_prefix(&map, &names3), None);
+        // forgetting dev does not remove dev2
+        forget_prefix_in(&mut map, r"\\?\phone\dev");
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(r"\\?\phone\dev2\storage"));
+    }
+
+    #[test]
+    fn skip_dir_and_word_matching() {
+        assert!(should_skip_dir(true, "Android"));
+        assert!(should_skip_dir(true, "android"));
+        assert!(!should_skip_dir(false, "Android"));
+        assert!(should_skip_dir(false, ".thumbnails"));
+        assert!(should_skip_dir(true, ".cache"));
+        assert!(!should_skip_dir(true, "DCIM"));
+        let ws = ["img", "2026"].map(str::to_string);
+        assert!(matches_words("IMG_20260101.jpg", &ws));
+        assert!(!matches_words("IMG_20250101.jpg", &ws));
+        assert!(!matches_words("anything.txt", &[]));
+    }
+
+    #[test]
+    fn local_copy_sets_started_and_never_overwrites() {
+        let tmp = std::env::temp_dir().join(format!("rfe-phone-local-{}", std::process::id()));
+        let dst = tmp.join("dst");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&dst).unwrap();
+        let src = tmp.join("sample.bin");
+        let data = vec![0x5Au8; 64 * 1024];
+        std::fs::write(&src, &data).unwrap();
+        let live = Live::default();
+        assert!(!live.started.load(Relaxed));
+        let r1 = copy(&[src.clone()], &dst, &live).unwrap();
+        assert!(live.started.load(Relaxed));
+        assert!(r1.errors.is_empty(), "{r1:?}");
+        assert_eq!(r1.results, vec![dst.join("sample.bin")]);
+        let r2 = copy(&[src.clone()], &dst, &Live::default()).unwrap();
+        assert!(r2.errors.is_empty(), "{r2:?}");
+        assert_eq!(r2.results, vec![dst.join("sample (2).bin")]);
+        assert_eq!(std::fs::read(&r2.results[0]).unwrap().len(), data.len());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// cargo test --lib phone_speed_test -- --ignored --nocapture (phone in File transfer mode):
+    /// creates one 200 MB file in %TEMP%, copies it into `rfe-speed-test` on the phone and back,
+    /// prints MB/s both ways, then deletes `rfe-speed-test` and the temp files.
+    #[test]
+    #[ignore]
+    fn phone_speed_test() {
+        use std::io::Write;
+        const SIZE: usize = 200 * 1024 * 1024;
+        let dev = devices().into_iter().next().expect("no phone attached");
+        let st = dev.path.join(&list(&dev.path).unwrap()[0].name);
+        let dir_name = "rfe-speed-test";
+        let phone_dir = st.join(dir_name);
+        let tmp = std::env::temp_dir().join(format!("rfe-speed-{}", std::process::id()));
+        let back = tmp.join("back");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&back).unwrap();
+        let src = tmp.join("bench-200mb.bin");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            let chunk = vec![0xA5u8; 4 * 1024 * 1024];
+            for _ in 0..(SIZE / chunk.len()) {
+                f.write_all(&chunk).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let _c = com();
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+            op.SetOperationFlags(FOF_NO_UI).unwrap();
+            let w = wide(dir_name);
+            op.NewItem(&find(&st).unwrap(), 0x10, PCWSTR(w.as_ptr()), PCWSTR::null(), None::<&IFileOperationProgressSink>).unwrap();
+            let _ = op.PerformOperations();
+        }
+        let t0 = std::time::Instant::now();
+        let r_up = copy(&[src.clone()], &phone_dir, &Live::default()).unwrap();
+        let dt_up = t0.elapsed().as_secs_f64();
+        assert!(r_up.errors.is_empty() && r_up.results.len() == 1, "{r_up:?}");
+        println!("PC -> phone: {:.1} MB in {:.2} s ({:.1} MB/s)", SIZE as f64 / 1048576.0, dt_up, SIZE as f64 / 1048576.0 / dt_up);
+
+        let remote = r_up.results[0].clone();
+        let t1 = std::time::Instant::now();
+        let r_dn = copy(&[remote], &back, &Live::default()).unwrap();
+        let dt_dn = t1.elapsed().as_secs_f64();
+        assert!(r_dn.errors.is_empty() && r_dn.results.len() == 1, "{r_dn:?}");
+        assert_eq!(std::fs::metadata(&r_dn.results[0]).unwrap().len(), SIZE as u64);
+        println!("phone -> PC: {:.1} MB in {:.2} s ({:.1} MB/s)", SIZE as f64 / 1048576.0, dt_dn, SIZE as f64 / 1048576.0 / dt_dn);
+
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).unwrap();
+            op.SetOperationFlags(FOF_NO_UI).unwrap();
+            op.DeleteItem(&find(&phone_dir).unwrap(), None::<&IFileOperationProgressSink>).unwrap();
+            op.PerformOperations().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

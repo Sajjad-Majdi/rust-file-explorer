@@ -558,55 +558,6 @@ impl Gfx {
         }
     }
 
-    /// A circle's line, filled clockwise from 12 o'clock up to `frac` (the rim of a drive's round badge).
-    pub fn ring(&self, cx: f32, cy: f32, r: f32, frac: f32, stroke_w: f32, track: C, fill: C) {
-        let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
-        unsafe {
-            self.rt().DrawEllipse(&e, self.b(track), stroke_w, None);
-            let f = frac.clamp(0.0, 1.0);
-            if f <= 0.001 {
-                return;
-            }
-            if f >= 0.999 {
-                self.rt().DrawEllipse(&e, self.b(fill), stroke_w, None);
-                return;
-            }
-            let Ok(path) = self.d2.CreatePathGeometry() else { return };
-            let Ok(sink) = path.Open() else { return };
-            let angle = -std::f32::consts::FRAC_PI_2 + f * std::f32::consts::TAU;
-            let start = Vector2 { X: cx, Y: cy - r };
-            let end = Vector2 { X: cx + r * angle.cos(), Y: cy + r * angle.sin() };
-            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddArc(&D2D1_ARC_SEGMENT {
-                point: end,
-                size: D2D_SIZE_F { width: r, height: r },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: if f > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_err() {
-                return;
-            }
-            let style = self
-                .d2
-                .CreateStrokeStyle(
-                    &D2D1_STROKE_STYLE_PROPERTIES {
-                        startCap: D2D1_CAP_STYLE_ROUND,
-                        endCap: D2D1_CAP_STYLE_ROUND,
-                        dashCap: D2D1_CAP_STYLE_ROUND,
-                        lineJoin: D2D1_LINE_JOIN_ROUND,
-                        miterLimit: 4.0,
-                        dashStyle: D2D1_DASH_STYLE_SOLID,
-                        dashOffset: 0.0,
-                    },
-                    None,
-                )
-                .ok();
-            self.rt().DrawGeometry(&path, self.b(fill), stroke_w, style.as_ref());
-        }
-    }
-
     fn geometry(&self, cmds: &[P], ox: f32, oy: f32, k: f32) -> Option<ID2D1PathGeometry> {
         unsafe {
             let path = self.d2.CreatePathGeometry().ok()?;

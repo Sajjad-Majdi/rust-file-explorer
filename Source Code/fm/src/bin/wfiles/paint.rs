@@ -396,15 +396,13 @@ impl App {
         (x * s).round() / s
     }
 
-    /// A column's title in its header cell `r`, with the sort arrow (Some(down)) after it. Over numbers it ends where
-    /// they end.
-    fn col_title(&mut self, p: usize, col: crate::cols::ColId, label: &str, r: Rect, arrow: Option<bool>, c: C) {
+    /// A column's title in its header cell `r`, with the sort arrow (Some(down)) after it.
+    fn col_title(&mut self, label: &str, r: Rect, arrow: Option<bool>, c: C) {
         let room = r.w + 6.0 - if arrow.is_some() { 14.0 } else { 0.0 };
         let lw = self.gfx.measure(label, Font::Ui, 12.0, 400).min(room.max(0.0));
-        let tx = if col.right_aligned() { (r.x + self.num_block(p, col, r.w) - lw).max(r.x) } else { r.x };
-        self.gfx.text(label, Rect::new(tx, r.y, lw + 2.0, r.h), Font::Ui, 12.0, 400, Align::Left, c);
+        self.gfx.text(label, Rect::new(r.x, r.y, lw + 2.0, r.h), Font::Ui, 12.0, 400, Align::Left, c);
         if let Some(down) = arrow {
-            self.gfx.glyph(if down { 0xE70D } else { 0xE70E }, Rect::new(tx + lw + 6.0, r.y, 8.0, r.h), 8.0, c);
+            self.gfx.glyph(if down { 0xE70D } else { 0xE70E }, Rect::new(r.x + lw + 6.0, r.y, 8.0, r.h), 8.0, c);
         }
     }
 
@@ -1579,6 +1577,7 @@ impl App {
         let ai = se.ai.clone();
         let here = pane.loc.title();
         let only_pc = pane.loc == Loc::ThisPc || pane.dir().is_none();
+        let in_phone = pane.dir().as_deref().is_some_and(fmcore::phone::is) && !pc;
         let searching = pane.searching();
         self.gfx.fill(Rect::new(s.x, s.b() - 1.0, s.w, 1.0), t.divider);
         // scope segmented control (one chip when the place IS This PC)
@@ -1630,9 +1629,11 @@ impl App {
             note
         } else if busy && total == 0 {
             "Searching...".into()
+        } else if busy && total > 0 {
+            format!("{} result{}  \u{00b7}  Searching...", fmt::thousands(total as u64), if total == 1 { "" } else { "s" })
         } else if !note.is_empty() {
             note
-        } else if total == 0 && ai.is_none() && self.ai_on {
+        } else if total == 0 && ai.is_none() && self.ai_on && !in_phone {
             // nothing by name: the empty list says what to do (Sajjad, 2026-11-23: no text here)
             String::new()
         } else if let Some(a) = &ai {
@@ -1685,7 +1686,7 @@ impl App {
                 let lk = lifted.filter(|l| l.0 == slot.col).map_or(0.0, |l| l.2);
                 self.gfx.fill_round(hr, R_SMALL, t.accent.a(0.12 * lk));
                 let arrow = (sort_col == slot.col && !pane_searching).then_some(desc);
-                self.col_title(p, slot.col, label, Rect::new(slot.cell_x, c.y, slot.cell_w, c.h), arrow, t.text2.a(t.text2.3 * slot.a * (1.0 - 0.75 * lk)));
+                self.col_title(label, Rect::new(slot.cell_x, c.y, slot.cell_w, c.h), arrow, t.text2.a(t.text2.3 * slot.a * (1.0 - 0.75 * lk)));
                 if !slot.gone {
                     self.hit_in(Rect::new(slot.cell_x - side, c.y, slot.cell_w + 2.0 * side, c.h), c, h);
                 }
@@ -1708,7 +1709,7 @@ impl App {
                 self.gfx.shadow(hr, R_SMALL, 2.0 * k, 6.0 * k, 0.9 * k);
                 self.gfx.fill_round(hr, R_SMALL, t.card.a(k));
                 self.gfx.stroke_round(hr, R_SMALL, t.accent.a(0.7 * k), 1.0);
-                self.col_title(p, col, self.col_label(p, col), Rect::new(x, hr.y - 4.0, s.cell_w, c.h), (sort_col == col && !pane_searching).then_some(desc), t.text.a(t.text.3 * k));
+                self.col_title(self.col_label(p, col), Rect::new(x, hr.y - 4.0, s.cell_w, c.h), (sort_col == col && !pane_searching).then_some(desc), t.text.a(t.text.3 * k));
                 self.anim();
             }
             self.gfx.unclip();
@@ -1803,9 +1804,10 @@ impl App {
                 ""
             } else if pane_searching {
                 let s = self.tabs[cur].panes[p].search.as_ref();
+                let in_phone = self.tabs[cur].panes[p].dir().as_deref().is_some_and(fmcore::phone::is) && !s.is_some_and(|s| s.pc);
                 if s.map(|s| s.busy && !s.quiet()).unwrap_or(true) {
                     ""
-                } else if self.ai_on && s.map(|s| s.ai.is_none() && !s.field.text.trim().is_empty()).unwrap_or(false) {
+                } else if self.ai_on && !in_phone && s.map(|s| s.ai.is_none() && !s.field.text.trim().is_empty()).unwrap_or(false) {
                     // under "No results": plain words work, then the big "Search with AI" button (Sajjad, 2026-11-23)
                     "Describe what you need in your own words, in any language"
                 } else if s.map(|s| s.ftype + s.fsize + s.fdate > 0).unwrap_or(false) {
@@ -1824,7 +1826,8 @@ impl App {
                 self.gfx.text(hint, Rect::new(list.x, list.y + 64.0, list.w, 20.0), Font::Ui, 12.0, 400, Align::Center, t.text3.a(0.8));
             }
             // nothing by name: describe it in your own words with AI Search (or turn AI on first)
-            let no_hits = pane_searching && self.tabs[cur].panes[p].search.as_ref().map(|s| (!s.busy || s.quiet()) && s.ai.is_none() && !s.field.text.trim().is_empty()).unwrap_or(false);
+            let in_phone = self.tabs[cur].panes[p].dir().as_deref().is_some_and(fmcore::phone::is) && !self.tabs[cur].panes[p].search.as_ref().is_some_and(|s| s.pc);
+            let no_hits = !in_phone && pane_searching && self.tabs[cur].panes[p].search.as_ref().map(|s| (!s.busy || s.quiet()) && s.ai.is_none() && !s.field.text.trim().is_empty()).unwrap_or(false);
             if no_hits && error.is_none() && !loading {
                 // AI on: one big "Search with AI" button (Enter does the same); AI off: offer to turn it on
                 if self.ai_on {
@@ -1892,7 +1895,6 @@ impl App {
         // Details: the columns are the same for every row
         let layout = if grid || pc { ColLayout::default() } else { col_layout(self, p, Rect::new(list.x + 6.0, list.y, list.w - 12.0, 32.0), isz) };
         let req_keys: Vec<&'static str> = layout.slots.iter().filter_map(|s| s.col.prop_key()).collect();
-        let blocks: Vec<f32> = layout.slots.iter().map(|s| if s.col.right_aligned() { self.num_block(p, s.col, s.w) } else { s.w }).collect();
         let date_w = self.date_w();
         // a column on the move: a soft bed down the list shows where it stands now
         if let Some((col, _, k)) = self.col_lifted(p, |_| Some(0.0))
@@ -2068,7 +2070,7 @@ impl App {
                         self.gfx.text(&name, Rect::new(nx, r.y, nw, rh), Font::Ui, fs, 400, Align::Left, t.text);
                     }
                 }
-                for (slot, &block) in layout.slots.iter().zip(&blocks).skip(1) {
+                for slot in layout.slots.iter().skip(1) {
                     if slot.x + slot.w <= r.x || slot.x >= r.r() {
                         continue;
                     }
@@ -2116,10 +2118,7 @@ impl App {
                         }
                     };
                     if !val.is_empty() {
-                        let right = slot.col.right_aligned();
-                        // numbers end together at the right of their block; a longer one than usual reaches past it
-                        let w = if right && val.len() > slot.col.widest().len() { (self.gfx.measure(&val, Font::Ui, fs2, 400) + 1.0).clamp(block, slot.w.max(block)) } else { block };
-                        self.gfx.text(&val, Rect::new(slot.x, r.y, w, rh), Font::Ui, fs2, 400, if right { Align::Right } else { Align::Left }, col_c.a(col_c.3 * slot.a));
+                        self.gfx.text(&val, Rect::new(slot.x, r.y, slot.w, rh), Font::Ui, fs2, 400, Align::Left, col_c.a(col_c.3 * slot.a));
                     }
                 }
             }
@@ -3332,7 +3331,7 @@ impl App {
         if self.pw_ask.is_some() {
             self.paint_pw(t);
         }
-        if self.comp.is_some() {
+        if self.comp.is_some() || self.comp_out.is_some() {
             self.paint_comp(t);
         }
         // a field's text menu in those boxes goes over them
@@ -3445,13 +3444,26 @@ impl App {
         }
     }
 
+    /// The width a menu's longest row needs to show its whole text, between `min` and what the window has.
+    fn fit_menu(&mut self, items: &[MItem], ctx: bool, min: f32) -> f32 {
+        let icons = ctx || items.iter().any(|x| x.glyph != 0 || x.icon.is_some() || x.swatch.is_some());
+        let mut w = min;
+        for it in items {
+            let keys = if it.keys.is_empty() { 0.0 } else { self.gfx.measure(&it.keys, Font::Ui, 12.0, 400) + 4.0 };
+            let label = self.gfx.measure(&it.label, Font::Ui, 13.0, if it.bold { 600 } else { 400 });
+            // the row's insets, its icon, and the arrow, tick or pin at its end (as `menu_rows` draws them)
+            w = w.max((8.0 + if icons { 38.0 } else { 12.0 } + label + 2.0 + keys + 30.0 + if it.pin.is_some() { 10.0 } else { 0.0 }).ceil());
+        }
+        w.min(MENU_MAX.min(self.w - 12.0)).max(min)
+    }
+
     pub fn menu_rect(&self) -> Option<Rect> {
         let m = self.menu.as_ref()?;
         let mut h = 8.0 + if m.bg { 0.0 } else { QUICK_H + 1.0 };
         for it in &m.items {
             h += 32.0 + if it.sep { 9.0 } else { 0.0 };
         }
-        let w = 292.0;
+        let w = self.menu_w;
         let x = m.x.min(self.w - w - 8.0).max(4.0);
         // below the pointer when it fits, else above it; when neither fits, as low as the window allows, so the
         // tabs and the address bar stay visible whenever there is room
@@ -3586,6 +3598,8 @@ impl App {
     }
 
     fn paint_menu(&mut self, t: &Theme, out: Option<f32>) {
+        let Some(rows) = self.menu.as_ref().map(|m| m.items.clone()) else { return };
+        self.menu_w = self.fit_menu(&rows, true, MENU_W);
         let Some(r) = self.menu_rect() else { return };
         let m = self.menu.as_ref().unwrap();
         let (op, sc, dy) = self.pop_motion(m.at, out);
@@ -3669,6 +3683,11 @@ impl App {
     }
 
     fn paint_drop(&mut self, sub: bool, t: &Theme, out: Option<f32>) {
+        let Some((rows, w)) = (if sub { self.sub.as_ref() } else { self.drop.as_ref() }).map(|d| (d.items.clone(), d.width)) else { return };
+        let w = self.fit_menu(&rows, sub, w);
+        if let Some(d) = if sub { self.sub.as_mut() } else { self.drop.as_mut() } {
+            d.width = w;
+        }
         let Some(r) = self.drop_rect(sub) else { return };
         let d = if sub { self.sub.as_ref().unwrap() } else { self.drop.as_ref().unwrap() };
         let (op, sc, dy) = self.pop_motion(d.at, out);
@@ -4295,6 +4314,9 @@ fn tab_shape(r: Rect, rad: f32, foot: f32, closed: bool) -> Vec<crate::gfx::P> {
     v
 }
 
+/// The right-click menu: never narrower than this; a longer text makes it wider, up to the most any menu takes.
+pub const MENU_W: f32 = 292.0;
+const MENU_MAX: f32 = 720.0;
 /// Height of the context menu's Cut / Copy / Rename / Delete cells (with the divider under them).
 const QUICK_H: f32 = 62.0;
 

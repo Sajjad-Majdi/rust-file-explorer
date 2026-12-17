@@ -367,6 +367,46 @@ fn run_arc(q: &Shared, job: Job, notify: &impl Fn()) {
     });
 }
 
+/// Smoothed transfer-rate tracker for a phone copy. Ignores pre-copy scanning/measuring (`!started`) and paused
+/// intervals so only active transfer time counts toward displayed speed and ETA.
+#[derive(Default)]
+struct PhoneRate {
+    xfer_start: Option<std::time::Duration>,
+    paused_since: Option<std::time::Duration>,
+    paused_total: std::time::Duration,
+    last_active: std::time::Duration,
+    last_done: u64,
+    speed: f64,
+}
+
+impl PhoneRate {
+    fn sample(&mut self, now: std::time::Duration, started: bool, paused: bool, done: u64, total: u64) -> (f64, Option<u64>) {
+        if !started {
+            return (0.0, None);
+        }
+        let xfer_start = *self.xfer_start.get_or_insert(now);
+        if paused {
+            self.paused_since.get_or_insert(now);
+            return (self.speed, None);
+        }
+        if let Some(ps) = self.paused_since.take() {
+            self.paused_total += now.saturating_sub(ps);
+        }
+        let active = now.saturating_sub(xfer_start).saturating_sub(self.paused_total);
+        let dt = active.saturating_sub(self.last_active).as_secs_f64();
+        if dt >= 0.25 && done > self.last_done {
+            let inst = (done - self.last_done) as f64 / dt;
+            self.speed = if self.speed == 0.0 { inst } else { self.speed * 0.75 + inst * 0.25 };
+            self.last_active = active;
+            self.last_done = done;
+        } else if self.speed == 0.0 && active.as_secs_f64() > 0.5 && done > 0 {
+            self.speed = done as f64 / active.as_secs_f64();
+        }
+        let eta = (self.speed > 1.0 && total > done).then(|| ((total - done) as f64 / self.speed) as u64);
+        (self.speed, eta)
+    }
+}
+
 /// A copy from or to a phone, on a helper thread; this worker copies its progress into the job meanwhile. Nothing
 /// is ever moved off a phone or overwritten.
 fn run_phone(q: &Shared, job: Job, notify: &impl Fn()) {
@@ -379,18 +419,23 @@ fn run_phone(q: &Shared, job: Job, notify: &impl Fn()) {
         let _ = tx.send(fmcore::phone::copy(&srcs, &dest, &l2));
     });
     let t0 = Instant::now();
+    let mut rate = PhoneRate::default();
     let r = loop {
         match rx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(r) => break r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let started = live.started.load(Relaxed);
+                let paused = live.pause.load(Relaxed);
+                let part = live.part();
+                let now = t0.elapsed();
                 set(q, id, |j| {
                     j.total = live.bytes.load(Relaxed);
-                    j.done = (j.total as f64 * live.part()) as u64;
+                    j.done = if started { (j.total as f64 * part) as u64 } else { 0 };
                     j.files_total = live.files.load(Relaxed);
-                    j.files_done = (j.files_total as f64 * live.part()) as u64;
-                    let s = t0.elapsed().as_secs_f64();
-                    j.speed = if s > 0.7 { j.done as f64 / s } else { 0.0 };
-                    j.eta = (j.speed > 1.0 && j.total > j.done).then(|| ((j.total - j.done) as f64 / j.speed) as u64);
+                    j.files_done = if started { (j.files_total as f64 * part) as u64 } else { 0 };
+                    let (sp, eta) = rate.sample(now, started, paused, j.done, j.total);
+                    j.speed = sp;
+                    j.eta = eta;
                 });
                 notify();
             }
@@ -612,4 +657,33 @@ fn run_job(q: &Shared, job: Job, notify: &impl Fn()) {
         };
         j.errors = errors;
     });
+}
+
+#[cfg(test)]
+mod phone_rate_tests {
+    use super::PhoneRate;
+    use std::time::Duration;
+
+    #[test]
+    fn excludes_prep_and_pause_time() {
+        let mut r = PhoneRate::default();
+        let total = 100 * 1_000_000;
+        // 10 s of pre-copy listing/measuring: speed stays 0
+        assert_eq!(r.sample(Duration::from_secs(10), false, false, 0, total), (0.0, None));
+        // transfer starts at t=10 s, moves 20 MB in 1 s -> 20 MB/s
+        assert_eq!(r.sample(Duration::from_secs(10), true, false, 0, total), (0.0, None));
+        let (sp, eta) = r.sample(Duration::from_secs(11), true, false, 20 * 1_000_000, total);
+        assert!((sp - 20_000_000.0).abs() < 1.0, "sp={sp}");
+        assert_eq!(eta, Some(4));
+        // paused for 30 s: speed kept, ETA hidden
+        let (sp_p, eta_p) = r.sample(Duration::from_secs(12), true, true, 20 * 1_000_000, total);
+        assert!((sp_p - 20_000_000.0).abs() < 1.0);
+        assert_eq!(eta_p, None);
+        assert_eq!(r.sample(Duration::from_secs(41), true, true, 20 * 1_000_000, total).1, None);
+        // resume at t=42 s, +20 MB in 1 active second -> still ~20 MB/s (not dragged down by 30 s pause)
+        let _ = r.sample(Duration::from_secs(42), true, false, 20 * 1_000_000, total);
+        let (sp2, eta2) = r.sample(Duration::from_secs(43), true, false, 40 * 1_000_000, total);
+        assert!(sp2 > 14_000_000.0 && sp2 <= 21_000_000.0, "sp2={sp2}");
+        assert!(eta2.is_some());
+    }
 }
